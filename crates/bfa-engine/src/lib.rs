@@ -7,6 +7,7 @@
 
 pub mod adapter;
 pub mod ai;
+pub mod asm;
 pub mod codegen;
 pub mod config;
 pub mod go;

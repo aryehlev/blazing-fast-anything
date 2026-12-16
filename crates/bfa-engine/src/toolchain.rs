@@ -33,28 +33,73 @@ pub struct Toolchain {
     pub llvm_mca: Option<String>,
 }
 
-const X86_FEATURES: &[&str] = &[
-    "sse4_1",
-    "sse4_2",
-    "popcnt",
-    "avx",
-    "avx2",
-    "fma",
-    "bmi1",
-    "bmi2",
-    "f16c",
-    "avx512f",
-    "avx512dq",
-    "avx512bw",
-    "avx512vl",
-    "avx512_vnni",
-    "avx512_bf16",
-    "avx_vnni",
-    "sha_ni",
-    "vaes",
-    "vpclmulqdq",
+/// Instruction-set extensions: the compiler's macro and the name Linux
+/// reports in `/proc/cpuinfo`. These are the extensions a compiler emits on
+/// its own; a kernel that needs one must not run on a CPU without it.
+pub const X86_ISA: &[(&str, &str)] = &[
+    ("__SSE3__", "pni"),
+    ("__SSSE3__", "ssse3"),
+    ("__SSE4_1__", "sse4_1"),
+    ("__SSE4_2__", "sse4_2"),
+    ("__POPCNT__", "popcnt"),
+    ("__AVX__", "avx"),
+    ("__AVX2__", "avx2"),
+    ("__FMA__", "fma"),
+    ("__F16C__", "f16c"),
+    ("__BMI__", "bmi1"),
+    ("__BMI2__", "bmi2"),
+    ("__LZCNT__", "abm"),
+    ("__MOVBE__", "movbe"),
+    ("__AVX512F__", "avx512f"),
+    ("__AVX512DQ__", "avx512dq"),
+    ("__AVX512BW__", "avx512bw"),
+    ("__AVX512VL__", "avx512vl"),
+    ("__AVX512CD__", "avx512cd"),
+    ("__AVX512IFMA__", "avx512ifma"),
+    ("__AVX512VBMI__", "avx512vbmi"),
+    ("__AVX512VBMI2__", "avx512_vbmi2"),
+    ("__AVX512VNNI__", "avx512_vnni"),
+    ("__AVX512BITALG__", "avx512_bitalg"),
+    ("__AVX512VPOPCNTDQ__", "avx512_vpopcntdq"),
+    ("__AVX512BF16__", "avx512_bf16"),
+    ("__AVX512FP16__", "avx512_fp16"),
+    ("__AVXVNNI__", "avx_vnni"),
+    ("__GFNI__", "gfni"),
+    ("__VAES__", "vaes"),
+    ("__VPCLMULQDQ__", "vpclmulqdq"),
+    ("__AES__", "aes"),
+    ("__PCLMUL__", "pclmulqdq"),
+    ("__SHA__", "sha_ni"),
+    ("__ADX__", "adx"),
+    ("__PRFCHW__", "3dnowprefetch"),
 ];
-const ARM_FEATURES: &[&str] = &["asimd", "asimdhp", "asimddp", "sve", "sve2", "sha2", "sha3", "crc32", "atomics", "fphp", "i8mm", "bf16"];
+pub const ARM_ISA: &[(&str, &str)] = &[
+    ("__ARM_FEATURE_SVE", "sve"),
+    ("__ARM_FEATURE_SVE2", "sve2"),
+    ("__ARM_FEATURE_DOTPROD", "asimddp"),
+    ("__ARM_FEATURE_FP16_VECTOR_ARITHMETIC", "asimdhp"),
+    ("__ARM_FEATURE_FP16_SCALAR_ARITHMETIC", "fphp"),
+    ("__ARM_FEATURE_MATMUL_INT8", "i8mm"),
+    ("__ARM_FEATURE_BF16_VECTOR_ARITHMETIC", "bf16"),
+    ("__ARM_FEATURE_RDM", "asimdrdm"),
+    ("__ARM_FEATURE_CRC32", "crc32"),
+    ("__ARM_FEATURE_ATOMICS", "atomics"),
+    ("__ARM_FEATURE_AES", "aes"),
+    ("__ARM_FEATURE_SHA2", "sha2"),
+    ("__ARM_FEATURE_SHA3", "sha3"),
+    ("__ARM_FEATURE_SHA512", "sha512"),
+    ("__ARM_FEATURE_JCVT", "jscvt"),
+    ("__ARM_FEATURE_COMPLEX", "fcma"),
+    ("__ARM_FEATURE_FRINT", "frint"),
+];
+
+fn isa_table(arch: &str) -> &'static [(&'static str, &'static str)] {
+    if arch == "x86_64" {
+        X86_ISA
+    } else {
+        ARM_ISA
+    }
+}
 
 fn cpu_info() -> (String, Vec<String>) {
     let text = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
@@ -75,11 +120,10 @@ fn cpu_info() -> (String, Vec<String>) {
     if model.is_empty() {
         model = proc::capture("sysctl", &["-n", "machdep.cpu.brand_string"]).unwrap_or_else(|| "unknown".into());
     }
-    let wanted: Vec<&str> = X86_FEATURES.iter().chain(ARM_FEATURES).copied().collect();
+    let wanted: Vec<&str> = isa_table(std::env::consts::ARCH).iter().map(|(_, f)| *f).collect();
     let mut feats: Vec<String> = flags.into_iter().filter(|f| wanted.contains(&f.as_str())).collect();
-    if feats.is_empty() && std::env::consts::ARCH == "aarch64" {
-        feats.push("asimd".into()); // NEON is mandatory on AArch64
-    }
+    feats.sort();
+    feats.dedup();
     (model, feats)
 }
 
@@ -143,6 +187,28 @@ impl Toolchain {
         }
     }
 
+    /// The instruction-set extensions code compiled with `flags` may use,
+    /// beyond the architecture's baseline, as cpuinfo names (sorted). Read
+    /// from the compiler's predefined macros, so it follows `-march`,
+    /// `-mcpu`, `-mavx2`, `-mattr` and friends exactly as the compiler does.
+    pub fn required_features(&self, flags: &[String]) -> Result<Vec<String>> {
+        let macros = |extra: &[String]| -> Result<std::collections::BTreeSet<String>> {
+            let mut c = Command::new(&self.cc);
+            c.args(extra).args(["-dM", "-E", "-x", "c", "-"]);
+            let out = proc::run(c, Duration::from_secs(30))?;
+            if !out.ok() {
+                bail!("{} rejected the flags {:?}: {}", self.cc, extra, out.tail(3));
+            }
+            Ok(out.stdout.lines().filter_map(|l| l.strip_prefix("#define ")).filter_map(|l| l.split_whitespace().next()).map(str::to_string).collect())
+        };
+        let base = macros(&[])?;
+        let with = macros(flags)?;
+        let mut out: Vec<String> = isa_table(&self.arch).iter().filter(|(m, _)| with.contains(*m) && !base.contains(*m)).map(|(_, f)| f.to_string()).collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
     pub fn fingerprint(&self) -> String {
         format!("{}|{}|{}|{}|{}", self.cc_version, self.triple, self.target_cpu, self.cpu_model, self.features.join(","))
     }
@@ -160,5 +226,32 @@ impl Toolchain {
             self.sanitizer_cc.as_deref().unwrap_or("unavailable"),
             self.llvm_mca.as_deref().unwrap_or("unavailable"),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feature_requirements_follow_the_flags() {
+        let dir = std::env::temp_dir().join(format!("bfa-tc-{}", std::process::id()));
+        let Ok(tc) = Toolchain::detect(&TargetCfg::default(), &dir) else {
+            return; // no compiler on this machine
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(tc.required_features(&["-O3".into()]).unwrap().is_empty(), "plain -O3 targets the baseline");
+        let native = tc.required_features(&["-O2".into(), "-march=native".into()]).unwrap();
+        if tc.arch == "x86_64" && tc.os == "linux" && tc.target_cpu == "native" {
+            // Every extension the compiler may use for this CPU is one Linux reports for it,
+            // so the runtime check accepts a kernel on the machine that verified it.
+            for f in &native {
+                assert!(tc.features.contains(f), "{f} is enabled by -march=native but not reported in /proc/cpuinfo");
+            }
+            if tc.features.iter().any(|f| f == "avx2") {
+                assert!(native.contains(&"avx2".to_string()));
+                assert!(tc.required_features(&["-mavx2".into()]).unwrap().contains(&"avx2".to_string()));
+            }
+        }
     }
 }

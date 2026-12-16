@@ -70,20 +70,21 @@ inconclusive. A float tolerance must be approved in the contract.
 
 ## Gates and levels
 
-These are the native lab's gates: they judge a C kernel against the
-contract. `bfa verify` re-runs them on the kernel in the attempt's patch and
+These are the native lab's gates: they judge a kernel's assembly against the
+contract. Every candidate, whether written as C, LLVM IR or assembly, is
+judged as the `kernel.s` it builds to, which is also the file a port ships. `bfa verify` re-runs them on the kernel in the attempt's patch and
 then judges the whole change (tests, replay of captured calls, planted bugs,
 workloads, timing); see the README.
 
 | Gate | What it does | Run for |
 |---|---|---|
-| Compilation & ABI | build kernel + glue against the generated header, check the exported symbol | every candidate |
+| Compilation & ABI | compile to `kernel.s` (C/IR), assemble it, link with the glue built against the generated header, check the exported symbol | every candidate |
 | Assumption audit | declared assumptions ⊆ usable contract facts | every candidate |
 | Guard-page harness | a separate C driver calls the kernel on the corpus with inputs flush against `PROT_NONE` pages and read-only inputs `mprotect`ed; NULL for empty sequences | every candidate (before it is ever loaded in-process) |
 | Differential | randomized + captured + benchmark inputs vs. the reference | every candidate |
 | Edge cases & fuzzing | boundary values, special floats, empty/one-element, beyond-int64, then mutation fuzzing | every candidate |
 | Held-out differential | a fresh seed and longer inputs, never seen by the search | finalists |
-| ASan/UBSan | kernel rebuilt with sanitizers (C candidates) | finalists |
+| ASan/UBSan | kernel rebuilt from C with sanitizers (C candidates, and the C origin of assembly edits) | finalists |
 | Formal / exhaustive | every input of a finite developer domain | finalists |
 | Project tests | `[checks] test` in the trial checkout with the port built (must pass on the original first) | `bfa verify` |
 | Replay + workloads | captured calls, generated cases and the workloads' output, original vs trial | `bfa verify` |

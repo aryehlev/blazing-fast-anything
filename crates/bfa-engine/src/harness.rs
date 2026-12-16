@@ -219,14 +219,18 @@ pub fn guard_check(c: &Contract, built: &Built, tc: &Toolchain, cases: &[Case]) 
     run_harness(dir, "./harness_guard", n, "guard pages + read-only inputs")
 }
 
-/// Rebuild the C kernel with ASan+UBSan and run the harness.
+/// Rebuild the C kernel with ASan+UBSan and run the harness. For an
+/// assembly edit of compiled C this checks the C it was compiled from; the
+/// edited instructions themselves are covered by the guard-page harness.
 pub fn sanitizer_check(c: &Contract, cand: &Candidate, built: &Built, tc: &Toolchain, cases: &[Case]) -> Status {
     let Some(scc) = &tc.sanitizer_cc else {
         return Status::Skipped("no compiler with a working ASan/UBSan runtime was found".into());
     };
-    if cand.lang != SourceLang::C {
-        return Status::Skipped("sanitizers need C source; assembly/IR candidates rely on the guard-page harness".into());
-    }
+    let (kfile, scope) = match (cand.lang, cand.upstream.as_ref().map(|u| u.lang)) {
+        (SourceLang::C, _) => (built.kernel_src.file_name().unwrap().to_string_lossy().to_string(), String::new()),
+        (SourceLang::Asm, Some(SourceLang::C)) => ("origin.c".to_string(), " on the C origin".to_string()),
+        _ => return Status::Skipped("sanitizers need C source; assembly/IR candidates rely on the guard-page harness".into()),
+    };
     let dir = &built.dir;
     let (bytes, n) = encode_corpus(c, cases);
     if n == 0 {
@@ -234,7 +238,6 @@ pub fn sanitizer_check(c: &Contract, cand: &Candidate, built: &Built, tc: &Toolc
     }
     let _ = std::fs::write(dir.join("harness.c"), harness_source(c));
     let _ = std::fs::write(dir.join("corpus.bin"), &bytes);
-    let kfile = built.kernel_src.file_name().unwrap().to_string_lossy().to_string();
     let mut cmd = Command::new(scc);
     cmd.current_dir(dir).args([
         "-std=gnu11",
@@ -256,7 +259,7 @@ pub fn sanitizer_check(c: &Contract, cand: &Candidate, built: &Built, tc: &Toolc
         Ok(o) => return Status::Skipped(format!("kernel does not build with {scc} for sanitizers (compiler-specific code?): {}", o.tail(3))),
         Err(e) => return Status::Skipped(format!("sanitizer build failed: {e}")),
     }
-    run_harness(dir, "./harness_san", n, &format!("ASan+UBSan via {scc}"))
+    run_harness(dir, "./harness_san", n, &format!("ASan+UBSan via {scc}{scope}"))
 }
 
 fn run_harness(dir: &Path, exe: &str, n: usize, what: &str) -> Status {

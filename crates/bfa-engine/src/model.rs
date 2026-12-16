@@ -124,7 +124,8 @@ pub struct Attempt {
     /// Files the attempt may change (the focus functions' files, plus
     /// `bfa_native/` for ports).
     pub scope: Vec<String>,
-    /// Language of the change: `python` or `c`.
+    /// Language of the change: `python`, or `asm` for a port (whose kernels
+    /// are assembly; sessions from before that say `c`).
     pub language: String,
     /// prepared | draft | verified | rejected | inconclusive | applied | undone
     pub state: String,
@@ -132,6 +133,13 @@ pub struct Attempt {
     pub notes: Vec<String>,
     pub verifications: Vec<String>,
     pub applied: Option<Applied>,
+}
+
+impl Attempt {
+    /// Does this attempt ship native kernels?
+    pub fn port(&self) -> bool {
+        self.language != "python"
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

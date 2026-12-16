@@ -275,11 +275,13 @@ pub struct Search {
     pub max_candidates: usize,
     pub time_limit: Dur,
     pub finalists: usize,
+    /// Assembly-level edits of the best kernel per generation (0 disables).
+    pub asm_mutations: usize,
 }
 
 impl Default for Search {
     fn default() -> Self {
-        Search { generations: 3, beam_width: 3, max_candidates: 24, time_limit: Dur(Duration::from_secs(900)), finalists: 3 }
+        Search { generations: 3, beam_width: 3, max_candidates: 24, time_limit: Dur(Duration::from_secs(900)), finalists: 3, asm_mutations: 3 }
     }
 }
 

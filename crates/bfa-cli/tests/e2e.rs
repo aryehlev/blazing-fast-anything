@@ -150,9 +150,12 @@ fn native_port_is_verified_applied_and_undone() {
     let scan = p.expect(&["scan"], "measured");
     assert!(text(&scan).contains("kernels.close_pairs"), "{}", text(&scan));
 
-    let go = p.expect(&["go", "--port"], "verified");
+    let (ok, go, err) = p.bfa(&["go", "--port"]);
+    assert!(ok && go["outcome"] == "verified", "go --port: {}\n{}\n{err}", go["outcome"], text(&go));
     let attempt = go["attempt"].as_str().unwrap().to_string();
     assert!(go["summary"].as_str().unwrap().contains("verified at V4"), "{}", go["summary"]);
+    // The search edits the compiled kernel at the assembly level too.
+    assert!(err.contains("+asm:") && err.contains("assembly edits:"), "no assembly-level search in the log:\n{err}");
 
     // The evidence names every layer that ran.
     let ctx = p.expect(&["context", "--attempt", &attempt], "ready");
@@ -165,6 +168,10 @@ fn native_port_is_verified_applied_and_undone() {
     assert_eq!(diff["data"]["draftChanged"], false);
     let patch = text(&diff);
     assert!(patch.contains("bfa_native/kernels.json") && patch.contains("_bfa_native.install"), "{patch}");
+    // The kernel ships as the verified assembly; its C origin rides along.
+    assert!(patch.contains("+++ b/bfa_native/kernels/bfa_kernels_close_pairs/kernel.s"), "{patch}");
+    assert!(patch.contains("+++ b/bfa_native/kernels/bfa_kernels_close_pairs/kernel.c"), "{patch}");
+    assert!(patch.contains("+bfa_kernels_close_pairs:"), "kernel.s defines the kernel symbol:\n{patch}");
 
     // Nothing in the project changes until apply.
     assert_eq!(tree(&p.dir), before, "verification must not touch the project");
@@ -174,6 +181,20 @@ fn native_port_is_verified_applied_and_undone() {
     let status = p.python(&["-c", "import kernels, bfa_native, json; print(json.dumps(bfa_native.status()))"]);
     let status: J = serde_json::from_str(status.trim()).unwrap();
     assert_eq!(status["kernels.close_pairs"]["state"], "native", "{status}");
+    let manifest: J = serde_json::from_str(&std::fs::read_to_string(p.dir.join("bfa_native/kernels.json")).unwrap()).unwrap();
+    let k = &manifest["kernels"][0];
+    assert_eq!((k["source"].as_str(), k["origin"].as_str()), (Some("kernel.s"), Some("kernel.c")), "{k}");
+    assert_eq!(k["target"]["arch"], std::env::consts::ARCH, "{k}");
+    assert!(k["provenance"].as_str().unwrap().starts_with("compiled from kernel.c"), "{k}");
+    // A CPU without a required extension keeps the original Python.
+    let check = format!(
+        "import bfa_native, json; t = json.loads({:?}); print(json.dumps([bfa_native._missing(t), bfa_native._missing(dict(t, features=t['features'] + ['bfa_no_such_isa'])), bfa_native._missing(dict(t, arch='riscv64'))]))",
+        k["target"].to_string()
+    );
+    let missing: J = serde_json::from_str(p.python(&["-c", &check]).trim()).unwrap();
+    assert_eq!(missing[0], json!([]), "this machine runs the kernel it verified: {missing}");
+    assert_eq!(missing[1], json!(["bfa_no_such_isa"]), "{missing}");
+    assert!(missing[2][0].as_str().unwrap().starts_with("riscv64/"), "{missing}");
 
     // A second apply would overwrite installed files; it is refused.
     let (ok, again, _) = p.bfa(&["apply", "--attempt", &attempt]);
@@ -233,7 +254,9 @@ fn out_of_bounds_kernel_is_rejected_and_cannot_be_applied() {
     p.expect(&["scan"], "measured");
     let prep = p.expect(&["prepare", "--port", "--focus", "kernels.close_pairs"], "needs-edit");
     let ws = PathBuf::from(prep["data"]["workspace"].as_str().unwrap());
-    let kernel = ws.join("bfa_native/kernels/bfa_kernels_close_pairs/kernel.c");
+    let kdir = ws.join("bfa_native/kernels/bfa_kernels_close_pairs");
+    assert!(std::fs::read_to_string(kdir.join("kernel.s")).unwrap().contains("bfa_kernels_close_pairs:"), "the kernel is assembly");
+    let kernel = kdir.join("kernel.c");
     assert!(std::fs::read_to_string(&kernel).unwrap().contains("bfa_kernels_close_pairs(const double* xs, size_t xs_len"));
     std::fs::write(
         &kernel,
@@ -255,6 +278,16 @@ int32_t bfa_kernels_close_pairs(const double* xs, size_t xs_len, double eps, int
     let diff = p.expect(&["diff"], "ready");
     assert_eq!(diff["data"]["draftChanged"], true);
 
+    // kernel.s still holds the old instructions: the port no longer says
+    // what it ships, and verification refuses it.
+    let (_, v, err) = p.bfa(&["verify"]);
+    assert_eq!(v["outcome"], "rejected", "{}\n{err}", text(&v));
+    assert!(v.to_string().contains("build.py --regen"), "{v}");
+
+    // Recompiled to assembly, the out-of-bounds read is caught by the guard pages.
+    let out = Command::new("python3").args(["bfa_native/build.py", "--regen", "--quiet"]).current_dir(&ws).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(std::fs::read_to_string(kdir.join("kernel.s")).unwrap().contains("regenerated from kernel.c"));
     let (_, v, err) = p.bfa(&["verify"]);
     assert_eq!(v["outcome"], "rejected", "{}\n{err}", text(&v));
     assert!(v["summary"].as_str().unwrap().contains("Guard-page"), "{}", v["summary"]);

@@ -18,7 +18,8 @@ are implemented in this repository.
 | Benchmark the function | **Benchmark through the real boundary** | Measured on CPython 3.13: a Python loop costs ~42 ns/element, but a ctypes shim (array('q') conversion ~22 ns + type scan ~15 ns per element) would erase most of a native speedup. Hence generated extension-module glue, and speedups measured *including* conversion. |
 | Evaluate every candidate fully | **Cheap-first evaluation economy** | Most candidates die in milliseconds (build, assumption audit, guard-page harness, differential). Sanitizers, test suites, replay, proofs and long benchmarks are spent only on finalists. |
 | Differential testing | **Plus held-out re-verification** | The search (and the AI) adapt to the corpus they see. Finalists are re-verified on a fresh seed nothing in the search has seen, so a candidate cannot overfit the tests. |
-| Beam search, evolutionary, superoptimizer from the start | **Beam search + compiler flags + AI first; superoptimizer later** | Superoptimizers (STOKE/Souper-class) are expensive and narrow; they pay off on small leaf kernels once the loop around them works. |
+| Beam search, evolutionary, superoptimizer from the start | **Beam search over compiler flags, constrained assembly mutations and AI-written assembly first; a full superoptimizer later** | The plan's "start with AI-generated assembly and constrained instruction mutations" is the first step. Superoptimizers (STOKE/Souper-class) are expensive and narrow; they pay off on small leaf kernels once the loop around them works. |
+| Native assembly is the output | **Assembly is the artifact at every stage**: compiled, searched, verified and shipped as `kernel.s`, with the target ISA recorded and checked at run time | If C were shipped and rebuilt on the user's machine, the instructions that ran would not be the ones that were verified. A kernel that uses an extension the CPU lacks must never load. |
 | Results | **Content-addressed and reproducible** | Candidate id = hash(contract, toolchain + CPU fingerprint, source, flags). Seeds are recorded. A kernel tuned for one CPU is never silently reused on another. |
 | Speedup numbers | **Claims with error bars** | Interleaved randomized-order runs, bootstrap CI on the ratio of medians, Mann–Whitney p-value, noise floor, real captured inputs, fallback rate reported. A winner's CI lower bound must clear `min_improvement` and noise. |
 
@@ -85,6 +86,32 @@ Improvements over fast-anything that came with it:
   feedback; an over-reading kernel rejected by the guard-page harness and
   refused by `apply`; and the MCP server.
 
+### Phase 1c — assembly is the artifact (done)
+
+In Phase 1b, a port shipped `kernel.c` and the user's machine recompiled it, so
+the verified instructions were not the ones that ran. Phase 1c makes the
+assembly the artifact throughout:
+
+| Phase 1b | Phase 1c | Why |
+|---|---|---|
+| the lab compiled C straight to an object; `kernel.s` was a side artifact | every candidate is compiled to `kernel.s`, and the object is assembled from that file alone | the lab measures and verifies the exact instructions |
+| search = compiler flags + AI (C) | + constrained assembly mutations of the best kernel each generation (loop alignment on any arch; swaps of adjacent independent instructions in the innermost x86-64 loop under a conservative def/use model); AI asked for complete assembly, shown the parent's | the original plan's step one for superoptimization, instead of the compiler's choice only |
+| any faster finalist could win | an assembly edit must beat the kernel it edits (CI low > parent speedup) | do not ship a hand-unreadable diff for noise |
+| the port ships `kernel.c`; `build.py` compiles it on the target | the port ships `kernel.s` byte for byte, with its C/IR origin beside it (unbuilt) and a provenance line; `build.py` assembles, skips other platforms, `--regen` recompiles from the origin | what runs is what was verified, and the origin stays reviewable and editable |
+| no target check | the manifest `target` = arch, OS, ISA extensions (from the compiler's predefined macros for the flags, or every extension of the verifying CPU for assembly that is not compiler output); the runtime keeps Python on any CPU without them; the audit recomputes the target and fails if the manifest claims less | no SIGILL on another machine, and no stale or under-declared port passes |
+| sanitizers skipped for anything but C | sanitizers run on the C origin of an edited kernel | the strongest memory evidence available stays on |
+
+* **Exit criteria met:** end-to-end tests show the search trying assembly
+  edits, a port shipping `kernel.s` plus its origin with the right target,
+  the runtime refusing a kernel whose extensions the CPU lacks or that was
+  built for another architecture, a stale `kernel.s` (origin edited without
+  `--regen`) rejected, and the regenerated, over-reading kernel rejected by
+  the guard pages. Unit tests cover the def/use model, including the unsound
+  swaps it must refuse.
+* **Not verified:** AArch64 and macOS. The code paths exist (loop alignment,
+  `-mcpu`, `//` comments, the sysctl CPU check), but no run on those
+  platforms has been done.
+
 ### Phase 2 — breadth and stronger evidence
 * More same-language recipes, each with a precondition check like
   ordered-dedupe's (the list may only grow through the matched append).
@@ -104,8 +131,11 @@ Improvements over fast-anything that came with it:
   SMT for loop-free kernels. Proof results feed V5 with stated assumptions.
 * Hardware counters (perf) in reports; noise-aware scheduling (CPU pinning,
   frequency checks).
-* Runtime dispatch / function multiversioning so one artifact carries
-  per-ISA variants (each verified separately).
+* Runtime dispatch / function multiversioning so one port carries per-ISA
+  `kernel.s` variants (each verified on a machine that has the ISA), with
+  the runtime picking the best one the CPU supports.
+* Translation validation for assembly edits (e.g. symbolic execution of the
+  edited loop against the compiler's output) to go beyond testing.
 
 ### Phase 3 — Mode C-lite: modules
 * Migrate a module with its internal call graph; native-to-native calls
@@ -115,8 +145,9 @@ Improvements over fast-anything that came with it:
 * Integration verification by replaying recorded module-boundary traffic.
 
 ### Phase 4 — search depth
-* Superoptimization of verified leaf kernels (stochastic search over
-  instruction sequences, with the same verifier).
+* Superoptimization of verified leaf kernels: stochastic search over
+  instruction sequences (STOKE-style rewrites, not just reorderings),
+  starting from the assembly the lab already ships, with the same verifier.
 * Profile-guided optimization and cross-kernel fusion.
 
 ### Phase 5 — whole-application migration (Mode C)

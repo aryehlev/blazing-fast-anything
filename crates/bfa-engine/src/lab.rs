@@ -2,10 +2,14 @@
 //!
 //! ```text
 //! contract (adapter facts + bfa.toml) → corpora (edge, random, fuzz, captured)
-//!   → seeds (exact lowering, hand-written, model) → evaluate → beam search
-//!       (compiler-flag mutations, model mutations fed with failures)
+//!   → seeds (exact lowering, hand-written C/asm/IR, model) → evaluate → beam search
+//!       (compiler-flag mutations, assembly-level edits of the best kernel,
+//!        model mutations fed with failures and the parent's assembly)
 //!   → finalists: held-out re-verification, sanitizers, exhaustive proof
 //! ```
+//!
+//! Every candidate is evaluated as assembly: C and IR are compiled to
+//! `kernel.s` and the object is assembled from it (see `codegen`).
 //!
 //! The lab runs inside a checkout of the frozen snapshot, never the user's
 //! project. Its output is a kernel proposal; whether the kernel ships is
@@ -13,7 +17,7 @@
 
 use crate::adapter::{adapter_command, Adapter, RpcError};
 use crate::ai::{self, build_prompt, parse_response, PromptContext, Provider};
-use crate::codegen::{self, build, expand_flags, Built, Candidate, Glue, SourceLang, FLAG_SPACE, TOLERANT_FLAG_SPACE};
+use crate::codegen::{self, build, expand_flags, Built, Candidate, Glue, SourceLang, Upstream, FLAG_SPACE, TOLERANT_FLAG_SPACE};
 use crate::config::{Config, KernelCfg};
 use crate::harness;
 use crate::model::Target;
@@ -646,9 +650,9 @@ impl Lab {
         let prompt = build_prompt(&PromptContext {
             contract: &ks.contract,
             target: self.tc.describe(),
-            parent_source: parent.map(|p| p.candidate.source.as_str()),
+            parent_source: parent.map(|p| (p.candidate.lang, p.candidate.source.as_str())),
             parent_result,
-            asm_excerpt: parent.and_then(|p| p.built.as_ref()).and_then(|b| b.asm.as_ref()).and_then(|a| codegen::asm_excerpt(a, 60)),
+            parent_asm: parent.and_then(|p| p.built.as_ref()).and_then(|b| b.asm.as_ref()).and_then(|a| codegen::asm_listing(a, 400)),
             mca: parent.and_then(|p| p.mca.clone()),
             failures: &ks.failures,
             profile_share: ks.profile_share,
@@ -680,6 +684,9 @@ impl Lab {
     }
 
     fn flag_children(&self, ks: &KernelSession, parent: &Evaluation, tried: &HashSet<(String, String)>, n: usize) -> Vec<Candidate> {
+        if parent.candidate.lang == SourceLang::Asm {
+            return vec![]; // flags do not change assembly
+        }
         let mut space: Vec<&[&str]> = FLAG_SPACE.to_vec();
         if !ks.contract.compare.is_exact() {
             space.extend(TOLERANT_FLAG_SPACE.iter().copied());
@@ -705,6 +712,39 @@ impl Lab {
                 c
             })
             .collect()
+    }
+
+    /// Assembly-level edits of a parent's assembly (`crate::asm`). The
+    /// children are assembly candidates that remember the C/IR the parent's
+    /// assembly was compiled from.
+    fn asm_children(&self, ks: &KernelSession, parent: &Evaluation, n: usize, generation: usize) -> Vec<Candidate> {
+        let Some(text) = parent.built.as_ref().and_then(|b| b.asm.as_ref()).and_then(|a| std::fs::read_to_string(a).ok()) else {
+            return vec![];
+        };
+        let p = &parent.candidate;
+        let mut rng = Rng::derive(self.cfg.proof.seed, &format!("asm/{}/{generation}/{}", ks.contract.function, p.id));
+        let upstream = p.compiled_from();
+        crate::asm::mutations(&text, &self.tc.arch, n, &mut rng)
+            .into_iter()
+            .map(|(label, asm)| {
+                let origin = if p.origin.contains("+asm:") { format!("{}+{label}", p.origin) } else { format!("{}+asm:{label}", p.origin) };
+                let mut c = Candidate::new(&ks.contract, &self.tc, &origin, Some(p.id.clone()), SourceLang::Asm, asm, p.flags.clone());
+                c.upstream = upstream.clone();
+                c.assumptions = p.assumptions.clone();
+                c.rationale = p.rationale.clone();
+                c
+            })
+            .collect()
+    }
+
+    /// The assembly a candidate builds to (the file a port ships).
+    pub fn assembly(&mut self, contract: &Contract, cand: &Candidate) -> Result<String> {
+        let glue = self.glue(contract, &codegen::ext_name(cand))?;
+        let store = self.state.join("candidates").join(contract.function.replace('.', "_"));
+        let built = build(cand, contract, &self.tc, &glue, &store)
+            .map_err(|log| anyhow!("{} does not build: {}", cand.short(), log.lines().rev().take(6).collect::<Vec<_>>().join(" | ")))?;
+        let asm = built.asm.ok_or_else(|| anyhow!("{} has no assembly", cand.short()))?;
+        Ok(std::fs::read_to_string(asm)?)
     }
 
     fn describe_eval(e: &Evaluation) -> String {
@@ -793,6 +833,7 @@ impl Lab {
             for (rank, &p) in parents.iter().enumerate() {
                 children.extend(self.flag_children(&ks, &evals[p], &tried, if rank == 0 { 2 } else { 1 }));
                 if rank == 0 {
+                    children.extend(self.asm_children(&ks, &evals[p], budget.asm_mutations, g));
                     let parent = evals[p].clone();
                     if let Some(c) = self.ai_candidate(&mut ks, Some(&parent), &mut ai_calls) {
                         children.push(c);
@@ -818,8 +859,24 @@ impl Lab {
         // Integration evidence (V4+) only exists at patch level.
         let min_level = Level::parse(&self.cfg.native.min_level).unwrap_or(Level::V3).min(Level::V3);
         let min_imp = self.cfg.native.min_kernel_gain;
+        // An assembly edit only ships when it is clearly faster than the
+        // kernel it edits: otherwise the compiler's own output is preferred.
+        let edit_wins = |i: usize| -> bool {
+            let e = &evals[i];
+            let Some(pid) = e.candidate.parent.as_ref().filter(|_| e.candidate.origin.contains("+asm:")) else {
+                return true;
+            };
+            let parent = evals.iter().find(|p| &p.candidate.id == pid).and_then(|p| p.speedup.as_ref());
+            matches!((e.speedup.as_ref(), parent), (Some(s), Some(ps)) if s.ci_low > ps.speedup)
+        };
+        let edits: Vec<usize> = (0..evals.len()).filter(|&i| evals[i].candidate.origin.contains("+asm:")).collect();
+        if !edits.is_empty() {
+            let correct = edits.iter().filter(|&&i| evals[i].correct()).count();
+            let wins = edits.iter().filter(|&&i| evals[i].correct() && edit_wins(i)).count();
+            self.log(format!("  assembly edits: {} tried, {correct} correct, {wins} clearly faster than the kernel they edit", edits.len()));
+        }
         let mut order: Vec<usize> =
-            (0..evals.len()).filter(|&i| evals[i].correct() && evals[i].speedup.as_ref().is_some_and(|s| s.speedup > 1.0 + min_imp)).collect();
+            (0..evals.len()).filter(|&i| evals[i].correct() && evals[i].speedup.as_ref().is_some_and(|s| s.speedup > 1.0 + min_imp) && edit_wins(i)).collect();
         order.sort_by(|&a, &b| evals[b].score().total_cmp(&evals[a].score()));
         for &i in order.iter().take(budget.finalists) {
             let mut ev = evals[i].clone();
@@ -850,10 +907,28 @@ impl Lab {
 
     /// Run every lab gate on one given kernel (used by `verify` for the
     /// kernels inside a port patch).
-    pub fn check(&mut self, function: &str, lang: SourceLang, source: &str, flags: Vec<String>, captured: Vec<Case>) -> Result<(Contract, Evaluation)> {
+    /// `upstream`: the C/IR an assembly kernel was compiled from (the
+    /// sanitizer gate runs on it).
+    pub fn check(
+        &mut self,
+        function: &str,
+        lang: SourceLang,
+        source: &str,
+        flags: Vec<String>,
+        upstream: Option<Upstream>,
+        captured: Vec<Case>,
+    ) -> Result<(Contract, Evaluation)> {
         let mut ks = self.start_kernel(function, None, captured)?;
         let mut c = Candidate::new(&ks.contract, &self.tc, "patch", None, lang, source.to_string(), flags);
         c.assumptions = declared_assumptions(source);
+        if let Some(up) = &upstream {
+            for a in declared_assumptions(&up.source) {
+                if !c.assumptions.contains(&a) {
+                    c.assumptions.push(a);
+                }
+            }
+        }
+        c.upstream = upstream;
         let mut ev = self.evaluate(&mut ks, c, 0);
         if ev.correct() {
             self.finalize(&mut ks, &mut ev, false);

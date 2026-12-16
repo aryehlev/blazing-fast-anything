@@ -6,6 +6,7 @@
 //! testing, fuzzing, memory checks, benchmarks) is the same as for any other
 //! candidate. The model never sees the held-out verification seed.
 
+use crate::codegen::SourceLang;
 use crate::config::AiCfg;
 use crate::proc;
 use anyhow::{anyhow, bail, Context, Result};
@@ -203,7 +204,7 @@ impl Provider for CommandProvider {
 /// What a model returned, before any verification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Proposal {
-    pub lang: crate::codegen::SourceLang,
+    pub lang: SourceLang,
     pub source: String,
     pub assumptions: Vec<String>,
     pub rationale: String,
@@ -211,7 +212,6 @@ pub struct Proposal {
 
 /// Extract the first code block and the declared assumptions.
 pub fn parse_response(text: &str) -> Result<Proposal> {
-    use crate::codegen::SourceLang;
     let mut blocks: Vec<(String, String)> = vec![];
     let mut lines = text.lines();
     while let Some(l) = lines.next() {
@@ -261,18 +261,23 @@ whose result you cannot reproduce exactly (overflow, exceptions, unusual values)
 lists an approved float tolerance. No reassociation of float sums without it.\n\
 3. Pointers may be NULL when the length is 0. Buffers are aligned only to their element size and are \
 immediately followed by unmapped memory: never read past the end. Never write to const inputs.\n\
-4. No global state, I/O, threads, or allocation unless unavoidable. You may use intrinsics for the listed CPU \
-features (immintrin.h / arm_neon.h) with runtime-independent code paths.\n\
-5. Answer with one ```c block (or ```asm / ```llvm) containing the whole translation unit (include \
-\"bfa_kernel.h\"), then one ```json block: {\"assumptions\": [fact ids you rely on beyond the language facts], \
-\"rationale\": \"...\"}. Only cite fact ids that appear in the contract; invented preconditions are rejected.";
+4. No global state, I/O, threads, or allocation unless unavoidable. You may use any instruction of the listed \
+CPU features.\n\
+5. Assembly is what ships: C and LLVM IR are compiled to assembly, which is then assembled, verified and \
+delivered. Prefer to answer with one ```asm block holding the complete assembly file for the target \
+(GNU syntax, AT&T on x86-64): it must define the global symbol from the header with the platform's C calling \
+convention, and it is assembled as-is. You may instead answer with one ```c block (the whole translation unit, \
+including \"bfa_kernel.h\"; intrinsics allowed) or one ```llvm block. Then one ```json block: \
+{\"assumptions\": [fact ids you rely on beyond the language facts], \"rationale\": \"...\"}. Only cite fact ids \
+that appear in the contract; invented preconditions are rejected.";
 
 pub struct PromptContext<'a> {
     pub contract: &'a bfa_core::Contract,
     pub target: String,
-    pub parent_source: Option<&'a str>,
+    pub parent_source: Option<(SourceLang, &'a str)>,
     pub parent_result: Option<String>,
-    pub asm_excerpt: Option<String>,
+    /// The parent's assembly (the file that was measured).
+    pub parent_asm: Option<String>,
     pub mca: Option<String>,
     pub failures: &'a [String],
     pub profile_share: Option<f64>,
@@ -294,11 +299,18 @@ pub fn build_prompt(cx: &PromptContext) -> String {
     if let Some(s) = cx.profile_share {
         p.push_str(&format!("This function accounts for {:.1}% of profiled application time.\n", s * 100.0));
     }
-    if let Some(src) = cx.parent_source {
-        p.push_str(&format!("\n# Current best candidate\n{}\n```c\n{}\n```\n", cx.parent_result.clone().unwrap_or_default(), src.trim()));
-    }
-    if let Some(a) = &cx.asm_excerpt {
-        p.push_str(&format!("\nIts generated assembly (excerpt):\n```\n{a}\n```\n"));
+    match (cx.parent_source, &cx.parent_asm) {
+        (Some((SourceLang::Asm, _)), Some(a)) => {
+            p.push_str(&format!("\n# Current best candidate (assembly)\n{}\n```asm\n{a}\n```\n", cx.parent_result.clone().unwrap_or_default()));
+        }
+        (Some((lang, src)), asm) => {
+            let fence = if lang == SourceLang::LlvmIr { "llvm" } else { "c" };
+            p.push_str(&format!("\n# Current best candidate\n{}\n```{fence}\n{}\n```\n", cx.parent_result.clone().unwrap_or_default(), src.trim()));
+            if let Some(a) = asm {
+                p.push_str(&format!("\nThe assembly it compiles to (what was measured):\n```asm\n{a}\n```\n"));
+            }
+        }
+        (None, _) => {}
     }
     if let Some(m) = &cx.mca {
         p.push_str(&format!("llvm-mca static estimate: {m}\n"));
@@ -310,9 +322,10 @@ pub fn build_prompt(cx: &PromptContext) -> String {
         }
     }
     p.push_str(
-        "\n# Task\nWrite a faster kernel. Consider: removing per-element overflow checks by proving block-wise \
-bounds (and falling back when a block could overflow), SIMD with multiple independent accumulators, unrolling, \
-branch-free selection, better memory access patterns, and algorithmic improvements. Keep exact semantics.\n",
+        "\n# Task\nWrite a faster kernel, preferably as assembly for this CPU. Consider: removing per-element overflow \
+checks by proving block-wise bounds (and falling back when a block could overflow), SIMD with multiple independent \
+accumulators, unrolling, instruction scheduling, branch-free selection, better memory access patterns, and \
+algorithmic improvements. Keep exact semantics.\n",
     );
     p
 }
@@ -320,7 +333,6 @@ branch-free selection, better memory access patterns, and algorithmic improvemen
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::SourceLang;
 
     #[test]
     fn parses_code_and_assumptions() {

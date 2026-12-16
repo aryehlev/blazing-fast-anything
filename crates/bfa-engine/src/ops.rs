@@ -302,7 +302,7 @@ pub fn doctor(cx: &Ctx) -> Result<Response> {
 
 // ====================================================================== languages
 pub fn languages() -> Response {
-    let t = "python   built-in adapter\n         same-language: built-in recipes, configured model, external agent (--agent)\n         port: verified C/asm/LLVM-IR kernels behind exact-type glue with fallback (bfa_native/)\n         replay: captured calls (any picklable-like value), held-out cases, generated cases, planted bugs\nother    any program speaking the BFA adapter protocol ([project] language = \"<command>\"), see docs/ADAPTER_PROTOCOL.md\n         compiled projects: `bfa tune` searches build flags with interleaved, controlled timing\n";
+    let t = "python   built-in adapter\n         same-language: built-in recipes, configured model, external agent (--agent)\n         port: verified assembly kernels (from C, LLVM IR or assembly; flag and instruction-level search; CPU-feature gated) behind exact-type glue with fallback (bfa_native/)\n         replay: captured calls (any picklable-like value), held-out cases, generated cases, planted bugs\nother    any program speaking the BFA adapter protocol ([project] language = \"<command>\"), see docs/ADAPTER_PROTOCOL.md\n         compiled projects: `bfa tune` searches build flags with interleaved, controlled timing\n";
     Response::new("languages", "ready", "python built in; others via the adapter protocol").with_text(t.into())
 }
 
@@ -722,7 +722,7 @@ pub fn new_attempt(cx: &Ctx, s: &mut Session, strategy: Strategy, focus: Vec<Str
         strategy,
         focus,
         scope,
-        language: if port { "c".into() } else { "python".into() },
+        language: if port { "asm".into() } else { "python".into() },
         state: "prepared".into(),
         patch_sha: None,
         notes: vec![],
@@ -742,7 +742,7 @@ pub fn brief(cx: &Ctx, cfg: &Config, s: &Session, a: &Attempt, feedback: Option<
     let _ = writeln!(t, "# BFA attempt {} — {}\n", a.id, a.strategy.as_str());
     let _ = writeln!(t, "Make the focus function(s) faster without changing behaviour.\n");
     let _ = writeln!(t, "- Workspace: `{}` (a private checkout of a frozen snapshot)", ws.display());
-    let _ = writeln!(t, "- Edit only: {}{}", a.scope.join(", "), if a.language == "c" { " and bfa_native/kernels/*/kernel.c" } else { "" });
+    let _ = writeln!(t, "- Edit only: {}{}", a.scope.join(", "), if a.port() { " and bfa_native/kernels/*/kernel.s (or its origin kernel.c)" } else { "" });
     let _ = writeln!(t, "- Focus: {}\n", a.focus.join(", "));
     let _ = writeln!(t, "## Rules\n");
     let _ = writeln!(
@@ -751,8 +751,11 @@ pub fn brief(cx: &Ctx, cfg: &Config, s: &Session, a: &Attempt, feedback: Option<
     );
     let _ = writeln!(t, "2. Change only the focus functions. New helpers must be private (`_name`). No module-level changes, no new dependencies.");
     let _ = writeln!(t, "3. Do not edit tests, workloads or bfa.toml; the verifier reconstructs your change in fresh checkouts.");
-    if a.language == "c" {
-        let _ = writeln!(t, "4. Native kernels: edit only `kernel.c` (and the flags in kernels.json `flags`); `glue.c`, `bfa_kernel.h` and `cflags` are regenerated and must match. Return BFA_FALLBACK for any input you do not handle exactly.");
+    if a.port() {
+        let _ = writeln!(
+            t,
+            "4. Native kernels: `kernel.s` is the kernel (the assembly that is verified, built and shipped). Edit it directly, or edit its origin `kernel.c` and run `python3 bfa_native/build.py --regen` to recompile it (that replaces kernel.s). You may change kernels.json `flags`; `glue.c`, `bfa_kernel.h`, `cflags` and `target` are recomputed and must match (hand-edited assembly must list every ISA extension it may use in `target.features`). Return BFA_FALLBACK for any input you do not handle exactly."
+        );
     }
     let _ = writeln!(t, "\n## How it is judged\n");
     let _ = writeln!(

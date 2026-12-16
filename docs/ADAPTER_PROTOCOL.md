@@ -144,10 +144,14 @@ the module is imported, the hook calls
 `bfa_native.install(__file__, globals())`. The runtime then:
 
 1. matches the module's file against `kernels.json`;
-2. loads `_build/<ext>` (built by `bfa_native/build.py`);
-3. binds the original function for fallback;
-4. replaces the global name with the native entry point.
+2. checks the kernel's `target` (arch, OS, instruction-set extensions)
+   against this machine;
+3. loads `_build/<ext>`, built by `bfa_native/build.py`, which assembles
+   `kernel.s` and compiles the glue;
+4. binds the original function for fallback;
+5. replaces the global name with the native entry point.
 
-A missing build, `BFA_DISABLE=1`, or a second copy of the module leaves the
-original in place. `bfa_native.status()` reports the state, calls and
+The original stays in place on a CPU without the target's extensions (state
+`unsupported-cpu`), with a missing build, with `BFA_DISABLE=1`, or for a
+second copy of the module. `bfa_native.status()` reports the state, calls and
 fallbacks of each kernel.
