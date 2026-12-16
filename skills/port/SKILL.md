@@ -1,26 +1,26 @@
 ---
 name: port
-description: Move a measured numeric or byte-processing hot function into a verified native kernel that ships as assembly, with BlazinglyFastAnything (the bfa MCP tools), or judge whether a port is worth it. Use when a bfa scan marks a target as portable or the user asks for a native, C or assembly speedup.
+description: Move a measured numeric or byte-processing hot function into a verified native kernel that ships as assembly, with BlazinglyFastAnything (the bfa MCP tools), or judge whether a port is worth it. Use when a bfa scan marks a target as portable or the user asks for a native or assembly speedup.
 ---
 
 # Port a hot function to a native kernel
 
 1. Start from a scan (`bfa:profile`). A target shows `native: true` when its
    types fit the kernel ABI: lists of int or float, bytes, bytearray, and int,
-   float or bool scalars. `lowerable: true` means BFA can translate it to C
-   exactly. If the time is in I/O or in callees, say so: a port will not
+   float or bool scalars. `lowerable: true` means BFA can lower it exactly
+   (the compiler then generates its assembly). If the time is in I/O or in callees, say so: a port will not
    help.
 2. Call `bfa_contract` with the function to see what a kernel must preserve:
    its types, facts with their provenance, and any developer domain.
 3. Call `bfa_go` with `port: true` and the `focus`. It runs the lab search
    and packages the winner into `bfa_native/`, then verifies the whole
    patch. The search covers:
-   * the exact C lowering, compiled to assembly;
+   * the exact lowering, generated as assembly by the compiler;
    * compiler flags;
    * assembly-level edits (loop alignment, and swaps of independent
      instructions);
-   * the user's candidates;
-   * a model, if one is configured.
+   * the user's hand-written `.s` kernels;
+   * a model writing assembly, if one is configured.
 
    Report the verdict, the level (a port needs at least `[native]
    min_level`, V3 by default) and the workload speedup. Also say whether an
@@ -28,26 +28,26 @@ description: Move a measured numeric or byte-processing hot function into a veri
    log has an `assembly edits:` line.
 4. To write or tune a kernel yourself, call `bfa_prepare` with `port: true`
    and the `focus`. In `data.workspace`, the kernel is
-   `bfa_native/kernels/<symbol>/kernel.s`, the assembly that is verified and
-   shipped. `kernel.c` beside it is its origin.
-   * To write assembly, edit `kernel.s`. Keep the global symbol and the C
-     calling convention. Assembly that is not the compiler's output for
-     `kernel.c` may use any extension of this CPU, so set
-     `bfa_native/kernels.json` `target.features` to every extension it may
-     use. Verification prints the exact list if it is short.
-   * To write C, edit `kernel.c`, then run `python3 bfa_native/build.py
-     --regen` in the workspace. This recompiles it to `kernel.s` and
-     replaces any assembly edits.
+   `bfa_native/kernels/<symbol>/kernel.s`: the assembly that is verified and
+   shipped, and the only kernel source. Edit it directly; do not add C.
+   Keep the global symbol and the C calling convention that `bfa_kernel.h`
+   documents (GNU assembler syntax, AT&T on x86-64).
+   * `bfa_native/kernels.json` `target.features` must list every
+     instruction-set extension your instructions use (cpuinfo names, such as
+     `avx2`, `fma`, `bmi2`). Verification reads the instructions and names
+     any missing extension, so copy the list it prints. Do not put
+     instructions in `.byte`/`.inst` data: they count as needing every
+     extension of the CPU.
+   * You may also change the `flags` in `kernels.json` (they pass `-m`
+     target options to the assembler). `glue.c`, `bfa_kernel.h` and `cflags`
+     are regenerated during verification and must match.
 
-   You may also change the `flags` in `kernels.json`. `glue.c`,
-   `bfa_kernel.h`, `cflags` and the target's arch and OS are regenerated or
-   checked during verification and must match. Return `BFA_FALLBACK` for
-   any input you do not handle exactly. The original Python then runs, so
-   overflow, bigints and exceptions stay correct. If the kernel relies on a
-   contract fact, declare it in a `bfa:assumes <fact id>` comment
-   (`/* ... */` in C, `#` or `//` in assembly). Then call `bfa_verify`.
-5. Read the native checks: the guard-page harness, sanitizers, differential
-   and edge-case gates, and exhaustive proof for finite domains. Also check
+   Return `BFA_FALLBACK` (1) for any input you do not handle exactly. The
+   original Python then runs, so overflow, bigints and exceptions stay
+   correct. If the kernel relies on a contract fact, declare it in a
+   `bfa:assumes <fact id>` comment (`#` or `//`). Then call `bfa_verify`.
+5. Read the native checks: the guard-page harness, differential and
+   edge-case gates, and exhaustive proof for finite domains. Also check
    the replay's native call count, which shows the kernel actually ran.
    Compare with a same-language attempt (`bfa:optimize`) when a simpler fix
    might do as well.

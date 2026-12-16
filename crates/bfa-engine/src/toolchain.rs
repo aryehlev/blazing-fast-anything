@@ -34,8 +34,8 @@ pub struct Toolchain {
 }
 
 /// Instruction-set extensions: the compiler's macro and the name Linux
-/// reports in `/proc/cpuinfo`. These are the extensions a compiler emits on
-/// its own; a kernel that needs one must not run on a CPU without it.
+/// reports in `/proc/cpuinfo`. The CPU's features are read against these
+/// names; [`crate::isa`] maps a kernel's instructions onto them.
 pub const X86_ISA: &[(&str, &str)] = &[
     ("__SSE3__", "pni"),
     ("__SSSE3__", "ssse3"),
@@ -72,6 +72,10 @@ pub const X86_ISA: &[(&str, &str)] = &[
     ("__SHA__", "sha_ni"),
     ("__ADX__", "adx"),
     ("__PRFCHW__", "3dnowprefetch"),
+    ("__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16", "cx16"),
+    ("__LAHF_SAHF__", "lahf_lm"),
+    ("__RDRND__", "rdrand"),
+    ("__RDSEED__", "rdseed"),
 ];
 pub const ARM_ISA: &[(&str, &str)] = &[
     ("__ARM_FEATURE_SVE", "sve"),
@@ -85,7 +89,10 @@ pub const ARM_ISA: &[(&str, &str)] = &[
     ("__ARM_FEATURE_CRC32", "crc32"),
     ("__ARM_FEATURE_ATOMICS", "atomics"),
     ("__ARM_FEATURE_AES", "aes"),
+    ("__ARM_FEATURE_AES", "pmull"),
+    ("__ARM_FEATURE_SHA2", "sha1"),
     ("__ARM_FEATURE_SHA2", "sha2"),
+    ("__ARM_FEATURE_RCPC", "lrcpc"),
     ("__ARM_FEATURE_SHA3", "sha3"),
     ("__ARM_FEATURE_SHA512", "sha512"),
     ("__ARM_FEATURE_JCVT", "jscvt"),

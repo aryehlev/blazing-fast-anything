@@ -95,19 +95,27 @@ assembly the artifact throughout:
 | Phase 1b | Phase 1c | Why |
 |---|---|---|
 | the lab compiled C straight to an object; `kernel.s` was a side artifact | every candidate is compiled to `kernel.s`, and the object is assembled from that file alone | the lab measures and verifies the exact instructions |
-| search = compiler flags + AI (C) | + constrained assembly mutations of the best kernel each generation (loop alignment on any arch; swaps of adjacent independent instructions in the innermost x86-64 loop under a conservative def/use model); AI asked for complete assembly, shown the parent's | the original plan's step one for superoptimization, instead of the compiler's choice only |
+| search = compiler flags + AI (C) | + constrained assembly mutations of the best kernel each generation (loop alignment on any arch; swaps of adjacent independent instructions in the innermost x86-64 loop under a conservative def/use model); AI answers must be complete assembly files (C/IR answers are rejected) and are shown the parent's | the original plan's step one for superoptimization, instead of the compiler's choice only |
+| user candidates in C, LLVM IR or assembly | hand-written kernels are `.s` files (`.x86_64.`/`.aarch64.` in the name restricts one to its architecture) | the kernel is assembly from end to end |
 | any faster finalist could win | an assembly edit must beat the kernel it edits (CI low > parent speedup) | do not ship a hand-unreadable diff for noise |
-| the port ships `kernel.c`; `build.py` compiles it on the target | the port ships `kernel.s` byte for byte, with its C/IR origin beside it (unbuilt) and a provenance line; `build.py` assembles, skips other platforms, `--regen` recompiles from the origin | what runs is what was verified, and the origin stays reviewable and editable |
-| no target check | the manifest `target` = arch, OS, ISA extensions (from the compiler's predefined macros for the flags, or every extension of the verifying CPU for assembly that is not compiler output); the runtime keeps Python on any CPU without them; the audit recomputes the target and fails if the manifest claims less | no SIGILL on another machine, and no stale or under-declared port passes |
-| sanitizers skipped for anything but C | sanitizers run on the C origin of an edited kernel | the strongest memory evidence available stays on |
+| the port ships `kernel.c`; `build.py` compiles it on the target | the port ships `kernel.s` byte for byte and no C kernel; a header comment states the extensions it needs and where it came from; `build.py` assembles it and skips other platforms | what runs is what was verified, and there is one kernel source to read and edit |
+| no target check | the manifest `target` = arch, OS, ISA extensions, read from the assembly's own instructions (`isa.rs`: per-mnemonic and per-register tables for x86-64 and AArch64, cross-checked against compiler output at several `-march` levels; AVX-512/SVE count as their whole family, unknown instructions or bytes in code as every extension of the verifying CPU); the runtime keeps Python on any CPU without them; the audit rescans and fails if the manifest claims less | no SIGILL on another machine, no under-declared port passes, and no C is needed to know what assembly needs |
+| sanitizers skipped for anything but C | during the search, sanitizers also run on the lowering an edited kernel was compiled from; `bfa verify` judges `kernel.s` with the guard-page harness | sanitizers instrument compiler input, not assembly |
 
 * **Exit criteria met:** end-to-end tests show the search trying assembly
-  edits, a port shipping `kernel.s` plus its origin with the right target,
-  the runtime refusing a kernel whose extensions the CPU lacks or that was
-  built for another architecture, a stale `kernel.s` (origin edited without
-  `--regen`) rejected, and the regenerated, over-reading kernel rejected by
-  the guard pages. Unit tests cover the def/use model, including the unsound
-  swaps it must refuse.
+  edits, a port shipping `kernel.s` and no C with the right target, the
+  runtime refusing a kernel whose extensions the CPU lacks or that was built
+  for another architecture, a hand-written AVX kernel rejected while its
+  manifest claims the baseline, and, once declared, rejected by the guard
+  pages for reading past the end. Unit tests cover the def/use model,
+  including the unsound swaps it must refuse, and the instruction scan
+  against clang's output for x86-64 (baseline to `-march=native`) and
+  AArch64 (baseline, LSE, FP16, SVE).
+* **Still C, by design:** the boundary glue (`glue.c`, generated; it is the
+  CPython calling convention and must be compiled against the importing
+  Python's headers), and the lowering's route to assembly (BFA lowers to C
+  and the compiler generates the assembly; the C is not kept). A direct
+  Python-to-assembly backend would remove the second.
 * **Not verified:** AArch64 and macOS. The code paths exist (loop alignment,
   `-mcpu`, `//` comments, the sysctl CPU check), but no run on those
   platforms has been done.

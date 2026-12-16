@@ -144,8 +144,8 @@ the module is imported, the hook calls
 `bfa_native.install(__file__, globals())`. The runtime then:
 
 1. matches the module's file against `kernels.json`;
-2. checks the kernel's `target` (arch, OS, instruction-set extensions)
-   against this machine;
+2. checks the kernel's `target` (arch, OS, and the instruction-set
+   extensions BFA read from the kernel's instructions) against this machine;
 3. loads `_build/<ext>`, built by `bfa_native/build.py`, which assembles
    `kernel.s` and compiles the glue;
 4. binds the original function for fallback;

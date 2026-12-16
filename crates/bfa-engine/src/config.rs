@@ -219,7 +219,8 @@ pub struct Native {
     pub enabled: bool,
     /// `native`, or a CPU name understood by the compiler (e.g. `x86-64-v3`).
     pub cpu: String,
-    /// Preferred C compiler (`clang` can also build LLVM IR candidates).
+    /// Preferred compiler: the code generator for the lowering, the
+    /// assembler driver, and the compiler for the boundary glue.
     pub compiler: String,
     pub extra_cflags: Vec<String>,
     /// Minimum kernel verification level for a port.
@@ -362,7 +363,8 @@ pub struct KernelCfg {
     pub function: String,
     /// Inferred contract facts the developer approves kernels to rely on.
     pub approve: Vec<String>,
-    /// Hand-written candidate files (.c, .s, .ll), relative to the project root.
+    /// Hand-written assembly kernels (`.s`), relative to the project root. A
+    /// name containing `.x86_64.` or `.aarch64.` is skipped on other machines.
     pub candidates: Vec<String>,
     pub domain: BTreeMap<String, ParamDomain>,
     pub equal_len: Vec<Vec<String>>,

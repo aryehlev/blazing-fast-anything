@@ -17,7 +17,7 @@
 
 use crate::adapter::{adapter_command, Adapter, RpcError};
 use crate::ai::{self, build_prompt, parse_response, PromptContext, Provider};
-use crate::codegen::{self, build, expand_flags, Built, Candidate, Glue, SourceLang, Upstream, FLAG_SPACE, TOLERANT_FLAG_SPACE};
+use crate::codegen::{self, build, expand_flags, Built, Candidate, Glue, SourceLang, FLAG_SPACE, TOLERANT_FLAG_SPACE};
 use crate::config::{Config, KernelCfg};
 use crate::harness;
 use crate::model::Target;
@@ -619,10 +619,15 @@ impl Lab {
         }
         for file in kc.map(|k| k.candidates.clone()).unwrap_or_default() {
             let path = self.root.join(&file);
-            let Some(lang) = SourceLang::from_path(&path) else {
-                notes.push(format!("{file}: unknown candidate type (use .c, .s or .ll)"));
+            let Some(lang @ SourceLang::Asm) = SourceLang::from_path(&path) else {
+                notes.push(format!("{file}: hand-written kernels are assembly files (.s)"));
                 continue;
             };
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if let Some(arch) = ["x86_64", "aarch64"].into_iter().find(|a| name.contains(&format!(".{a}."))).filter(|a| *a != self.tc.arch) {
+                notes.push(format!("{file}: written for {arch}, this machine is {}", self.tc.arch));
+                continue;
+            }
             match std::fs::read_to_string(&path) {
                 Ok(src) => {
                     let mut c = Candidate::new(&ks.contract, &self.tc, &format!("user:{file}"), None, lang, src.clone(), base_flags.clone());
@@ -650,7 +655,6 @@ impl Lab {
         let prompt = build_prompt(&PromptContext {
             contract: &ks.contract,
             target: self.tc.describe(),
-            parent_source: parent.map(|p| (p.candidate.lang, p.candidate.source.as_str())),
             parent_result,
             parent_asm: parent.and_then(|p| p.built.as_ref()).and_then(|b| b.asm.as_ref()).and_then(|a| codegen::asm_listing(a, 400)),
             mca: parent.and_then(|p| p.mca.clone()),
@@ -905,30 +909,12 @@ impl Lab {
         report
     }
 
-    /// Run every lab gate on one given kernel (used by `verify` for the
-    /// kernels inside a port patch).
-    /// `upstream`: the C/IR an assembly kernel was compiled from (the
-    /// sanitizer gate runs on it).
-    pub fn check(
-        &mut self,
-        function: &str,
-        lang: SourceLang,
-        source: &str,
-        flags: Vec<String>,
-        upstream: Option<Upstream>,
-        captured: Vec<Case>,
-    ) -> Result<(Contract, Evaluation)> {
+    /// Run every lab gate on one given assembly kernel (used by `verify`
+    /// for the `kernel.s` files inside a port patch).
+    pub fn check(&mut self, function: &str, asm: &str, flags: Vec<String>, captured: Vec<Case>) -> Result<(Contract, Evaluation)> {
         let mut ks = self.start_kernel(function, None, captured)?;
-        let mut c = Candidate::new(&ks.contract, &self.tc, "patch", None, lang, source.to_string(), flags);
-        c.assumptions = declared_assumptions(source);
-        if let Some(up) = &upstream {
-            for a in declared_assumptions(&up.source) {
-                if !c.assumptions.contains(&a) {
-                    c.assumptions.push(a);
-                }
-            }
-        }
-        c.upstream = upstream;
+        let mut c = Candidate::new(&ks.contract, &self.tc, "patch", None, SourceLang::Asm, asm.to_string(), flags);
+        c.assumptions = declared_assumptions(asm);
         let mut ev = self.evaluate(&mut ks, c, 0);
         if ev.correct() {
             self.finalize(&mut ks, &mut ev, false);

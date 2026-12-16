@@ -560,37 +560,6 @@ pub fn comment(arch: &str) -> &'static str {
     }
 }
 
-/// `text` without its leading comment lines (the header a port adds).
-pub fn strip_comment_header(text: &str) -> &str {
-    let mut rest = text;
-    while let Some(line) = rest.lines().next() {
-        let t = line.trim_start();
-        if !(t.starts_with('#') || t.starts_with("//")) {
-            break;
-        }
-        rest = rest.get(line.len() + 1..).unwrap_or("");
-    }
-    rest
-}
-
-/// Do two assembly files contain the same instructions (as a multiset,
-/// ignoring order, alignment directives and comments)? Then neither needs
-/// an instruction-set extension the other does not.
-pub fn same_instructions(a: &str, b: &str) -> bool {
-    let bag = |t: &str| {
-        let mut v: Vec<String> = t
-            .lines()
-            .filter_map(|l| match classify(l) {
-                Line::Insn { mnemonic, operands } => Some(format!("{mnemonic} {}", operands.join(","))),
-                _ => None,
-            })
-            .collect();
-        v.sort();
-        v
-    };
-    bag(a) == bag(b)
-}
-
 /// Up to `n` mutations of `text` for `arch`: `(label, assembly)`.
 pub fn mutations(text: &str, arch: &str, n: usize, rng: &mut Rng) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
@@ -757,10 +726,8 @@ k:
             assert_eq!(x, y, "a mutation only reorders instructions and changes alignment");
         }
         assert!(mutations(LOOP, "aarch64", 4, &mut rng).iter().all(|(l, _)| l.starts_with("align")));
-        assert!(ms.iter().all(|(_, m)| same_instructions(m, LOOP)));
-        assert!(!same_instructions(LOOP, &LOOP.replace("vaddsd", "vmulsd")));
-        let with_header = format!("# one\n# two\n{LOOP}");
-        assert_eq!(strip_comment_header(&with_header), LOOP);
+        // ...so a mutation never changes what the instructions need.
+        assert!(ms.iter().all(|(_, m)| crate::isa::scan(m, "x86_64") == crate::isa::scan(LOOP, "x86_64")));
         assert!(mutations("f:\n\tret\n", "x86_64", 4, &mut rng).is_empty());
     }
 }

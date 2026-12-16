@@ -12,6 +12,7 @@ pub mod codegen;
 pub mod config;
 pub mod go;
 pub mod harness;
+pub mod isa;
 pub mod lab;
 pub mod mcp;
 pub mod model;

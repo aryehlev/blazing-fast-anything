@@ -35,10 +35,11 @@ finalists = 2
 [ai]
 provider = "none"          # anthropic | openai | command — see README
 
-# A hand-written candidate joins the lab search for this function.
+# A hand-written assembly kernel joins the lab search for this function
+# (`.x86_64.` in the name: other architectures skip it).
 [[kernel]]
 function = "kernels.sum_squares"
-candidates = ["candidates/sum_squares_wide.c"]
+candidates = ["candidates/sum_squares_wide.x86_64.s"]
 
 # n <= 0 never terminates in the original, so the developer restricts the
 # domain. The boundary guard sends anything outside it to the original, and
