@@ -1,0 +1,17 @@
+# Mode A: keep the code, tune the build. Run:  bfa -C examples/c-tune tune
+[project]
+name = "c-tune"
+
+[objective]
+min_improvement = 0.05
+
+[tune]
+preset = "c"                                  # -O3, -march=native, LTO combinations
+build = "make -s -B CC=cc OUT=$BFA_OUT"       # $BFA_OUT: one output dir per variant → interleaved timing
+test = "$BFA_OUT/app --check"                 # a variant that breaks behaviour is rejected
+bench = "$BFA_OUT/app"                        # prints `bfa-metric: <seconds>` (else wall time is used)
+rounds = 9
+
+[[tune.variant]]
+name = "O1"                                   # custom variants can be added alongside the preset
+env = { CFLAGS = "-O1" }

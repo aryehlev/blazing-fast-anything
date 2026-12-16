@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/bfa-core", "crates/bfa-engine", "crates/bfa-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+repository = "https://github.com/aryehlev/blazing-fast-anything"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+sha2 = "0.10"
+
+[profile.release]
+debug = 1

@@ -1,0 +1,13 @@
+[package]
+name = "bfa-engine"
+description = "BlazinglyFastAnything engine: adapters, codegen, verification pipeline, benchmarking, AI providers and search"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bfa-core = { path = "../bfa-core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

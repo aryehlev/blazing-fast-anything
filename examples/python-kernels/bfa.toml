@@ -1,0 +1,55 @@
+# Example: hot paths of an (illustrative) real-time bidding service.
+# Run from the repository root:  bfa -C examples/python-kernels optimize
+
+[project]
+name = "python-kernels"
+adapter = "python"
+test_command = "python3 -m unittest -q"      # V4: the suite runs with each finalist installed
+replay_command = "python3 workload.py"       # V4: stdout must be byte-identical; also timed end to end
+workload = "workload.py"                     # profiled in-process; real arguments are captured from it
+
+[objective]
+metric = "Median"
+min_improvement = 0.10
+confidence = 0.95
+min_level = "V3"
+
+[budget]
+generations = 2
+beam_width = 2
+max_candidates = 10
+finalists = 2
+
+[ai]
+provider = "none"          # anthropic | openai | command — see README
+
+[[kernel]]
+function = "kernels.sum_squares"
+candidates = ["candidates/sum_squares_wide.c"]
+
+[[kernel]]
+function = "kernels.count_eligible_bids"
+
+[[kernel]]
+function = "kernels.dot"
+
+[[kernel]]
+function = "kernels.fnv1a32"
+
+[[kernel]]
+function = "kernels.scale_in_place"
+
+[[kernel]]
+function = "kernels.close_pairs"
+
+[[kernel]]
+function = "kernels.rms"
+
+# n <= 0 never terminates in the original, so the developer restricts the
+# domain. The boundary guard sends anything outside it to the original, and
+# the finite domain lets BFA prove equivalence by exhaustive enumeration (V5).
+[[kernel]]
+function = "kernels.collatz_steps"
+[kernel.domain.n]
+min = 1
+max = 65536
