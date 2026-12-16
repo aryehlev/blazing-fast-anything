@@ -14,8 +14,14 @@ output reproduces Python semantics *exactly* or declines the input:
 * anything that would raise (IndexError, ZeroDivisionError, ValueError,
   OverflowError, UnboundLocalError, a failing assert) returns BFA_FALLBACK.
 
-Only the baseline instruction set is used (SSE2 on x86-64, ARMv8.0 on
-AArch64). The lowering is *not* trusted: its output is just another
+Only the baseline instruction set is used (SSE2 on x86-64, ARMv8.0 with
+Advanced SIMD on AArch64). Loops that count the elements of a float list
+meeting a condition, or that rewrite each element of a float list from
+itself and loop-invariant values, run two lanes per instruction: each lane
+is the same IEEE operation the scalar code would do on that element, and the
+count is exact integer arithmetic, so the result is identical. Leftover
+elements run through the scalar loop. `if test: n += c` adds the truth of
+the test instead of branching on it. The lowering is *not* trusted: its output is just another
 candidate and goes through the same differential, fuzzing and memory gates as
 AI output.
 """
@@ -32,6 +38,8 @@ EXACT53 = 1 << 53
 INT64_MIN, INT64_MAX = -(1 << 63), (1 << 63) - 1
 SIGN = 1 << 63
 MAX_INT_ARGS = {"x86_64": 6, "aarch64": 8}
+VEC_STEP = 4  # elements per vector iteration: two registers of two f64 lanes
+WRAP = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.BitAnd: "and", ast.BitOr: "or", ast.BitXor: "xor"}
 
 CMP = {"Eq": "eq", "NotEq": "ne", "Lt": "lt", "LtE": "le", "Gt": "gt", "GtE": "ge"}
 SWAP = {"eq": "eq", "ne": "ne", "lt": "gt", "le": "ge", "gt": "lt", "ge": "le"}
@@ -39,6 +47,39 @@ SWAP = {"eq": "eq", "ne": "ne", "lt": "gt", "le": "ge", "gt": "lt", "ge": "le"}
 
 class Unsupported(Exception):
     pass
+
+
+def _names(node):
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+
+
+def _increment(st):
+    """`n += c` or `n = n + c` with an int literal c: (n, c), else None."""
+    if isinstance(st, ast.AugAssign) and isinstance(st.op, ast.Add) and isinstance(st.target, ast.Name):
+        n, v = st.target.id, st.value
+    elif isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) \
+            and isinstance(st.value, ast.BinOp) and isinstance(st.value.op, ast.Add) \
+            and isinstance(st.value.left, ast.Name) and st.value.left.id == st.targets[0].id:
+        n, v = st.targets[0].id, st.value.right
+    else:
+        return None
+    if isinstance(v, ast.Constant) and type(v.value) is int and -(1 << 31) <= v.value < (1 << 31) and v.value:
+        return n, v.value
+    return None
+
+
+class _VLoop:
+    """What a vectorizable loop reads and writes."""
+
+    def __init__(self, var, counter, sp):
+        self.var = var          # `for var in sp` (sequence form) ...
+        self.counter = counter  # ... or `for counter in range(...)`, elements as seq[counter]
+        self.sp = sp
+        self.assigned = set()   # names the body assigns
+        self.written = None     # the sequence a map loop rewrites
+        self.seqs = {}          # sequences read at the counter
+        self.count = None       # (n, c) for a counting loop
+        self.target = None      # map loop: the expression stored at xs[counter]
 
 
 class _Unknown(Exception):
@@ -112,6 +153,7 @@ class Lowerer:
         self.local_names = _stores([fn]) - set(self.params)
         self.reassigned = _stores([fn]) & set(self.params)
         self.dry = False
+        self.vectors = True
         self.da = set(self.vars)
         self.loops = []
         self.nonneg = set()   # loop counters known to be >= 0
@@ -434,6 +476,8 @@ class Lowerer:
             self.fail(s, "unsupported augmented assignment target")
 
     def s_If(self, s):
+        if self.flag_increment(s):
+            return
         f = self.f
         before = set(self.da)
         else_l, end = f.label(), f.label()
@@ -482,7 +526,10 @@ class Lowerer:
         if sp:
             ty = sp["elem"]
             k = f.li(0)
-            f.bri("eq", sp["len"], 0, end)
+            if self.vector_loop(s, k, sp["len"], sp, None):
+                f.br("uge", k, sp["len"], end)
+            else:
+                f.bri("eq", sp["len"], 0, end)
             f.place(top)
             self.da = set(before)
             self.assign_name(name, self.load_elem(sp, k)[0], ty, s)
@@ -509,6 +556,8 @@ class Lowerer:
             nonneg_start = start_node is None or self.nonneg_expr(start_node)
             if literal_one:
                 k = f.li(0) if start is None else start
+                if nonneg_start:
+                    self.vector_loop(s, k, stop, None, name)
                 f.br("ge", k, stop, end)
                 # When nothing in the body assigns the loop variable it can be
                 # the counter itself (stepped back once on a normal exit, where
@@ -564,6 +613,312 @@ class Lowerer:
             self.fail(s, "only `for x in <sequence parameter>` and `for i in range(...)` are supported")
         f.place(end)
         self.da = before
+
+    # ---------------------------------------------------------- branchless
+    def flag_increment(self, s):
+        """`if test: n += c` (no else) as `n += c * test`: the same additions,
+        with nothing to mispredict."""
+        if s.orelse or len(s.body) != 1:
+            return False
+        inc = _increment(s.body[0])
+        if not inc:
+            return False
+        n, c = inc
+        if self.vars.get(n) != INT or n not in self.da or not self.flag_ok(s.test, False):
+            return False
+        f = self.f
+        t = self.flag(s.test)
+        if c != 1:
+            t = f.alui("mul", t, c)  # 0 or c
+        cur, _ = self.expr(ast.Name(id=n, ctx=ast.Load(), lineno=s.lineno))
+        self.assign_name(n, f.ovf("add", cur, t, self.fb), INT, s)
+        return True
+
+    def safe_value(self, node):
+        """Evaluates without any path to BFA_FALLBACK: may run where Python's
+        short-circuit would not have run it."""
+        if isinstance(node, ast.Constant):
+            return type(node.value) in (int, float, bool) and (type(node.value) is not int
+                                                               or INT64_MIN <= node.value <= INT64_MAX)
+        if isinstance(node, ast.Name):
+            n = node.id
+            if n in self.params:
+                return not self.params[n]["seq"]
+            if n in self.local_names:
+                return n in self.da
+            return n in self.consts
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Name):
+            p = self.seq_param(node.value)
+            return bool(p) and p["name"] in self.inbounds.get(node.slice.id, ())
+        try:
+            ty = self.type_only(node)
+        except (Unsupported, _Unknown):
+            return False
+        if ty != FLOAT:
+            return False
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+            return all(self.safe_value(x) and self.type_only(x) == FLOAT for x in (node.left, node.right))
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            return self.safe_value(node.operand)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "abs" \
+                and len(node.args) == 1 and not node.keywords:
+            return self.safe_value(node.args[0])
+        return False
+
+    def flag_ok(self, node, eager):
+        """Whether the truth of `node` can be computed as 0/1 without a
+        branch. `eager`: Python might not have evaluated it at all."""
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return self.flag_ok(node.operand, eager)
+        if isinstance(node, ast.BoolOp):
+            return self.flag_ok(node.values[0], eager) and all(self.flag_ok(v, True) for v in node.values[1:])
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]).__name__ in CMP:
+            operands = (node.left, node.comparators[0])
+            try:
+                types = [self.type_only(x) for x in operands]
+            except (Unsupported, _Unknown):
+                return False
+            if FLOAT in types and set(types) != {FLOAT}:
+                return False  # mixed int/float: the exactness check may fall back
+            return not eager or all(self.safe_value(x) for x in operands)
+        if isinstance(node, ast.Name):
+            try:
+                return self.type_only(node) == BOOL and (not eager or self.safe_value(node))
+            except (Unsupported, _Unknown):
+                return False
+        return False
+
+    def flag(self, node):
+        f = self.f
+        if isinstance(node, ast.UnaryOp):
+            return f.alui("xor", self.flag(node.operand), 1)
+        if isinstance(node, ast.BoolOp):
+            t = self.flag(node.values[0])
+            for v in node.values[1:]:
+                t = f.alu("and" if isinstance(node.op, ast.And) else "or", t, self.flag(v))
+            return t
+        if isinstance(node, ast.Name):
+            return self.expr(node)[0]
+        cond = CMP[type(node.ops[0]).__name__]
+        a, ta = self.expr(node.left)
+        right = node.comparators[0]
+        if ta in (INT, BOOL) and isinstance(right, ast.Constant) and type(right.value) in (int, bool):
+            return f.seti(cond, a, int(right.value))
+        b, tb = self.expr(right)
+        a, b, kind = self.compare_operands(a, ta, b, tb)
+        return f.fset(cond, a, b) if kind == FLOAT else f.set(cond, a, b)
+
+    # ------------------------------------------------------------- vectors
+    def vector_shape(self, s, sp, counter):
+        """A _VLoop when loop `s` can run two f64 lanes at a time, else None."""
+        if not self.vectors or self.dry or len(s.body) != 1:
+            return None
+        name = s.target.id
+        if name in self.params:
+            return None
+        # Reads of the loop variable elsewhere would see the last element. A
+        # later `for` over the same name rebinds it before its body runs.
+        inside = {id(x) for loop in ast.walk(self.fn)
+                  if loop is s or (isinstance(loop, ast.For) and isinstance(loop.target, ast.Name)
+                                   and loop.target.id == name)
+                  for x in ast.walk(loop)}
+        if any(isinstance(x, ast.Name) and x.id == name and id(x) not in inside for x in ast.walk(self.fn)):
+            return None
+        if sp is not None and (sp["elem"] != FLOAT or sp["u8"]):
+            return None
+        L = _VLoop(name if sp is not None else None, counter, sp)
+        st = s.body[0]
+        if isinstance(st, ast.If) and not st.orelse and len(st.body) == 1 and _increment(st.body[0]):
+            n, c = _increment(st.body[0])
+            if c != 1 or n == name or self.vars.get(n) != INT or n not in self.da:
+                return None
+            L.count, L.assigned = (n, c), {n}
+            return L if self.vpred_ok(st.test, L) else None
+        if counter is None:
+            return None
+        if isinstance(st, ast.Assign) and len(st.targets) == 1:
+            tgt, value = st.targets[0], st.value
+        elif isinstance(st, ast.AugAssign) and isinstance(st.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+            tgt, value = st.target, ast.BinOp(left=st.target, op=st.op, right=st.value)
+        else:
+            return None
+        if not (isinstance(tgt, ast.Subscript) and isinstance(tgt.slice, ast.Name) and tgt.slice.id == counter):
+            return None
+        p = self.seq_param(tgt.value)
+        if not p or not p["mut"] or p["elem"] != FLOAT or p["u8"]:
+            return None
+        L.written = p["name"]
+        if self.vclass(value, L) is None:
+            return None
+        L.seqs[p["name"]] = p
+        L.target = value
+        return L
+
+    def is_elem(self, node, L):
+        if L.var is not None:
+            return isinstance(node, ast.Name) and node.id == L.var
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Name) and node.slice.id == L.counter:
+            p = self.seq_param(node.value)
+            if p and p["elem"] == FLOAT and not p["u8"]:
+                L.seqs[p["name"]] = p
+                return True
+        return False
+
+    def vclass(self, node, L, compare=False):
+        """'e' for a value that differs per element, 'i' for one the loop
+        does not change (computed once), None when not vectorizable."""
+        if self.is_elem(node, L):
+            return "e"
+        names = _names(node)
+        if {L.var, L.counter} & names or L.assigned & names or (L.written and L.written in names):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+                a, b = self.vclass(node.left, L), self.vclass(node.right, L)
+                if a is None or b is None or (isinstance(node.op, ast.Div) and b != "i"):
+                    return None
+                return "e"
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+                return "e" if self.vclass(node.operand, L) else None
+            if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords and (
+                    (isinstance(node.func, ast.Name) and node.func.id == "abs")
+                    or (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "math" and node.func.attr == "fabs")):
+                return "e" if self.vclass(node.args[0], L) else None
+            return None
+        try:
+            ty = self.type_only(node)
+        except (Unsupported, _Unknown):
+            return None
+        if ty == FLOAT:
+            return "i"
+        c = self.int_const(node)
+        if c is not None and abs(c) <= EXACT53:
+            return "i"  # an int literal is converted exactly
+        if compare and ty in (INT, BOOL):
+            return "i"  # compared exactly, as the scalar code does
+        return None
+
+    def vpred_ok(self, node, L):
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return self.vpred_ok(node.operand, L)
+        if isinstance(node, ast.BoolOp):
+            return all(self.vpred_ok(v, L) for v in node.values)
+        if isinstance(node, ast.Compare):
+            if not all(type(op).__name__ in CMP for op in node.ops):
+                return False
+            cls = [self.vclass(x, L, compare=True) for x in [node.left] + node.comparators]
+            return None not in cls and "e" in cls
+        return self.vclass(node, L) == "e"  # a float's truth: != 0.0
+
+    def vinvariants(self, node, L, compare=False):
+        """Evaluate every invariant part once, before the loop (only when the
+        loop runs, so an exception it raises is one Python raises too, unless
+        a short-circuit would have skipped it: then this falls back)."""
+        f = self.f
+        if self.vclass(node, L, compare) == "i":
+            if id(node) not in self.vinv:
+                c = self.int_const(node)
+                if c is not None and self.type_only(node) != FLOAT:
+                    v = f.lf(float(c))  # |c| <= 2**53: exact
+                else:
+                    v, ty = self.expr(node)
+                    if ty != FLOAT:
+                        v = self.exact_float(self.as_int(v, ty)[0])
+                self.vinv_scalar[id(node)] = v
+                self.vinv[id(node)] = f.vsplat(v)
+            return
+        if isinstance(node, ast.BinOp):
+            self.vinvariants(node.left, L)
+            self.vinvariants(node.right, L)
+            if isinstance(node.op, ast.Div):
+                # an invariant divisor of 0.0: ZeroDivisionError on the first element
+                f.fbr("eq", self.vinv_scalar[id(node.right)], f.lf(0.0), self.fb)
+        elif isinstance(node, ast.UnaryOp):
+            self.vinvariants(node.operand, L)
+        elif isinstance(node, ast.Call):
+            self.vinvariants(node.args[0], L)
+        elif isinstance(node, ast.BoolOp):
+            for v in node.values:
+                self.vinvariants(v, L)
+        elif isinstance(node, ast.Compare):
+            for x in [node.left] + node.comparators:
+                self.vinvariants(x, L, True)
+
+    def vexpr(self, node, L, k, lane, loads):
+        f = self.f
+        if id(node) in self.vinv:
+            return self.vinv[id(node)]
+        if self.is_elem(node, L):
+            p = L.sp if L.var is not None else self.seq_param(node.value)
+            if p["name"] not in loads:
+                loads[p["name"]] = f.vld(p["ptr"], k, 16 * lane)
+            return loads[p["name"]]
+        if isinstance(node, ast.BinOp):
+            op = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.Div: "div"}[type(node.op)]
+            return f.vfop(op, self.vexpr(node.left, L, k, lane, loads), self.vexpr(node.right, L, k, lane, loads))
+        if isinstance(node, ast.UnaryOp):
+            v = self.vexpr(node.operand, L, k, lane, loads)
+            return f.vfun("neg", v) if isinstance(node.op, ast.USub) else v
+        return f.vfun("abs", self.vexpr(node.args[0], L, k, lane, loads))
+
+    def vpred(self, node, L, k, lane, loads):
+        f = self.f
+        if isinstance(node, ast.UnaryOp):
+            return f.vnot(self.vpred(node.operand, L, k, lane, loads))
+        if isinstance(node, ast.BoolOp):
+            m = self.vpred(node.values[0], L, k, lane, loads)
+            for v in node.values[1:]:
+                m = f.vbit("and" if isinstance(node.op, ast.And) else "or", m, self.vpred(v, L, k, lane, loads))
+            return m
+        if isinstance(node, ast.Compare):
+            vals = [self.vexpr(x, L, k, lane, loads) for x in [node.left] + node.comparators]
+            m = None
+            for op, a, b in zip(node.ops, vals, vals[1:]):
+                c = f.vcmp(CMP[type(op).__name__], a, b)
+                m = c if m is None else f.vbit("and", m, c)
+            return m
+        return f.vcmp("ne", self.vexpr(node, L, k, lane, loads), f.vzero())
+
+    def vector_loop(self, s, k, hi, sp, counter):
+        """Run the loop's first elements, four at a time, in vector registers,
+        advancing the counter k; the scalar loop that follows does the rest.
+        False (and nothing emitted) when the loop is not of a supported form."""
+        L = self.vector_shape(s, sp, counter)
+        if L is None:
+            return False
+        f = self.f
+        skip = f.label()
+        if sp is None:
+            f.bri("lt", hi, 0, skip)  # k >= 0: the loop does not run
+        f.bri("lt", f.alu("sub", hi, k), VEC_STEP, skip)
+        for p in L.seqs.values():
+            if p is not sp:
+                f.br("ult", p["len"], hi, self.fb)  # IndexError before the end
+        self.vinv, self.vinv_scalar = {}, {}
+        body = s.body[0]
+        if L.count:
+            self.vinvariants(body.test, L)
+        else:
+            self.vinvariants(L.target, L)
+        lim = f.alui("sub", hi, VEC_STEP)
+        acc = [f.vzero(), f.vzero()] if L.count else None
+        top = f.label()
+        f.place(top)
+        for lane in (0, 1):
+            loads = {}
+            if L.count:
+                f.vint("sub", acc[lane], self.vpred(body.test, L, k, lane, loads), d=acc[lane])
+            else:
+                v = self.vexpr(L.target, L, k, lane, loads)
+                f.vst(self.params[L.written]["ptr"], k, v, 16 * lane)
+        f.alui("add", k, VEC_STEP, d=k)
+        f.br("le", k, lim, top)
+        if L.count:
+            n = L.count[0]
+            c = f.vhsum(f.vint("add", acc[0], acc[1]))
+            cur, _ = self.expr(ast.Name(id=n, ctx=ast.Load(), lineno=s.lineno))
+            self.assign_name(n, f.ovf("add", cur, c, self.fb), INT, s)
+        f.place(skip)
+        return True
 
     def nonneg_expr(self, node):
         """True when `node`, if it evaluates at all, is a non-negative int:
@@ -822,6 +1177,9 @@ class Lowerer:
 
     def e_BinOp(self, e):
         op = type(e.op).__name__
+        masked = self.masked(e)
+        if masked is not None:
+            return masked, INT
         left = self.expr(e.left)
         if op == "Pow":
             return self.pow_op(left, e.right, e)
@@ -868,6 +1226,66 @@ class Lowerer:
                 return (self.ffloordiv(a, b) if op == "FloorDiv" else self.fmod(a, b)), FLOAT
             self.fail(node, f"operator {op} on floats")
         self.fail(node, f"operator {op} on {ta} and {tb}")
+
+    # Masked arithmetic: `E & M` (M a constant, 0 <= M < 2**63) and
+    # `E % 2**k` need only the low bits of E, and the low bits of Python's
+    # exact +, -, *, &, |, ^, ~, unary - and << by a constant depend only on
+    # the low bits of their operands. So E is computed with wrapping int64
+    # arithmetic and no overflow checks: the result is still exact, and E
+    # may exceed int64 without a fallback. Below 2**32, products are 32-bit
+    # multiplies, which zero-extend and need no mask.
+    def masked(self, e):
+        if self.dry:
+            return None
+        if isinstance(e.op, ast.BitAnd):
+            pairs = ((e.right, e.left), (e.left, e.right))
+            masks = [(self.int_const(m), x) for m, x in pairs]
+            masks = [(m, x) for m, x in masks if m is not None and 0 <= m <= INT64_MAX]
+        elif isinstance(e.op, ast.Mod):
+            c = self.int_const(e.right)
+            masks = [(c - 1, e.left)] if c is not None and 1 < c <= INT64_MAX and c & (c - 1) == 0 else []
+        else:
+            return None
+        for m, x in masks:
+            if self.wrap_ok(x):
+                bits32 = m <= 0xFFFFFFFF
+                v = self.wrapped(x, bits32)
+                top_mul32 = bits32 and isinstance(x, ast.BinOp) and isinstance(x.op, ast.Mult)
+                return v if top_mul32 and m == 0xFFFFFFFF else self.f.alui("and", v, m)
+        return None
+
+    def wrap_ok(self, node):
+        if isinstance(node, ast.BinOp):
+            if type(node.op) in WRAP:
+                operands = (node.left, node.right)
+            elif isinstance(node.op, ast.LShift) and self.int_const(node.right) is not None \
+                    and 0 <= self.int_const(node.right) < 64:
+                operands = (node.left,)
+            else:
+                return False
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.Invert)):
+            operands = (node.operand,)
+        else:
+            return False
+        try:
+            return all(self.type_only(x) in (INT, BOOL) for x in operands)
+        except (Unsupported, _Unknown):
+            return False
+
+    def wrapped(self, node, bits32):
+        f = self.f
+
+        def sub(x):
+            return self.wrapped(x, bits32) if self.wrap_ok(x) else self.as_int(*self.expr(x))[0]
+        if isinstance(node, ast.UnaryOp):
+            v = sub(node.operand)
+            return f.neg(v) if isinstance(node.op, ast.USub) else f.not_(v)
+        if isinstance(node.op, ast.LShift):
+            return f.shifti("shl", sub(node.left), self.int_const(node.right))
+        kind = WRAP[type(node.op)]
+        if kind == "mul" and bits32:
+            kind = "mul32"
+        return f.alu(kind, sub(node.left), sub(node.right))
 
     # Python's integer operators, exactly
     def floordiv(self, a, b, c=None):
@@ -1161,6 +1579,26 @@ def lower(contract, fn_src, consts, target):
     tree = ast.parse(fn_src)
     fn = tree.body[0]
     lw = Lowerer(contract, fn, consts, target)
+    sc = lw.scratch = A.Func(A.Module(target), "scratch")
+    lw.fb = sc.label()
+    for i in lw.params.values():
+        if i["seq"]:
+            i["ptr"], i["len"] = sc.var(I), sc.var(I)
+        else:
+            i["v"] = sc.var(F if i["ty"] == FLOAT else I)
+    lw.infer()
+    lw.da = set(lw.vars) - lw.local_names
+    try:
+        return lw.gen()
+    except A.VectorSpill:
+        return lower_scalar(contract, fn_src, consts, target)
+
+
+def lower_scalar(contract, fn_src, consts, target):
+    """The same kernel without vector code."""
+    tree = ast.parse(fn_src)
+    lw = Lowerer(contract, tree.body[0], consts, target)
+    lw.vectors = False
     sc = lw.scratch = A.Func(A.Module(target), "scratch")
     lw.fb = sc.label()
     for i in lw.params.values():

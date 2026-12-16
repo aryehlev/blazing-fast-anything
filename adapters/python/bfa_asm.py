@@ -49,13 +49,17 @@ def s64(v):
 
 class V:
     """A virtual register."""
-    __slots__ = ("cls", "n", "hint")
+    __slots__ = ("cls", "n", "hint", "wide")
 
-    def __init__(self, cls, n, hint=""):
-        self.cls, self.n, self.hint = cls, n, hint
+    def __init__(self, cls, n, hint="", wide=False):
+        self.cls, self.n, self.hint, self.wide = cls, n, hint, wide
 
     def __repr__(self):
         return f"%{self.cls}{self.n}" + (f"<{self.hint}>" if self.hint else "")
+
+
+class VectorSpill(Exception):
+    """Vector code needs more registers than there are: write it scalar."""
 
 
 class Label:
@@ -105,6 +109,19 @@ def _defs_uses(ins):
         return [ins[1]], [ins[2]]
     if op == "fmask":
         return [ins[2]], []
+    # 128-bit vectors: two f64 lanes, or two int64 lanes (masks and counters)
+    if op == "vld":
+        return [ins[1]], [ins[2], ins[3]]
+    if op == "vst":
+        return [], [ins[1], ins[2], ins[3]]
+    if op in ("vsplat", "vnot", "vhsum"):
+        return [ins[1]], [ins[2]]
+    if op == "vzero":
+        return [ins[1]], []
+    if op in ("vfop", "vcmp", "vbit", "vint"):
+        return [ins[2]], [ins[3], ins[4]]
+    if op == "vfun":
+        return [ins[2]], list(ins[3:])
     if op in ("alu", "shift", "fop"):
         return [ins[2]], [ins[3], ins[4]]
     if op in ("alui", "shifti", "ovfi"):
@@ -205,13 +222,15 @@ class Func:
         return self.mov(self.var(s.cls), s)
 
     def alu(self, kind, a, b, d=None):
-        assert kind in ("add", "sub", "mul", "and", "or", "xor") and a.cls == b.cls == I
+        """add, sub, mul (wrapping), and, or, xor; mul32 is the low 32 bits
+        of the product, zero-extended."""
+        assert kind in ("add", "sub", "mul", "mul32", "and", "or", "xor") and a.cls == b.cls == I
         d = self._d(d, I)
         self.emit("alu", kind, d, a, b)
         return d
 
     def alui(self, kind, a, imm, d=None):
-        assert kind in ("add", "sub", "mul", "and", "or", "xor") and a.cls == I
+        assert kind in ("add", "sub", "mul", "mul32", "and", "or", "xor") and a.cls == I
         d = self._d(d, I)
         self.emit("alui", kind, d, a, s64(int(imm)))
         return d
@@ -272,6 +291,75 @@ class Func:
         assert kind in ("neg", "abs", "sqrt") and a.cls == F
         d = self._d(d, F)
         self.emit("fun", kind, d, a)
+        return d
+
+    # -- vectors (SSE2 / Advanced SIMD: both are the architecture's baseline)
+    def vvar(self, hint=""):
+        v = self.var(F, hint)
+        v.wide = True
+        return v
+
+    def vld(self, base, index, disp=0, d=None):
+        """Two f64 at base + 8*index + disp (no alignment needed)."""
+        d = d or self.vvar()
+        self.emit("vld", d, base, index, disp)
+        return d
+
+    def vst(self, base, index, src, disp=0):
+        self.emit("vst", base, index, src, disp)
+
+    def vsplat(self, a, d=None):
+        assert a.cls == F and not a.wide
+        d = d or self.vvar()
+        self.emit("vsplat", d, a)
+        return d
+
+    def vzero(self, d=None):
+        d = d or self.vvar()
+        self.emit("vzero", d)
+        return d
+
+    def vfop(self, kind, a, b, d=None):
+        assert kind in ("add", "sub", "mul", "div") and a.wide and b.wide
+        d = d or self.vvar()
+        self.emit("vfop", kind, d, a, b)
+        return d
+
+    def vfun(self, kind, a, d=None):
+        assert kind in ("abs", "neg") and a.wide
+        d = d or self.vvar()
+        self.emit("vfun", kind, d, a)
+        return d
+
+    def vcmp(self, cond, a, b, d=None):
+        """Per lane: all ones where `a cond b` holds (Python's NaN rules), else zero."""
+        assert cond in ("lt", "le", "gt", "ge", "eq", "ne") and a.wide and b.wide
+        d = d or self.vvar()
+        self.emit("vcmp", cond, d, a, b)
+        return d
+
+    def vbit(self, kind, a, b, d=None):
+        assert kind in ("and", "or")
+        d = d or self.vvar()
+        self.emit("vbit", kind, d, a, b)
+        return d
+
+    def vnot(self, a, d=None):
+        d = d or self.vvar()
+        self.emit("vnot", d, a)
+        return d
+
+    def vint(self, kind, a, b, d=None):
+        """int64 lanes: add or sub (a mask is -1 where true, so sub counts)."""
+        assert kind in ("add", "sub")
+        d = d or self.vvar()
+        self.emit("vint", kind, d, a, b)
+        return d
+
+    def vhsum(self, a, d=None):
+        """The sum of the two int64 lanes, as an integer."""
+        d = self._d(d, I)
+        self.emit("vhsum", d, a)
         return d
 
     def i2f(self, a, d=None):
@@ -365,10 +453,12 @@ class Func:
 
 # --------------------------------------------------------------- clean-up
 
+VECTOR = {"vld", "vsplat", "vzero", "vfop", "vfun", "vcmp", "vbit", "vnot", "vint", "vhsum"}
 PURE = {"li", "lf", "fmask", "mov", "alu", "alui", "shift", "shifti", "fop", "fun", "i2f", "fbits", "ibits",
-        "set", "seti", "fset", "load", "addr", "slot", "neg", "not"}
+        "set", "seti", "fset", "load", "addr", "slot", "neg", "not"} | VECTOR
 # Pure and unable to trap wherever they run: free to move out of a loop.
-HOISTABLE = PURE - {"load"}
+HOISTABLE = PURE - {"load", "vld"}
+WRITES = {"store", "vst", "call"}
 
 
 def optimize(f):
@@ -380,8 +470,8 @@ def optimize(f):
         # own value so that a loop computes it once
         code = []
         for ins in f.code:
-            if ins[0] == "fun" and ins[1] in ("abs", "neg") and len(ins) == 4:
-                m = f.var(F, "mask")
+            if ins[0] in ("fun", "vfun") and ins[1] in ("abs", "neg") and len(ins) == 4:
+                m = f.vvar("mask") if ins[0] == "vfun" else f.var(F, "mask")  # a vector's mask never spills
                 code.append(("fmask", ins[1], m))
                 ins = ins + (m,)
             code.append(ins)
@@ -396,11 +486,14 @@ def optimize(f):
     code = []
     for ins in f.code:
         op = ins[0]
-        if op in ("alu", "ovf") and ins[1] in ("add", "sub", "mul", "and", "or", "xor"):
+        if op in ("alu", "ovf") and ins[1] in ("add", "sub", "mul", "mul32", "and", "or", "xor"):
             kind, d, a, b = ins[1], ins[2], ins[3], ins[4]
             if b.n not in imm and a.n in imm and kind != "sub":
                 a, b = b, a
-            if b.n in imm and (op == "alu" or kind in ("add", "sub", "mul")):
+            # AArch64 encodes only small add/sub immediates; any other constant
+            # stays in a register, where a loop can keep it
+            cheap = f.m.t.arch == "x86_64" or (kind in ("add", "sub") and b.n in imm and -4095 <= imm[b.n] <= 4095)
+            if b.n in imm and cheap and (op == "alu" or kind in ("add", "sub", "mul")):
                 ins = ("alui", kind, d, a, imm[b.n]) if op == "alu" else ("ovfi", kind, d, a, imm[b.n], ins[5])
         code.append(ins)
     f.code = code
@@ -464,7 +557,7 @@ def _hoist(f):
                    for L in _targets(ins)):
                 continue  # entered by a jump
             inside = {v.n for ins in code[h:e + 1] for v in _defs_uses(ins)[0]}
-            writes = any(ins[0] in ("store", "call") for ins in code[h:e + 1])
+            writes = any(ins[0] in WRITES for ins in code[h:e + 1])
             straight = True
             i = h + 1
             while i <= e:
@@ -662,6 +755,9 @@ class _Alloc:
                 if u and u[0].n in self.loc:
                     first = self.loc[u[0].n]
             crosses = any(s < c < e for c in self.calls)
+            if v.wide and crosses:
+                # AAPCS64 preserves only the low half of v8-v15 across a call
+                raise VectorSpill(f"{f.name}: a vector would live across a call")
             pool = pools[v.cls]
             ok = pool["callee"] if crosses else list(pool["caller"]) + list(pool["callee"])
             banned = set()
@@ -678,6 +774,8 @@ class _Alloc:
             else:
                 reg = cands[0] if cands else None
             if reg is None:
+                if v.wide:
+                    raise VectorSpill(f"{f.name}: not enough registers for the vectors")
                 self.loc[n] = ("slot", self.spills)
                 self.spills += 1
                 continue
@@ -902,13 +1000,30 @@ class _X86(_Writer):
            "and": ("andq", True), "or": ("orq", True), "xor": ("xorq", True)}
 
     def op_alu(self, kind, d, a, b):
+        if kind == "mul32":
+            ra, rb = self.src(a, "r10"), self.src(b, "r11")
+            rd = self.dst(d, "rax")
+            if rd == rb:
+                self.w(f"imull\t%{X86_R32[ra]}, %{X86_R32[rd]}")
+            else:
+                if rd != ra:
+                    self.w(f"movl\t%{X86_R32[ra]}, %{X86_R32[rd]}")
+                self.w(f"imull\t%{X86_R32[rb]}, %{X86_R32[rd]}")
+            self.done(d, rd)
+            return
         op, comm = self.ALU[kind]
         self.two(op, d, a, b, comm)
 
     def op_alui(self, kind, d, a, x):
-        op, _ = self.ALU[kind]
         ra = self.src(a, "r10")
         rd = self.dst(d, "rax")
+        if kind == "mul32":  # the low 32 bits of the product, zero-extended
+            u = x & 0xFFFFFFFF  # only the low 32 bits matter; the immediate is signed
+            x32 = u - (1 << 32) if u >= 1 << 31 else u
+            self.w(f"imull\t${x32}, %{X86_R32[ra]}, %{X86_R32[rd]}")
+            self.done(d, rd)
+            return
+        op, _ = self.ALU[kind]
         if kind == "and" and x == 0xFFFFFFFF:
             self.w(f"movl\t%{X86_R32[ra]}, %{X86_R32[rd]}")  # zero-extends
         elif not self.imm32(x):
@@ -1044,6 +1159,66 @@ class _X86(_Writer):
                 if rd != ra:
                     self.w(f"movapd\t%{ra}, %{rd}")
                 self.w(f"{op}\t%{rm}, %{rd}")
+        self.done(d, rd)
+
+    # -- vectors: SSE2, two f64 or int64 lanes per xmm register
+    VFOP = {"add": ("addpd", True), "sub": ("subpd", False), "mul": ("mulpd", True), "div": ("divpd", False)}
+    # cmppd predicates; gt/ge swap the operands. NEQ is true on NaN, as `!=` is.
+    VCMP = {"lt": (1, False), "le": (2, False), "gt": (1, True), "ge": (2, True), "eq": (0, False), "ne": (4, False)}
+
+    def op_vld(self, d, base, index, disp):
+        rd = self.dst(d, None)
+        self.w(f"movupd\t{self.mem(base, index, 8, disp)}, %{rd}")
+
+    def op_vst(self, base, index, src, disp):
+        rs = self.src(src, None)
+        self.w(f"movupd\t%{rs}, {self.mem(base, index, 8, disp)}")
+
+    def op_vsplat(self, d, a):
+        ra = self.src(a, "xmm14")
+        rd = self.dst(d, None)
+        if rd != ra:
+            self.w(f"movapd\t%{ra}, %{rd}")
+        self.w(f"unpcklpd\t%{rd}, %{rd}")
+
+    def op_vzero(self, d):
+        rd = self.dst(d, None)
+        self.w(f"xorpd\t%{rd}, %{rd}")
+
+    def op_vfop(self, kind, d, a, b):
+        op, comm = self.VFOP[kind]
+        self.two(op, d, a, b, comm, fl=True)
+
+    def op_vfun(self, kind, d, a, m=None):
+        self.op_fun(kind, d, a, m)  # and/xor with the sign mask works on every lane
+
+    def op_vcmp(self, cond, d, a, b):
+        imm, swap = self.VCMP[cond]
+        if swap:
+            a, b = b, a
+        self.two(f"cmppd\t${imm},", d, a, b, cond in ("eq", "ne"), fl=True)
+
+    def op_vbit(self, kind, d, a, b):
+        self.two({"and": "andpd", "or": "orpd"}[kind], d, a, b, True, fl=True)
+
+    def op_vnot(self, d, a):
+        ra = self.src(a, None)
+        rd = self.dst(d, None)
+        self.w("pcmpeqd\t%xmm13, %xmm13")
+        if rd != ra:
+            self.w(f"movapd\t%{ra}, %{rd}")
+        self.w(f"xorpd\t%xmm13, %{rd}")
+
+    def op_vint(self, kind, d, a, b):
+        self.two({"add": "paddq", "sub": "psubq"}[kind], d, a, b, kind == "add", fl=True)
+
+    def op_vhsum(self, d, a):
+        ra = self.src(a, None)
+        rd = self.dst(d, "rax")
+        self.w(f"pshufd\t$0x4e, %{ra}, %xmm13")
+        self.w(f"movq\t%{ra}, %{rd}")
+        self.w("movq\t%xmm13, %r11")
+        self.w(f"addq\t%r11, %{rd}")
         self.done(d, rd)
 
     def op_i2f(self, d, a):
@@ -1377,6 +1552,10 @@ class _ARM(_Writer):
 
     def op_mov(self, d, s):
         ld, ls = self.a.loc[d.n], self.a.loc[s.n]
+        if d.wide:
+            if ld != ls:
+                self.w(f"mov\t{self.b16(ld)}, {self.b16(ls)}")
+            return
         if isinstance(ld, tuple) and isinstance(ls, tuple):
             t = "d29" if d.cls == F else "x15"
             self.move_loc(t, ls)
@@ -1389,7 +1568,10 @@ class _ARM(_Writer):
     def op_alu(self, kind, d, a, b):
         ra, rb = self.src(a, "x16"), self.src(b, "x17")
         rd = self.dst(d, "x15")
-        self.w(f"{self.ALU[kind]}\t{rd}, {ra}, {rb}")
+        if kind == "mul32":  # writing a w register zero-extends
+            self.w(f"mul\tw{rd[1:]}, w{ra[1:]}, w{rb[1:]}")
+        else:
+            self.w(f"{self.ALU[kind]}\t{rd}, {ra}, {rb}")
         self.done(d, rd)
 
     def op_alui(self, kind, d, a, x):
@@ -1398,6 +1580,9 @@ class _ARM(_Writer):
         if kind in ("add", "sub") and -4095 <= x <= 4095:
             op = kind if x >= 0 else ("sub" if kind == "add" else "add")
             self.w(f"{op}\t{rd}, {ra}, #{abs(x)}")
+        elif kind == "mul32":
+            self.load_imm("x17", x & 0xFFFFFFFF)
+            self.w(f"mul\tw{rd[1:]}, w{ra[1:]}, w17")
         else:
             self.load_imm("x17", x)
             self.w(f"{self.ALU[kind]}\t{rd}, {ra}, x17")
@@ -1499,6 +1684,73 @@ class _ARM(_Writer):
         ra, rb = self.src(a, "d30"), self.src(b, "d31")
         rd = self.dst(d, "d29")
         self.w(f"f{kind}\t{rd}, {ra}, {rb}")
+        self.done(d, rd)
+
+    # -- vectors: Advanced SIMD, two f64 or int64 lanes per v register
+    @staticmethod
+    def v(r):
+        return "v" + r[1:] + ".2d"
+
+    @staticmethod
+    def b16(r):
+        return "v" + r[1:] + ".16b"
+
+    def vaddr(self, base, index, disp):
+        rb, ri = self.src(base, "x16"), self.src(index, "x17")
+        self.w(f"add\tx16, {rb}, {ri}, lsl #3")
+        return f"[x16, #{disp}]" if disp else "[x16]"
+
+    def op_vld(self, d, base, index, disp):
+        rd = self.dst(d, None)
+        self.w(f"ldr\tq{rd[1:]}, {self.vaddr(base, index, disp)}")
+
+    def op_vst(self, base, index, src, disp):
+        rs = self.src(src, None)
+        self.w(f"str\tq{rs[1:]}, {self.vaddr(base, index, disp)}")
+
+    def op_vsplat(self, d, a):
+        ra = self.src(a, "d30")
+        rd = self.dst(d, None)
+        self.w(f"dup\t{self.v(rd)}, v{ra[1:]}.d[0]")
+
+    def op_vzero(self, d):
+        rd = self.dst(d, None)
+        self.w(f"movi\t{self.v(rd)}, #0")
+
+    def op_vfop(self, kind, d, a, b):
+        ra, rb, rd = self.src(a, None), self.src(b, None), self.dst(d, None)
+        self.w(f"f{kind}\t{self.v(rd)}, {self.v(ra)}, {self.v(rb)}")
+
+    def op_vfun(self, kind, d, a):
+        ra, rd = self.src(a, None), self.dst(d, None)
+        self.w(f"f{kind}\t{self.v(rd)}, {self.v(ra)}")
+
+    def op_vcmp(self, cond, d, a, b):
+        ra, rb, rd = self.src(a, None), self.src(b, None), self.dst(d, None)
+        # fcmgt/fcmge/fcmeq are false on NaN; `!=` is their complement
+        op, x, y = {"gt": ("fcmgt", ra, rb), "ge": ("fcmge", ra, rb), "lt": ("fcmgt", rb, ra),
+                    "le": ("fcmge", rb, ra), "eq": ("fcmeq", ra, rb), "ne": ("fcmeq", ra, rb)}[cond]
+        self.w(f"{op}\t{self.v(rd)}, {self.v(x)}, {self.v(y)}")
+        if cond == "ne":
+            self.w(f"mvn\t{self.b16(rd)}, {self.b16(rd)}")
+
+    def op_vbit(self, kind, d, a, b):
+        ra, rb, rd = self.src(a, None), self.src(b, None), self.dst(d, None)
+        self.w(f"{'and' if kind == 'and' else 'orr'}\t{self.b16(rd)}, {self.b16(ra)}, {self.b16(rb)}")
+
+    def op_vnot(self, d, a):
+        ra, rd = self.src(a, None), self.dst(d, None)
+        self.w(f"mvn\t{self.b16(rd)}, {self.b16(ra)}")
+
+    def op_vint(self, kind, d, a, b):
+        ra, rb, rd = self.src(a, None), self.src(b, None), self.dst(d, None)
+        self.w(f"{kind}\t{self.v(rd)}, {self.v(ra)}, {self.v(rb)}")
+
+    def op_vhsum(self, d, a):
+        ra = self.src(a, None)
+        rd = self.dst(d, "x15")
+        self.w(f"addp\td31, {self.v(ra)}")
+        self.w(f"fmov\t{rd}, d31")
         self.done(d, rd)
 
     def op_fun(self, kind, d, a):

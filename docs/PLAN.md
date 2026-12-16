@@ -138,15 +138,27 @@ generation is now the only route:
   hoists loop-invariant work (constants, the abs/neg sign mask, loads in
   loops that neither store nor call, and only loads the first iteration
   reaches before any branch). The register allocator puts a two-address
-  result in its first operand's register. On the example kernels, timed
-  through ctypes against the Phase 1c route on the same semantics, the
-  direct assembly is within 0.96–1.07x of clang -O2 (and of -O3
-  -march=native) on sum_squares, count_eligible_bids, dot, collatz_steps,
-  fnv1a32, close_pairs and rms. The exception is scale_in_place, 1.8x
-  slower, because clang vectorizes it and the lowering is scalar.
-* **Exit criteria met:** a Python test suite of 37 functions covers every
+  result in its first operand's register.
+* **Beyond what the C route could do:** count loops over float lists and
+  element-wise rewrites of a float list run as 2-lane SSE2 / Advanced SIMD
+  (baseline instructions, NaN-correct predicates, per-lane counts added
+  once with an overflow check, a scalar loop for the leftovers);
+  `if test: n += c` adds the test's truth instead of branching; and `E & M`
+  or `E % 2**k` evaluates `E` with wrapping arithmetic, using 32-bit
+  multiplies below 32 bits, which stays exact. Timed through ctypes against
+  clang -O2 on the Phase 1c C of the same semantics: count_eligible_bids
+  about 16x faster, close_pairs about 2x, scale_in_place, sum_squares, dot,
+  rms, fnv1a32 and collatz_steps the same (serial chains that exact
+  semantics fix, or memory-bound). In the example project the lab measures
+  the close_pairs kernel at about 110x the Python function, up from about
+  50x.
+* **Exit criteria met:** a Python test suite of 46 functions covers every
   lowered construct, including what loop-invariant code motion may and may
-  not move (both broken variants of the load rule fail it). Each function is lowered for the host and assembled
+  not move, NaN-sensitive vector predicates, vector loops with leftovers,
+  short second lists and zero divisors, and masked arithmetic past int64.
+  Planted bugs (a wrong load-hoisting rule, a wrong x86 or AArch64 vector
+  predicate, a vector loop running past the end, 32-bit multiplies under a
+  63-bit mask) each make it fail. Each function is lowered for the host and assembled
   for x86-64 and AArch64 in both ELF and Mach-O. It is then run on random
   cases and compared with Python, both alone and through the assembly glue
   imported into CPython 3.11, 3.12 and 3.13. The glue's guards are tested
@@ -182,8 +194,9 @@ generation is now the only route:
   the runtime picking the best one the CPU supports.
 * Translation validation for assembly edits (e.g. symbolic execution of the
   edited loop against the kernel it edits) to go beyond testing.
-* A vectorizing lowering: the direct lowering is scalar today, and SIMD
-  comes from a model or a hand-written kernel.
+* Wider and broader vectors: AVX2/AVX-512 and SVE variants of a kernel,
+  chosen at import by CPU (one port carries one target today); int lists;
+  reductions whose order Python does not fix (min, max, int sums).
 
 ### Phase 3 — Mode C-lite: modules
 * Migrate a module with its internal call graph; native-to-native calls

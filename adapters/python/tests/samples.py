@@ -263,3 +263,94 @@ def variant_math(a: int, b: float, n: int) -> float:
         m -= 1
         b = -b - 1.0 if m % 3 == 0 else b
     return s
+
+
+# Vector loops (two f64 lanes per instruction) and branchless increments.
+
+def vcount_nan(xs: list[float], lo: float, hi: float) -> int:
+    """NaN-sensitive predicates: !=, not, chained, or, truthiness."""
+    n = 0
+    for x in xs:
+        if (lo < x <= hi or x != x) and not x == 0.5:
+            n += 1
+    for x in xs:
+        if x:
+            n += 1
+    return n
+
+
+def vcount_two(xs: list[float], ys: list[float], k: int) -> int:
+    """Two lists at the counter (ys may be shorter: IndexError), an int
+    compared exactly, and a start other than 0."""
+    n = 0
+    for i in range(2, len(xs)):
+        if xs[i] * 2 - ys[i] > k:
+            n += 1
+    return n
+
+
+def vcount_from(xs: list[float], start: int, t: float) -> int:
+    """The count is added to a value that may overflow int64."""
+    n = start
+    for x in xs:
+        if -x >= t:
+            n += 1
+    return n
+
+
+def vmap(xs: list[float], ys: list[float], k: float, d: float) -> None:
+    """Element-wise rewrites; d may be 0.0 (ZeroDivisionError)."""
+    for i in range(len(xs)):
+        xs[i] = abs(xs[i]) * k - 1.5
+    for i in range(len(xs)):
+        xs[i] /= d
+    for i in range(len(xs)):
+        xs[i] = -xs[i] + ys[i]
+
+
+def vmap_stop(xs: list[float], n: int) -> None:
+    """A stop that is not len(xs): negative, or past the end."""
+    for i in range(n % 100 - 10):
+        xs[i] = xs[i] * 3.0
+
+
+def vnot_used_after(xs: list[float], t: float) -> float:
+    """The loop variable is read after the loop: stays scalar."""
+    n = 0
+    x = 0.0
+    for x in xs:
+        if x > t:
+            n += 1
+    return x + n
+
+
+def branchless_mix(xs: list[int], t: int, flag: bool) -> int:
+    """`if test: n += c` without a branch, for int tests and bool names."""
+    n = 0
+    for x in xs:
+        if x > t and not flag:
+            n += 3
+        if x % 3 == 0 or x == t:
+            n += 1
+        if flag:
+            n = n + -2
+    return n
+
+
+# Masked arithmetic: only the low bits are needed, so it wraps exactly.
+
+def masked_mix(h: int, a: int, b: int) -> int:
+    """Products and sums that overflow int64 but are masked: Python's exact
+    result, without a fallback."""
+    x = ((h ^ a) * 16777619) & 0xFFFFFFFF
+    y = (a * b + (h << 40) - ~b) & 0x7FFFFFFFFFFFFFFF
+    z = (-(a * a * a) + b) % 4096
+    w = (a * b) & 0xFF00
+    return x ^ y ^ z ^ w
+
+
+def masked_hash(data: bytes, seed: int) -> int:
+    h = seed & 0xFFFFFFFF
+    for b in data:
+        h = ((h ^ b) * 0x01000193) % 2**32
+    return h

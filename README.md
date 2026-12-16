@@ -34,16 +34,16 @@ a terminal.
 ```
 $ bfa -C examples/python-kernels scan
   function                                  self   total est. max    replay  native
-  kernels.close_pairs                      44.9%   70.3%    3.37x  128+32    port (exact lowering)
+  kernels.close_pairs                      43.9%   68.5%    3.17x  128+32    port (exact lowering)
 
 $ bfa -C examples/python-kernels go
-  gen1 c965628a lowering+asm:align64                V3 52.00x [95% CI 50.56x–53.27x, ...]
-  gen2 1926e45e lowering+asm:align64+sched1         V3 51.73x [95% CI 50.95x–52.72x, ...]
-  assembly edits: 6 tried, 6 correct, 1 clearly faster than the kernel they edit
-  lab winner c965628a lowering+asm:align64 at V3 Memory-safe
-[verified] attempt a1 verified at V4 Integrated: bids 1.95x
-a1   port:lowering  verified      V4 Integrated bids 1.95x  kernels.close_pairs
-       bids: 1.95x [95% CI 1.82x–2.02x] vs bar 1.10x (noise 9.9%), 7 runs: 0.1607s → 0.0833s
+  gen0 2128956e lowering                            V3 103.89x [95% CI 79.41x–138.41x, ...]
+  gen1 ca4bc4e1 lowering+asm:align64                V3 116.36x [95% CI 103.78x–129.76x, ...]
+  assembly edits: 5 tried, 5 correct, 0 clearly faster than the kernel they edit
+  lab winner 2128956e lowering at V3 Memory-safe
+[verified] attempt a1 verified at V4 Integrated: bids 1.93x
+a1   port:lowering  verified      V4 Integrated bids 1.93x  kernels.close_pairs
+       bids: 1.93x [95% CI 1.46x–2.28x] vs bar 1.33x (noise 33.3%), 7 runs: 0.2274s → 0.1196s
 
 $ bfa -C examples/python-dedupe go
 [verified] attempt a1 verified at V4 Integrated: catalog 2.77x
@@ -56,9 +56,10 @@ the dedupe `go` and lab lines abridged. The lab figures time the kernel
 against the Python function; the verified figures are whole-program times,
 including interpreter start-up. "est. max" is the Amdahl limit derived from
 the profiler's share; deterministic profiling distorts shares, so a rewrite
-can beat it, as both examples do. In the port run, the lowering's assembly
-with every loop head aligned to 64 bytes beat the unedited lowering and
-shipped.)
+can beat it, as the dedupe example does. In the port run, the lowering's
+vectorized inner loop is about 110x the Python function; no assembly edit
+was clearly faster, so the unedited lowering shipped. The whole program
+gains less because the rest of it is still Python.)
 
 ## Use it in Claude Code
 
@@ -188,8 +189,30 @@ compiler is involved at any step; `cc` is only the assembler and linker
 driver. The IR rotates loops, uses immediates, turns division and modulo by
 constants into shifts and masks where Python's semantics allow it, and moves
 loop-invariant work (constants, sign masks, loads in loops that store
-nothing) out of loops. Each generation, the best kernel's assembly is
-mutated:
+nothing) out of loops.
+
+Writing the assembly directly lets BFA do what a C compiler could not do
+with the overflow checks and early exits that exact Python semantics put in
+the C:
+
+* **SIMD on exact semantics.** A loop that counts the float elements meeting
+  a condition (`if lo < x <= hi: n += 1`, including `abs(xs[i] - xs[j]) <
+  eps`) or rewrites each float element from itself and loop-invariant
+  values (`xs[i] = xs[i] * k`) runs two lanes per instruction with SSE2 or
+  Advanced SIMD, both baseline. Each lane does the same IEEE operation the
+  scalar code would, comparisons keep Python's NaN rules, and the count is
+  kept per lane and added once with an overflow check, so the result is
+  identical. The leftover elements run through the scalar loop.
+* **No branch on data.** `if test: n += c` adds the test's 0 or 1 instead of
+  branching, so random data costs no mispredictions.
+* **Masked arithmetic.** In `E & M` (a constant `0 <= M < 2**63`) or
+  `E % 2**k`, only the low bits of `E` matter, and the low bits of Python's
+  exact `+ - * & | ^ ~ <<` depend only on the low bits of their operands. So
+  `E` wraps without overflow checks, and below 32 bits a product is one
+  32-bit multiply: still Python's exact result, and no fallback when `E`
+  exceeds int64.
+
+Each generation, the best kernel's assembly is mutated:
 
 * **loop alignment**: the head of every loop is aligned to 16, 32 or 64
   bytes (x86-64 and AArch64);
@@ -464,11 +487,19 @@ Briefs and prompts never contain the held-out calls.
 * The assembly search is shallow. It covers loop alignment and the swaps of
   adjacent independent instructions in the innermost loop (x86-64 only), plus
   whatever a configured model writes. It is not a superoptimizer.
-* The lowering emits scalar code; it does not vectorize. On the example
-  kernels its assembly runs within a few percent of what clang -O2 makes of
-  the same semantics. A loop that clang vectorizes, such as scaling a list
-  in place, runs about 1.8x slower; a model or a hand-written kernel can
-  supply SIMD.
+* Speed against a compiler: on the example kernels, compared with what
+  clang -O2 made of the same exact semantics when BFA still went through C,
+  `count_eligible_bids` runs about 16x faster and `close_pairs` about 2x
+  faster (both vectorized), and the others run at the same speed. Those are
+  serial chains that exact semantics fix: Python adds floats in order, so
+  `dot` and `rms` cannot be reassociated into lanes, and a hash or Collatz
+  step waits for the previous one. Measured with ctypes on a shared VM,
+  where runs vary by up to 30%.
+* The vector code is 2 lanes wide (SSE2, Advanced SIMD), so it runs on every
+  CPU of the architecture. AVX2 or AVX-512 would be wider but would tie the
+  port to CPUs that have them; that is left to a model or a hand-written
+  kernel, gated by `target.features`. Lists of ints are not vectorized
+  (SSE2 has no 64-bit multiply or compare).
 * The kernel ABI passes every argument in a register: at most 6
   integer or pointer registers on x86-64 and 8 on AArch64 (a sequence takes
   two, the result pointer one), and 8 float registers. A function that needs
