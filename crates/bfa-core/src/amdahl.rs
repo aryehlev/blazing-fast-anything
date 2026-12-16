@@ -19,7 +19,11 @@ pub fn overall_speedup_multi(parts: &[(f64, f64)]) -> f64 {
 
 /// Fraction of CPU time saved, e.g. 1.43x overall => 30% reduction.
 pub fn cpu_reduction(overall: f64) -> f64 {
-    if overall <= 0.0 { 0.0 } else { 1.0 - 1.0 / overall }
+    if overall <= 0.0 {
+        0.0
+    } else {
+        1.0 - 1.0 / overall
+    }
 }
 
 #[cfg(test)]

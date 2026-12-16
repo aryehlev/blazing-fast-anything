@@ -34,12 +34,27 @@ pub struct Toolchain {
 }
 
 const X86_FEATURES: &[&str] = &[
-    "sse4_1", "sse4_2", "popcnt", "avx", "avx2", "fma", "bmi1", "bmi2", "f16c", "avx512f", "avx512dq",
-    "avx512bw", "avx512vl", "avx512_vnni", "avx512_bf16", "avx_vnni", "sha_ni", "vaes", "vpclmulqdq",
+    "sse4_1",
+    "sse4_2",
+    "popcnt",
+    "avx",
+    "avx2",
+    "fma",
+    "bmi1",
+    "bmi2",
+    "f16c",
+    "avx512f",
+    "avx512dq",
+    "avx512bw",
+    "avx512vl",
+    "avx512_vnni",
+    "avx512_bf16",
+    "avx_vnni",
+    "sha_ni",
+    "vaes",
+    "vpclmulqdq",
 ];
-const ARM_FEATURES: &[&str] = &[
-    "asimd", "asimdhp", "asimddp", "sve", "sve2", "sha2", "sha3", "crc32", "atomics", "fphp", "i8mm", "bf16",
-];
+const ARM_FEATURES: &[&str] = &["asimd", "asimdhp", "asimddp", "sve", "sve2", "sha2", "sha3", "crc32", "atomics", "fphp", "i8mm", "bf16"];
 
 fn cpu_info() -> (String, Vec<String>) {
     let text = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
@@ -99,14 +114,8 @@ impl Toolchain {
         let is_clang = cc_version.contains("clang");
         let triple = proc::capture(&cc, &["-dumpmachine"]).unwrap_or_else(|| "unknown".into());
         let (cpu_model, features) = cpu_info();
-        let sanitizer_cc = [cc.as_str(), "clang", "gcc"]
-            .into_iter()
-            .find(|c| probe_sanitizers(c, work))
-            .map(str::to_string);
-        let llvm_mca = ["llvm-mca", "llvm-mca-18", "llvm-mca-17"]
-            .into_iter()
-            .find(|m| proc::capture(m, &["--version"]).is_some())
-            .map(str::to_string);
+        let sanitizer_cc = [cc.as_str(), "clang", "gcc"].into_iter().find(|c| probe_sanitizers(c, work)).map(str::to_string);
+        let llvm_mca = ["llvm-mca", "llvm-mca-18", "llvm-mca-17"].into_iter().find(|m| proc::capture(m, &["--version"]).is_some()).map(str::to_string);
         Ok(Toolchain {
             cc,
             cc_version,

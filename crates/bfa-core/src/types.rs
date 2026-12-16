@@ -27,17 +27,7 @@ pub enum Scalar {
 }
 
 impl Scalar {
-    pub const ALL: [Scalar; 9] = [
-        Scalar::BigInt,
-        Scalar::I64,
-        Scalar::I32,
-        Scalar::U64,
-        Scalar::U32,
-        Scalar::U8,
-        Scalar::F64,
-        Scalar::F32,
-        Scalar::Bool,
-    ];
+    pub const ALL: [Scalar; 9] = [Scalar::BigInt, Scalar::I64, Scalar::I32, Scalar::U64, Scalar::U32, Scalar::U8, Scalar::F64, Scalar::F32, Scalar::Bool];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -114,11 +104,7 @@ impl fmt::Display for Scalar {
 impl FromStr for Scalar {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Scalar::ALL
-            .iter()
-            .copied()
-            .find(|k| k.name() == s.trim())
-            .ok_or_else(|| format!("unknown scalar type `{s}`"))
+        Scalar::ALL.iter().copied().find(|k| k.name() == s.trim()).ok_or_else(|| format!("unknown scalar type `{s}`"))
     }
 }
 
@@ -161,9 +147,7 @@ impl FromStr for Ty {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let s = s.trim();
-        let inner = |prefix: &str| -> Option<&str> {
-            s.strip_prefix(prefix).and_then(|r| r.strip_suffix('>'))
-        };
+        let inner = |prefix: &str| -> Option<&str> { s.strip_prefix(prefix).and_then(|r| r.strip_suffix('>')) };
         if let Some(e) = inner("mut_slice<") {
             Ok(Ty::MutSlice(e.parse()?))
         } else if let Some(e) = inner("slice<") {
@@ -228,19 +212,14 @@ impl From<RetTy> for String {
 }
 
 const C_RESERVED: &[&str] = &[
-    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else",
-    "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register",
-    "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef",
-    "union", "unsigned", "void", "volatile", "while", "bool", "true", "false", "out", "main",
-    "NULL", "asm", "typeof",
+    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int",
+    "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile",
+    "while", "bool", "true", "false", "out", "main", "NULL", "asm", "typeof",
 ];
 
 /// Map a source-level parameter name onto a safe C identifier.
 pub fn c_ident(name: &str) -> String {
-    let mut s: String = name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-        .collect();
+    let mut s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
     if s.is_empty() || s.as_bytes()[0].is_ascii_digit() {
         s.insert(0, '_');
     }

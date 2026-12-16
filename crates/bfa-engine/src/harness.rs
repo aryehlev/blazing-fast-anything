@@ -237,17 +237,23 @@ pub fn sanitizer_check(c: &Contract, cand: &Candidate, built: &Built, tc: &Toolc
     let kfile = built.kernel_src.file_name().unwrap().to_string_lossy().to_string();
     let mut cmd = Command::new(scc);
     cmd.current_dir(dir).args([
-        "-std=gnu11", "-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined",
-        "-fno-sanitize-recover=all", "-DBFA_SANITIZE", "-I.", "harness.c", &kfile, "-o", "harness_san", "-lm",
+        "-std=gnu11",
+        "-O1",
+        "-g",
+        "-fno-omit-frame-pointer",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+        "-DBFA_SANITIZE",
+        "-I.",
+        "harness.c",
+        &kfile,
+        "-o",
+        "harness_san",
+        "-lm",
     ]);
     match proc::run(cmd, Duration::from_secs(180)) {
         Ok(o) if o.ok() => {}
-        Ok(o) => {
-            return Status::Skipped(format!(
-                "kernel does not build with {scc} for sanitizers (compiler-specific code?): {}",
-                o.tail(3)
-            ))
-        }
+        Ok(o) => return Status::Skipped(format!("kernel does not build with {scc} for sanitizers (compiler-specific code?): {}", o.tail(3))),
         Err(e) => return Status::Skipped(format!("sanitizer build failed: {e}")),
     }
     run_harness(dir, "./harness_san", n, &format!("ASan+UBSan via {scc}"))
@@ -294,10 +300,7 @@ mod tests {
             adapter: serde_json::Value::Null,
         };
         c.normalize();
-        let cases = vec![
-            vec![Value::List(vec![Value::int(1), Value::int(2)])],
-            vec![Value::List(vec![Value::Int("99999999999999999999999".into())])],
-        ];
+        let cases = vec![vec![Value::List(vec![Value::int(1), Value::int(2)])], vec![Value::List(vec![Value::Int("99999999999999999999999".into())])]];
         let (bytes, n) = encode_corpus(&c, &cases);
         assert_eq!(n, 1);
         assert_eq!(bytes.len(), 12 + 8 + 16);

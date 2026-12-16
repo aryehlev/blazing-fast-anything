@@ -38,7 +38,11 @@ pub fn mad(xs: &[f64]) -> f64 {
 /// Robust relative spread of a sample (MAD / median).
 pub fn relative_noise(xs: &[f64]) -> f64 {
     let m = median(xs);
-    if m <= 0.0 { 0.0 } else { mad(xs) / m }
+    if m <= 0.0 {
+        0.0
+    } else {
+        mad(xs) / m
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -94,13 +98,7 @@ impl SpeedupEstimate {
 }
 
 /// Bootstrap CI for metric(baseline)/metric(candidate).
-pub fn compare_samples(
-    baseline: &[f64],
-    candidate: &[f64],
-    metric: Metric,
-    confidence: f64,
-    seed: u64,
-) -> SpeedupEstimate {
+pub fn compare_samples(baseline: &[f64], candidate: &[f64], metric: Metric, confidence: f64, seed: u64) -> SpeedupEstimate {
     let b = metric.eval(baseline);
     let c = metric.eval(candidate);
     let mut rng = Rng::new(seed);
@@ -142,8 +140,7 @@ pub fn mann_whitney_p(a: &[f64], b: &[f64]) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 1.0;
     }
-    let mut all: Vec<(f64, usize)> =
-        a.iter().map(|&x| (x, 0)).chain(b.iter().map(|&x| (x, 1))).collect();
+    let mut all: Vec<(f64, usize)> = a.iter().map(|&x| (x, 0)).chain(b.iter().map(|&x| (x, 1))).collect();
     all.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut ranks = vec![0.0; all.len()];
     let mut tie_term = 0.0;
@@ -180,11 +177,7 @@ fn erf(x: f64) -> f64 {
     let s = x.signum();
     let x = x.abs();
     let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let y = 1.0
-        - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t
-            + 0.254_829_592)
-            * t
-            * (-x * x).exp();
+    let y = 1.0 - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t + 0.254_829_592) * t * (-x * x).exp();
     s * y
 }
 

@@ -1,48 +1,26 @@
-//! End-to-end: run `bfa optimize` on a copy of examples/python-kernels.
+//! End-to-end tests of the `bfa` binary on private copies of the examples.
 //!
-//! Needs python3 (with headers) and a C compiler; skipped otherwise.
+//! Each test has its own project copy and its own BFA_HOME, so they run in
+//! parallel and never touch ~/.bfa. They need python3 (with headers) and a C
+//! compiler, and are skipped without them.
 
-use serde_json::Value as J;
+use serde_json::{json, Value as J};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+
+/// Tests that time workloads run one at a time: timing next to another
+/// test's lab search is noisy enough to make a real gain inconclusive.
+static TIMING: Mutex<()> = Mutex::new(());
+
+fn timing() -> MutexGuard<'static, ()> {
+    TIMING.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn have(cmd: &str, arg: &str) -> bool {
     Command::new(cmd).arg(arg).output().map(|o| o.status.success()).unwrap_or(false)
-}
-
-fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
-}
-
-fn copy_example(name: &str) -> PathBuf {
-    let dst = std::env::temp_dir().join(format!("bfa-e2e-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dst);
-    std::fs::create_dir_all(dst.join("candidates")).unwrap();
-    let src = repo().join("examples/python-kernels");
-    for f in ["kernels.py", "workload.py", "test_kernels.py", "candidates/sum_squares_wide.c"] {
-        std::fs::copy(src.join(f), dst.join(f)).unwrap();
-    }
-    dst
-}
-
-const FAST: &str = r#"
-[verify]
-differential_cases = 300
-final_cases = 600
-edge_cases = 300
-fuzz_cases = 100
-harness_cases = 100
-
-[bench]
-rounds = 7
-final_rounds = 11
-sample_ms = 5
-"#;
-
-fn run(dir: &Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_bfa")).arg("-C").arg(dir).args(args).output().unwrap();
-    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    (out.status.success(), text)
 }
 
 fn prerequisites() -> bool {
@@ -53,129 +31,275 @@ fn prerequisites() -> bool {
     ok
 }
 
-fn report(dir: &Path) -> J {
-    serde_json::from_str(&std::fs::read_to_string(dir.join(".bfa/report.json")).unwrap()).unwrap()
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
-fn kernel<'a>(r: &'a J, f: &str) -> &'a J {
-    r["kernels"].as_array().unwrap().iter().find(|k| k["function"] == f).unwrap()
+fn copy_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for e in std::fs::read_dir(src).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name().to_string_lossy().to_string();
+        if name == "__pycache__" || name == ".bfa" {
+            continue;
+        }
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dst.join(&name));
+        } else {
+            std::fs::copy(e.path(), dst.join(&name)).unwrap();
+        }
+    }
 }
 
-fn gate_status(ev: &J, gate: &str) -> Vec<String> {
-    ev["gates"]
+/// Every file under `dir` (except caches) with its bytes.
+fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, d: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for e in std::fs::read_dir(d).unwrap() {
+            let e = e.unwrap();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == "__pycache__" {
+                continue;
+            }
+            if e.file_type().unwrap().is_dir() {
+                walk(root, &e.path(), out);
+            } else {
+                out.insert(e.path().strip_prefix(root).unwrap().display().to_string(), std::fs::read(e.path()).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+struct Project {
+    root: PathBuf,
+    dir: PathBuf,
+    home: PathBuf,
+}
+
+impl Project {
+    fn new(example: &str, tag: &str) -> Project {
+        let root = std::env::temp_dir().join(format!("bfa-e2e-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("project");
+        copy_dir(&repo().join("examples").join(example), &dir);
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        Project { root, dir, home }
+    }
+
+    fn command(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_bfa"));
+        c.arg("-C").arg(&self.dir).env("BFA_HOME", &self.home).env("PYTHONDONTWRITEBYTECODE", "1");
+        c
+    }
+
+    /// Run `bfa --json ARGS`; returns (exit ok, parsed result, stderr).
+    fn bfa(&self, args: &[&str]) -> (bool, J, String) {
+        let out = self.command().arg("--json").args(args).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let v: J = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("bfa {args:?}: not JSON ({e}):\n{stdout}\n{stderr}"));
+        (out.status.success(), v, stderr)
+    }
+
+    /// Run and require `outcome`.
+    fn expect(&self, args: &[&str], outcome: &str) -> J {
+        let (ok, v, err) = self.bfa(args);
+        assert!(ok && v["outcome"] == outcome, "bfa {args:?}: expected {outcome}, got {}\n{}\n{err}", v["outcome"], text(&v));
+        v
+    }
+
+    fn python(&self, args: &[&str]) -> String {
+        let out = Command::new("python3").args(args).current_dir(&self.dir).env("PYTHONDONTWRITEBYTECODE", "1").output().unwrap();
+        assert!(out.status.success(), "python3 {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+fn text(v: &J) -> String {
+    v["data"]["text"].as_str().unwrap_or("").to_string()
+}
+
+fn attempt_ids(v: &J) -> Vec<(String, String)> {
+    v["data"]["attempts"]
         .as_array()
-        .unwrap()
-        .iter()
-        .filter(|g| g["gate"] == gate)
-        .map(|g| g["status"].as_str().unwrap().to_string())
-        .collect()
+        .map(|a| a.iter().map(|x| (x["id"].as_str().unwrap().to_string(), x["decision"].as_str().unwrap().to_string())).collect())
+        .unwrap_or_default()
 }
 
 #[test]
-fn optimize_with_ai_feedback_and_proof() {
+fn native_port_is_verified_applied_and_undone() {
     if !prerequisites() {
         return;
     }
-    let dir = copy_example("ai");
-    let state = dir.join("ai-state");
-    let mock = repo().join("crates/bfa-cli/tests/mock_ai.py");
-    let toml = format!(
-        r#"
-[project]
-name = "e2e"
-test_command = "python3 -m unittest -q"
-replay_command = "python3 workload.py"
+    let _serial = timing();
+    let p = Project::new("python-kernels", "port");
+    let before = tree(&p.dir);
+    let expected = p.python(&["workload.py"]);
 
-[budget]
-generations = 3
-beam_width = 2
-max_candidates = 14
-finalists = 2
+    let scan = p.expect(&["scan"], "measured");
+    assert!(text(&scan).contains("kernels.close_pairs"), "{}", text(&scan));
 
-[ai]
-provider = "command"
-command = "python3 '{}' '{}'"
-calls_per_kernel = 3
+    let go = p.expect(&["go", "--port"], "verified");
+    let attempt = go["attempt"].as_str().unwrap().to_string();
+    assert!(go["summary"].as_str().unwrap().contains("verified at V4"), "{}", go["summary"]);
 
-[[kernel]]
-function = "kernels.sum_squares"
+    // The evidence names every layer that ran.
+    let ctx = p.expect(&["context", "--attempt", &attempt], "ready");
+    let t = text(&ctx);
+    for needle in ["scope", "native build", "generated files", "Guard-page memory harness", "tests", "replay", "planted bugs", "workload"] {
+        assert!(t.contains(needle), "context lacks {needle:?}:\n{t}");
+    }
 
-[[kernel]]
-function = "kernels.collatz_steps"
-[kernel.domain.n]
-min = 1
-max = 4096
-{FAST}"#,
-        mock.display(),
-        state.display()
-    );
-    std::fs::write(dir.join("bfa.toml"), toml).unwrap();
-    let (ok, out) = run(&dir, &["optimize"]);
-    assert!(ok, "{out}");
-    let r = report(&dir);
+    let diff = p.expect(&["diff", "--attempt", &attempt], "ready");
+    assert_eq!(diff["data"]["draftChanged"], false);
+    let patch = text(&diff);
+    assert!(patch.contains("bfa_native/kernels.json") && patch.contains("_bfa_native.install"), "{patch}");
 
-    let ss = kernel(&r, "kernels.sum_squares");
-    assert_eq!(ss["status"], "optimized", "{out}");
-    let evals = ss["evaluations"].as_array().unwrap();
-    let ai: Vec<&J> = evals.iter().filter(|e| e["candidate"]["origin"].as_str().unwrap().starts_with("ai:")).collect();
-    assert_eq!(ai.len(), 3, "{out}");
-    // The wrapping candidate is caught by differential testing ...
-    assert!(gate_status(ai[0], "differential").contains(&"fail".to_string()), "{}", ai[0]);
-    // ... the invented precondition by the assumption audit ...
-    assert!(gate_status(ai[1], "assumptions").contains(&"fail".to_string()), "{}", ai[1]);
-    // ... and the correct one passes everything it ran.
-    assert!(ai[2]["gates"].as_array().unwrap().iter().all(|g| g["status"] != "fail"), "{}", ai[2]);
-    // Failures were fed back into the next prompt.
-    let p2 = std::fs::read_to_string(state.join("prompt-2.txt")).unwrap();
-    assert!(p2.contains("wrong result"), "second prompt lacks the counterexample");
-    let p3 = std::fs::read_to_string(state.join("prompt-3.txt")).unwrap();
-    assert!(p3.contains("declared assumptions not in the contract"));
+    // Nothing in the project changes until apply.
+    assert_eq!(tree(&p.dir), before, "verification must not touch the project");
 
-    // Finite developer domain => exhaustive proof.
-    let cz = kernel(&r, "kernels.collatz_steps");
-    assert_eq!(cz["status"], "optimized", "{out}");
-    let w = &cz["evaluations"][cz["winner"].as_u64().unwrap() as usize];
-    assert_eq!(w["level"], "V5", "{w}");
+    p.expect(&["apply", "--attempt", &attempt], "applied");
+    assert_eq!(p.python(&["workload.py"]), expected, "installed port changed the workload's output");
+    let status = p.python(&["-c", "import kernels, bfa_native, json; print(json.dumps(bfa_native.status()))"]);
+    let status: J = serde_json::from_str(status.trim()).unwrap();
+    assert_eq!(status["kernels.close_pairs"]["state"], "native", "{status}");
 
-    // Drop-in module works outside BFA, including fallback for big ints.
-    let em = r["emitted"]["module"].as_str().unwrap();
-    let out_dir = Path::new(em).parent().unwrap();
-    let check = Command::new("python3")
-        .current_dir(&dir)
-        .env("PYTHONPATH", format!("{}:{}", out_dir.display(), dir.display()))
-        .args([
-            "-c",
-            "import bfa_native, kernels; fns = bfa_native.install_all(); assert len(fns) == 2; \
-             assert kernels.sum_squares([3, 4]) == 25; assert kernels.sum_squares([2**40, 2**40]) == 2**81; \
-             assert kernels.collatz_steps(27) == 111; assert kernels.collatz_steps(10**6) == 152; print('ok')",
-        ])
-        .output()
-        .unwrap();
-    assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
-    let _ = std::fs::remove_dir_all(&dir);
+    // A second apply would overwrite installed files; it is refused.
+    let (ok, again, _) = p.bfa(&["apply", "--attempt", &attempt]);
+    assert!(!ok, "second apply should fail: {again}");
+
+    p.expect(&["undo", "--attempt", &attempt], "undone");
+    assert_eq!(tree(&p.dir), before, "undo must restore the project exactly");
 }
 
 #[test]
-fn verify_rejects_out_of_bounds_reads() {
+fn same_language_recipe_is_verified() {
     if !prerequisites() {
         return;
     }
-    let dir = copy_example("oob");
-    std::fs::write(dir.join("bfa.toml"), format!("[project]\nname = \"oob\"\n{FAST}")).unwrap();
-    // Reads one element past the end: invisible to differential testing on
-    // most inputs, caught by the guard-page harness.
+    let _serial = timing();
+    let p = Project::new("python-dedupe", "recipe");
+    p.expect(&["scan"], "measured");
+    let go = p.expect(&["go", "--same", "--focus", "catalog.unique_tags"], "verified");
+    let attempt = go["attempt"].as_str().unwrap();
+    let diff = p.expect(&["diff", "--attempt", attempt], "ready");
+    assert!(text(&diff).contains("_out_seen"), "{}", text(&diff));
+    let ctx = p.expect(&["context", "--attempt", attempt], "ready");
+    assert!(text(&ctx).contains("3/3"), "planted bugs should all be caught:\n{}", text(&ctx));
+}
+
+#[test]
+fn agent_gets_feedback_and_its_second_edit_is_verified() {
+    if !prerequisites() {
+        return;
+    }
+    let _serial = timing();
+    let p = Project::new("python-dedupe", "agent");
+    let state = p.root.join("agent-state");
+    let agent = format!("python3 {} {}", repo().join("crates/bfa-cli/tests/mock_agent.py").display(), state.display());
+    p.expect(&["scan"], "measured");
+    let go = p.expect(&["go", "--same", "--no-recipes", "--focus", "catalog.unique_tags", "--agent", &agent, "--rounds", "2"], "verified");
+
+    let rounds = attempt_ids(&go);
+    assert_eq!(rounds.len(), 2, "two verifications of one attempt: {rounds:?}");
+    assert_eq!(rounds[0].1, "rejected", "dict.fromkeys breaks unhashable tags");
+    assert_eq!(rounds[1].1, "verified");
+    assert_eq!(rounds[0].0, rounds[1].0, "both rounds belong to the same attempt");
+
+    let first = std::fs::read_to_string(state.join("brief-1.md")).unwrap();
+    let second = std::fs::read_to_string(state.join("brief-2.md")).unwrap();
+    assert!(first.contains("catalog.unique_tags") && !first.contains("Feedback"), "{first}");
+    assert!(second.contains("Feedback from the last verification") && second.contains("tests"), "{second}");
+}
+
+#[test]
+fn out_of_bounds_kernel_is_rejected_and_cannot_be_applied() {
+    if !prerequisites() {
+        return;
+    }
+    let _serial = timing();
+    let p = Project::new("python-kernels", "oob");
+    p.expect(&["scan"], "measured");
+    let prep = p.expect(&["prepare", "--port", "--focus", "kernels.close_pairs"], "needs-edit");
+    let ws = PathBuf::from(prep["data"]["workspace"].as_str().unwrap());
+    let kernel = ws.join("bfa_native/kernels/bfa_kernels_close_pairs/kernel.c");
+    assert!(std::fs::read_to_string(&kernel).unwrap().contains("bfa_kernels_close_pairs(const double* xs, size_t xs_len"));
     std::fs::write(
-        dir.join("candidates/bad.c"),
-        "int32_t bfa_kernels_sum_squares(const int64_t* xs, size_t n, int64_t* out) {\n\
-         int64_t acc = 0;\n\
-         for (size_t i = 0; i < n; i++) { int64_t x = xs[i];\n\
-           if (__builtin_mul_overflow(x, x, &x) || __builtin_add_overflow(acc, x, &acc)) return BFA_FALLBACK; }\n\
-         if (n > 0) { volatile int64_t peek = xs[n]; (void)peek; } /* BUG: one past the end */\n\
-         *out = acc; return BFA_OK; }\n",
+        &kernel,
+        r#"#include "bfa_kernel.h"
+#include <math.h>
+
+int32_t bfa_kernels_close_pairs(const double* xs, size_t xs_len, double eps, int64_t* out) {
+    int64_t n = 0;
+    for (size_t i = 0; i < xs_len; i++)
+        for (size_t j = i + 1; j <= xs_len; j++)   /* reads one past the end */
+            if (fabs(xs[i] - xs[j]) < eps) n++;
+    *out = n;
+    return BFA_OK;
+}
+"#,
     )
     .unwrap();
-    let (ok, out) = run(&dir, &["verify", "kernels.sum_squares", &dir.join("candidates/bad.c").display().to_string()]);
-    assert!(!ok, "{out}");
-    assert!(out.contains("Guard-page memory harness | FAIL"), "{out}");
-    let _ = std::fs::remove_dir_all(&dir);
+
+    let diff = p.expect(&["diff"], "ready");
+    assert_eq!(diff["data"]["draftChanged"], true);
+
+    let (_, v, err) = p.bfa(&["verify"]);
+    assert_eq!(v["outcome"], "rejected", "{}\n{err}", text(&v));
+    assert!(v["summary"].as_str().unwrap().contains("Guard-page"), "{}", v["summary"]);
+
+    let (ok, v, _) = p.bfa(&["apply"]);
+    assert!(!ok, "a rejected attempt must not be applied: {v}");
+}
+
+#[test]
+fn mcp_server_lists_tools_and_answers_calls() {
+    if !prerequisites() {
+        return;
+    }
+    let p = Project::new("python-dedupe", "mcp");
+    let mut child = p.command().arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut call = |id: u64, method: &str, params: J| -> J {
+        writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+        stdin.flush().unwrap();
+        let v: J = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(v["id"], id, "{v}");
+        v
+    };
+
+    let init = call(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}}));
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+
+    let list = call(2, "tools/list", json!({}));
+    let tools: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for t in ["bfa_inspect", "bfa_scan", "bfa_go", "bfa_prepare", "bfa_verify", "bfa_diff", "bfa_apply", "bfa_undo"] {
+        assert!(tools.contains(&t), "missing {t}: {tools:?}");
+    }
+    let apply = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "bfa_apply").unwrap();
+    assert_eq!(apply["annotations"]["destructiveHint"], true);
+
+    let r = call(3, "tools/call", json!({"name": "bfa_inspect", "arguments": {}}));
+    let sc = &r["result"]["structuredContent"];
+    assert_eq!(sc["action"], "inspect", "{r}");
+    assert_eq!(sc["outcome"], "ready", "{r}");
+    assert!(sc["actions"].as_array().is_some_and(|a| !a.is_empty()), "{r}");
+
+    let bad = call(4, "tools/call", json!({"name": "bfa_nope", "arguments": {}}));
+    assert!(bad.get("error").is_some() || bad["result"]["isError"] == true, "{bad}");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }

@@ -6,23 +6,24 @@ stdout and stderr both go to stderr so user code that prints cannot corrupt
 the protocol. See docs/ADAPTER_PROTOCOL.md.
 """
 
-import ast
-import copy
 import contextlib
 import cProfile
+import functools
+import inspect
 import gc
 import hashlib
 import importlib
+import importlib.util
 import io
 import json
 import os
 import pstats
 import random
 import runpy
-import shutil
 import signal
 import struct
 import sys
+import textwrap
 import time
 import traceback
 
@@ -32,10 +33,11 @@ sys.path.insert(0, HERE)
 import bfa_analysis  # noqa: E402
 import bfa_glue  # noqa: E402
 import bfa_lower  # noqa: E402
+import bfa_replay  # noqa: E402
 import bfa_runtime  # noqa: E402
 
 PROTOCOL_VERSION = 1
-ADAPTER_VERSION = "0.1.0"
+ADAPTER_VERSION = "0.2.0"
 
 if hasattr(sys, "set_int_max_str_digits"):
     sys.set_int_max_str_digits(0)
@@ -102,6 +104,7 @@ class Adapter:
         self.corpora = {}
         self.impls = {}
         self.originals = {}
+        self.cases = {}
 
     # -- lifecycle
     def initialize(self, root, state_dir=None, pin_cpu=None, **_):
@@ -127,7 +130,8 @@ class Adapter:
             "implementation": sys.implementation.name,
             "pinned_cpu": pinned,
             "capabilities": ["discover", "inspect", "lower", "glue", "execute", "bench",
-                             "profile", "capture", "test_env", "emit", "domain_guards"],
+                             "profile", "capture", "domain_guards", "replay", "plant",
+                             "recipes", "scope", "port"],
             "glue": bfa_glue.build_flags(),
         }
 
@@ -215,6 +219,7 @@ class Adapter:
 
     def drop_corpus(self, id, **_):
         self.corpora.pop(id, None)
+        self.cases.pop(id, None)
         return {}
 
     def execute(self, function, impl, corpus, timeout_ms=2000, **_):
@@ -282,129 +287,239 @@ class Adapter:
                 gc.enable()
 
     # -- workload: profiling & input capture
-    def _run_workload(self, script, args):
-        path = os.path.join(self.root, script)
+    def _run_workload(self, script=None, module=None, args=None):
         saved_argv = sys.argv
-        sys.argv = [path] + list(args or [])
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                runpy.run_path(path, run_name="__main__")
+                if module:
+                    sys.argv = [module] + list(args or [])
+                    runpy.run_module(module, run_name="__main__", alter_sys=True)
+                else:
+                    path = os.path.join(self.root, script)
+                    sys.argv = [path] + list(args or [])
+                    sys.path.insert(0, os.path.dirname(path))
+                    runpy.run_path(path, run_name="__main__")
         except SystemExit as e:
             if e.code not in (None, 0):
                 raise RuntimeError(f"workload exited with status {e.code}")
         finally:
             sys.argv = saved_argv
 
-    def profile(self, script, args=None, **_):
+    def _entry_file(self, script, module):
+        if script:
+            return os.path.abspath(os.path.join(self.root, script))
+        try:
+            spec = importlib.util.find_spec(module)
+            return os.path.abspath(spec.origin) if spec and spec.origin else None
+        except (ImportError, ValueError):
+            return None
+
+    def profile(self, script=None, module=None, args=None, **_):
+        entry = self._entry_file(script, module)
         prof = cProfile.Profile()
         t0 = time.perf_counter()
         prof.enable()
         try:
-            self._run_workload(script, args)
+            self._run_workload(script, module, args)
         finally:
             prof.disable()
         wall = time.perf_counter() - t0
         stats = pstats.Stats(prof).stats
         total = sum(tt for (_cc, _nc, tt, _ct, _callers) in stats.values()) or 1e-12
         funcs = []
-        for (filename, line, name), (cc, nc, tt, ct, _callers) in stats.items():
-            if not filename.startswith(self.root) or "/.bfa/" in filename:
+        for (filename, line, name), (cc, nc, tt, ct, callers) in stats.items():
+            if not filename.startswith(self.root + os.sep) or "/.bfa/" in filename or "/bfa_native/" in filename:
                 continue
+            rel = os.path.relpath(filename, self.root)
             mod = bfa_analysis.module_name_for(filename, self.root)
-            funcs.append({"function": f"{mod}.{name}", "line": line, "calls": nc,
-                          "self_frac": tt / total, "cum_frac": min(1.0, ct / total),
-                          "self_s": tt, "cum_s": ct})
-        funcs.sort(key=lambda f: -f["cum_frac"])
+            base = os.path.basename(filename)
+            portable = (os.path.abspath(filename) != entry and not base.startswith("test_")
+                        and not base.endswith("_test.py") and name != "<module>" and not name.startswith("<"))
+            callers_out = sorted({f"{bfa_analysis.module_name_for(cf, self.root)}.{cn}"
+                                  for (cf, _cl, cn) in callers if cf.startswith(self.root + os.sep)})
+            funcs.append({"function": f"{mod}.{name}", "file": rel, "name": name, "line": line, "calls": nc,
+                          "self": tt, "total": ct, "self_frac": tt / total, "cum_frac": min(1.0, ct / total),
+                          "portable": portable, "callers": callers_out[:8]})
+        funcs.sort(key=lambda f: -f["self"])
         return {"wall_s": wall, "profiled_s": total, "functions": funcs}
 
-    def capture(self, script, functions, args=None, limit=64, max_elems=1 << 16, seed=0, **_):
+    def capture(self, functions, script=None, module=None, args=None, limit=160, max_elems=1 << 16, seed=0,
+                general=False, **_):
         """Run the workload with recording wrappers; reservoir-sample real
-        arguments for each function (encoded immediately)."""
+        arguments for each function (encoded immediately, before the call can
+        mutate them). `general` uses the replay codec (any type)."""
         rng = random.Random(seed)
         samples = {f: [] for f in functions}
         seen = {f: 0 for f in functions}
+        skipped = {f: 0 for f in functions}
+        distinct = {f: set() for f in functions}
         restore = []
+        enc = bfa_replay.genc if general else encode
 
         def size(v):
-            return len(v) if isinstance(v, (list, bytes, bytearray)) else 1
+            return bfa_replay.size_of(v, max_elems + 1) if general else \
+                (len(v) if isinstance(v, (list, bytes, bytearray)) else 1)
 
         for f in functions:
-            module, qualname = self._resolve(f)
-            orig = getattr(module, qualname)
+            owner, attr, orig = self._lookup(f)
 
             def wrapper(*a, __f=f, __orig=orig, **kw):
-                if not kw and sum(size(x) for x in a) <= max_elems:
+                ok = not kw and sum(size(x) for x in a) <= max_elems
+                e = None
+                if ok:
                     try:
-                        enc = [encode(x) for x in a]
-                    except TypeError:
-                        enc = None
-                    if enc is not None:
-                        seen[__f] += 1
-                        if len(samples[__f]) < limit:
-                            samples[__f].append(enc)
-                        else:
-                            j = rng.randrange(seen[__f])
-                            if j < limit:
-                                samples[__f][j] = enc
+                        e = [enc(x) for x in a]
+                    except (TypeError, RecursionError):
+                        e = None
+                    if e is not None and general and not bfa_replay.replayable(e):
+                        e = None
+                if e is None:
+                    skipped[__f] += 1
+                else:
+                    seen[__f] += 1
+                    if len(distinct[__f]) < 100000:
+                        distinct[__f].add(hashlib.sha1(json.dumps(e, sort_keys=True).encode()).digest())
+                    if len(samples[__f]) < limit:
+                        samples[__f].append(e)
+                    else:
+                        j = rng.randrange(seen[__f])
+                        if j < limit:
+                            samples[__f][j] = e
                 return __orig(*a, **kw)
 
-            setattr(module, qualname, wrapper)
-            restore.append((module, qualname, orig))
+            functools.update_wrapper(wrapper, orig)
+            setattr(owner, attr, wrapper)
+            restore.append((owner, attr, orig))
         try:
-            self._run_workload(script, args)
+            self._run_workload(script, module, args)
         finally:
-            for module, qualname, orig in restore:
-                setattr(module, qualname, orig)
-        return {"samples": samples, "calls": seen}
+            for owner, attr, orig in restore:
+                setattr(owner, attr, orig)
+        return {"samples": samples, "calls": seen, "skipped": skipped,
+                "distinct": {f: len(d) for f, d in distinct.items()}}
 
-    # -- integration: tests, replay, emission
-    def test_env(self, overrides, **_):
-        spec = []
-        for o in overrides:
-            module, _, qualname = o["function"].rpartition(".")
-            spec.append({"module": module, "qualname": qualname, "ext": o["ext"], "lib": o["lib"]})
-        payload = json.dumps(spec, sort_keys=True)
-        d = os.path.join(self.state_dir, "pyenv", hashlib.sha256(payload.encode()).hexdigest()[:12])
-        os.makedirs(d, exist_ok=True)
-        shutil.copy(os.path.join(HERE, "bfa_runtime.py"), os.path.join(d, "bfa_runtime.py"))
-        with open(os.path.join(d, "sitecustomize.py"), "w") as fh:
-            fh.write("# Generated by BFA: installs candidate kernels for a test/replay run.\n"
-                     "import bfa_runtime\nbfa_runtime.install_from_env()\n")
-        pp = [d, self.root] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])
-        return {"env": {"PYTHONPATH": os.pathsep.join(pp), "BFA_OVERRIDES": payload}}
+    # -- replay (general values, black-box implementations)
+    def _lookup(self, function):
+        """(owner, attribute, current value) for module.qualname, where the
+        qualname may be Class.method."""
+        module_name, qualname = self._split(function)
+        owner = importlib.import_module(module_name)
+        parts = qualname.split(".")
+        for p in parts[:-1]:
+            owner = getattr(owner, p)
+        return owner, parts[-1], getattr(owner, parts[-1])
 
-    def emit(self, kernels, out_dir, **_):
-        os.makedirs(out_dir, exist_ok=True)
-        entries = []
-        for k in kernels:
-            module, _, qualname = k["function"].rpartition(".")
-            fname = os.path.basename(k["lib"])
-            shutil.copy(k["lib"], os.path.join(out_dir, fname))
-            entries.append((module, qualname, k["ext"], fname))
-        with open(os.path.join(HERE, "bfa_runtime.py")) as fh:
-            runtime = fh.read()
-        body = runtime.split('"""', 2)[2]  # drop the runtime's module docstring
-        names = "\n".join(f"    {m}.{q}" for m, q, _e, _f in entries)
-        text = (
-            '"""Native kernels generated by BlazinglyFastAnything.\n\n'
-            "    import bfa_native; bfa_native.install_all()\n\n"
-            "replaces each function below with its verified native kernel. Behaviour is\n"
-            "identical for every input: anything a kernel does not handle falls back to the\n"
-            "original Python. Set BFA_DISABLE=1 to turn it off without code changes.\n\n"
-            + names + '\n"""' + body
-            + "\n_HERE = os.path.dirname(os.path.abspath(__file__))\n"
-            + f"KERNELS = {entries!r}\n\n\n"
-            + "def install_all():\n"
-            + "    \"\"\"Install every kernel in KERNELS; returns the native callables.\"\"\"\n"
-            + '    if os.environ.get("BFA_DISABLE") == "1":\n'
-            + "        return []\n"
-            + "    return [install(m, q, e, os.path.join(_HERE, f)) for m, q, e, f in KERNELS]\n"
-        )
-        path = os.path.join(out_dir, "bfa_native.py")
-        with open(path, "w") as fh:
-            fh.write(text)
-        return {"files": sorted(os.listdir(out_dir)), "module": path,
-                "usage": "import bfa_native; bfa_native.install_all()"}
+    def _split(self, function):
+        """Longest importable module prefix of a dotted function id."""
+        parts = function.split(".")
+        for i in range(len(parts) - 1, 0, -1):
+            mod = ".".join(parts[:i])
+            try:
+                if importlib.util.find_spec(mod) is not None:
+                    return mod, ".".join(parts[i:])
+            except (ImportError, ValueError):
+                continue
+        raise ValueError(f"cannot resolve {function!r} to module.function")
+
+    def function_source(self, function, **_):
+        _owner, _attr, fn = self._lookup(function)
+        fn = getattr(fn, "__wrapped__", fn)
+        src, line = inspect.getsourcelines(fn)
+        return {"source": textwrap.dedent("".join(src)), "file": os.path.relpath(inspect.getsourcefile(fn), self.root),
+                "line": line, "end_line": line + len(src) - 1}
+
+    def load_cases(self, id, cases, **_):
+        self.cases[id] = [[bfa_replay.gdec(a) for a in case] for case in cases]
+        return {"cases": len(self.cases[id])}
+
+    def _replay_impl(self, function, impl):
+        kind = (impl or {}).get("kind", "current")
+        if kind == "current":
+            return self._lookup(function)[2]
+        if kind == "source":
+            module_name, qualname = self._split(function)
+            module = importlib.import_module(module_name)
+            ns = dict(module.__dict__)
+            exec(compile(impl["source"], f"<bfa:{impl.get('label', 'mutant')}>", "exec"), ns)
+            return ns[qualname.split(".")[-1]]
+        raise ValueError(f"unknown replay implementation {kind!r}")
+
+    def run_cases(self, function, id, impl=None, timeout_ms=2000, start=0, count=None, stop_on_timeout=False, **_):
+        fn = self._replay_impl(function, impl)
+        cases = self.cases[id]
+        end = len(cases) if count is None else min(len(cases), start + count)
+        out = []
+        for args in cases[start:end]:
+            a = bfa_replay.fresh_args(args)
+            rec = {"ret": None, "mut": [], "error": None, "fallback": False, "timeout": False}
+            signal.setitimer(signal.ITIMER_REAL, timeout_ms / 1000.0)
+            try:
+                r = fn(*a)
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                rec["ret"] = bfa_replay.genc(r)
+            except _Timeout:
+                rec["timeout"] = True
+            except RecursionError:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                rec["error"] = "RecursionError"
+            except Exception as e:  # noqa: BLE001
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                rec["error"] = type(e).__name__
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            if not rec["timeout"]:
+                rec["mut"] = [bfa_replay.genc(x) for x in a]
+            out.append(rec)
+            if rec["timeout"] and stop_on_timeout:
+                break
+        return {"outcomes": out, "native": self.native_status().get("kernels", {}).get(function)}
+
+    def native_status(self, **_):
+        mod = sys.modules.get("bfa_native")
+        if mod is None:
+            try:
+                if importlib.util.find_spec("bfa_native") is None:
+                    return {"present": False, "kernels": {}}
+            except (ImportError, ValueError):
+                return {"present": False, "kernels": {}}
+            return {"present": True, "imported": False, "kernels": {}}
+        return {"present": True, "imported": True, "kernels": mod.status()}
+
+    def plant(self, function, count=3, seed=0, **_):
+        src = self.function_source(function)["source"]
+        _module, qualname = self._split(function)
+        return {"mutants": bfa_replay.plant(src, qualname, count, seed)}
+
+    def recipes(self, function, **_):
+        src = self.function_source(function)["source"]
+        return {"recipes": bfa_replay.recipes(src)}
+
+    def diff_scope(self, old, new, **_):
+        return bfa_replay.diff_scope(old, new)
+
+    def replace_function(self, text, qualname, source, **_):
+        return {"text": bfa_replay.replace_function(text, qualname, source)}
+
+    def port_files(self, **_):
+        """Runtime and build script shipped in bfa_native/ of a port patch."""
+        d = os.path.join(HERE, "port")
+        out = {}
+        for name in ("__init__.py", "build.py"):
+            with open(os.path.join(d, name), encoding="utf-8") as fh:
+                out[name] = fh.read()
+        return {"files": out, "hook": PORT_HOOK}
+
+
+PORT_HOOK = (
+    "# --- bfa:native (generated by BlazinglyFastAnything; delete this block to stop using native kernels) ---\n"
+    "try:\n"
+    "    import bfa_native as _bfa_native\n"
+    "except ImportError:\n"
+    "    _bfa_native = None\n"
+    "if _bfa_native is not None:\n"
+    "    _bfa_native.install(__file__, globals())\n"
+    "# --- end bfa:native ---\n"
+)
 
 
 def serve():

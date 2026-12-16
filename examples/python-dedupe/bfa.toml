@@ -1,0 +1,23 @@
+# Example: a same-language win (no native code involved).
+#   bfa -C examples/python-dedupe scan
+#   bfa -C examples/python-dedupe go --same
+
+[project]
+name = "python-dedupe"
+language = "python"
+
+[[workload]]
+name = "catalog"
+run = ["python3", "workload.py"]
+timeout = "60s"
+
+[checks]
+test = ["python3", "-m", "unittest", "-q"]
+
+[proof]
+runs = 7
+min_gain = "3%"
+planted_bugs = 3
+
+[ai]
+provider = "none"

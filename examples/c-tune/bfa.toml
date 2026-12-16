@@ -2,8 +2,8 @@
 [project]
 name = "c-tune"
 
-[objective]
-min_improvement = 0.05
+[proof]
+min_gain = "5%"                              # a variant must beat the baseline by this, at 95% confidence
 
 [tune]
 preset = "c"                                  # -O3, -march=native, LTO combinations

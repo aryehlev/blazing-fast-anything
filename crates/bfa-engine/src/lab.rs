@@ -1,35 +1,33 @@
-//! The optimization loop.
+//! The native lab: contract → candidates → gates → search, for one function.
 //!
 //! ```text
-//! profile → pick hot kernels (Amdahl gate) → contract → capture real inputs
-//!   → seeds (lowering, hand-written, AI) → evaluate → beam search
-//!       (compiler-flag mutations, AI mutations fed with failures)
-//!   → finalists: full verification + held-out re-verification + final benchmark
-//!   → winner (or the original, if nothing is both correct and faster)
-//!   → emit drop-in module + artifacts + report
+//! contract (adapter facts + bfa.toml) → corpora (edge, random, fuzz, captured)
+//!   → seeds (exact lowering, hand-written, model) → evaluate → beam search
+//!       (compiler-flag mutations, model mutations fed with failures)
+//!   → finalists: held-out re-verification, sanitizers, exhaustive proof
 //! ```
 //!
-//! Evaluation is progressive: every candidate gets the cheap gates (build,
-//! assumption audit, guard-page harness, differential, edge/fuzz) and a short
-//! benchmark; only finalists pay for sanitizers, the project test suite,
-//! application replay, proofs, and a long benchmark.
+//! The lab runs inside a checkout of the frozen snapshot, never the user's
+//! project. Its output is a kernel proposal; whether the kernel ships is
+//! decided by patch-level verification (`verify.rs`) in fresh checkouts.
 
 use crate::adapter::{adapter_command, Adapter, RpcError};
 use crate::ai::{self, build_prompt, parse_response, PromptContext, Provider};
 use crate::codegen::{self, build, expand_flags, Built, Candidate, Glue, SourceLang, FLAG_SPACE, TOLERANT_FLAG_SPACE};
 use crate::config::{Config, KernelCfg};
 use crate::harness;
-use crate::proc;
+use crate::model::Target;
 use crate::toolchain::Toolchain;
 use anyhow::{anyhow, bail, Context, Result};
 use bfa_core::gen::{exhaustive_corpus, Case, Generator, Mode};
 use bfa_core::level::{any_failed, level_of};
 use bfa_core::rng::Rng;
 use bfa_core::stats::{compare_samples, SpeedupEstimate};
+use bfa_core::Ty;
 use bfa_core::{compare, Contract, Gate, GateResult, Level, Outcome, Status, Value, Verdict};
 use serde::Serialize;
 use serde_json::{json, Value as J};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -71,18 +69,6 @@ pub struct KernelReport {
     pub seconds: f64,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct RunReport {
-    pub project: String,
-    pub target: Toolchain,
-    pub adapter: J,
-    pub kernels: Vec<KernelReport>,
-    pub emitted: Option<J>,
-    pub integration: Vec<GateResult>,
-    pub end_to_end: Option<(f64, f64)>,
-    pub profile_wall_s: Option<f64>,
-}
-
 pub struct KernelSession {
     pub contract: Contract,
     corpora: HashMap<String, Vec<Case>>,
@@ -93,7 +79,10 @@ pub struct KernelSession {
     pub captured: Vec<Case>,
 }
 
-pub struct Engine {
+/// A shared progress sink.
+pub type Logger = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+pub struct Lab {
     pub cfg: Config,
     pub root: PathBuf,
     pub state: PathBuf,
@@ -101,8 +90,22 @@ pub struct Engine {
     pub adapter: Adapter,
     pub ai: Option<Box<dyn Provider>>,
     pub verbose: bool,
-    test_baseline: Option<Result<(), String>>,
-    replay_baseline: Option<Result<(String, f64), String>>,
+    /// Where progress goes (default: stderr).
+    pub logger: Option<Logger>,
+}
+
+/// Lab verification settings gathered from `[proof]` and `[native.lab]`.
+#[derive(Clone, Debug)]
+struct V {
+    seed: u64,
+    differential_cases: usize,
+    final_cases: usize,
+    max_len: usize,
+    edge_cases: usize,
+    fuzz_cases: usize,
+    harness_cases: usize,
+    case_timeout_ms: u64,
+    exhaustive_limit: u64,
 }
 
 fn impl_ref(b: &Built) -> J {
@@ -114,34 +117,48 @@ fn gate(g: Gate, status: Status, start: Instant) -> GateResult {
 }
 
 fn render_case(c: &Contract, case: &Case) -> String {
-    c.params
-        .iter()
-        .zip(case)
-        .map(|(p, v)| format!("{}={}", p.name, v.render(6)))
-        .collect::<Vec<_>>()
-        .join(", ")
+    c.params.iter().zip(case).map(|(p, v)| format!("{}={}", p.name, v.render(6))).collect::<Vec<_>>().join(", ")
 }
 
-impl Engine {
-    pub fn open(root: &Path, cfg: Config) -> Result<Engine> {
-        let root = root.canonicalize().with_context(|| format!("project root {}", root.display()))?;
-        let state = root.join(".bfa");
+impl Lab {
+    /// Open a lab rooted at a checkout of the snapshot; `state` holds builds.
+    pub fn open(root: &Path, cfg: Config, state: &Path, tc: Option<Toolchain>) -> Result<Lab> {
+        let root = root.canonicalize().with_context(|| format!("lab root {}", root.display()))?;
+        let state = state.to_path_buf();
         std::fs::create_dir_all(&state)?;
-        let tc = Toolchain::detect(&cfg.target, &state.join("probe"))?;
-        let pin = cfg.bench.cpu.unwrap_or(tc.cpu_count.saturating_sub(1));
-        let cmd = adapter_command(&cfg.project.adapter, &cfg.project.python, &state)?;
-        let adapter = Adapter::start(
-            cmd,
-            &root,
-            json!({"root": root.display().to_string(), "state_dir": state.display().to_string(), "pin_cpu": pin}),
-        )?;
+        let tc = match tc {
+            Some(t) => t,
+            None => Toolchain::detect(&cfg.native.target(), &state.join("probe"))?,
+        };
+        let pin = cfg.native.bench.cpu.unwrap_or(tc.cpu_count.saturating_sub(1));
+        let cmd = adapter_command(&cfg.project.language, &cfg.project.python, &state)?;
+        let adapter = Adapter::start(cmd, &root, json!({"root": root.display().to_string(), "state_dir": state.display().to_string(), "pin_cpu": pin}))?;
         let ai = ai::provider(&cfg.ai, &state.join("ai"))?;
-        Ok(Engine { cfg, root, state, tc, adapter, ai, verbose: true, test_baseline: None, replay_baseline: None })
+        Ok(Lab { cfg, root, state, tc, adapter, ai, verbose: true, logger: None })
+    }
+
+    fn v(&self) -> V {
+        let l = &self.cfg.native.lab;
+        V {
+            seed: self.cfg.proof.seed,
+            differential_cases: l.differential_cases,
+            final_cases: l.final_cases,
+            max_len: l.max_len,
+            edge_cases: l.edge_cases,
+            fuzz_cases: l.fuzz_cases,
+            harness_cases: l.harness_cases,
+            case_timeout_ms: self.cfg.proof.case_timeout_ms,
+            exhaustive_limit: l.exhaustive_limit,
+        }
     }
 
     pub fn log(&self, msg: impl AsRef<str>) {
-        if self.verbose {
-            eprintln!("{}", msg.as_ref());
+        if !self.verbose {
+            return;
+        }
+        match &self.logger {
+            Some(l) => l(msg.as_ref()),
+            None => eprintln!("{}", msg.as_ref()),
         }
     }
 
@@ -157,6 +174,11 @@ impl Engine {
         r.map_err(|e| anyhow!("{method}: {e}"))
     }
 
+    /// Any adapter call (restarts the adapter after a crash or timeout).
+    pub fn call_raw(&mut self, method: &str, params: J, secs: u64) -> Result<J> {
+        self.call_ok(method, params, secs)
+    }
+
     // ------------------------------------------------------------ queries
     pub fn discover(&mut self) -> Result<Vec<J>> {
         let r = self.call_ok("discover", json!({}), 300)?;
@@ -166,32 +188,7 @@ impl Engine {
     /// Build the contract: adapter facts + developer configuration.
     pub fn contract(&mut self, function: &str) -> Result<Contract> {
         let r = self.call_ok("inspect", json!({"function": function}), 120)?;
-        let mut c: Contract = serde_json::from_value(r.clone()).with_context(|| format!("contract for {function}"))?;
-        if let Some(k) = self.cfg.kernel(function) {
-            c.domain = k.domain.clone();
-            c.equal_len = k.equal_len.clone();
-            if let Some(p) = k.compare {
-                c.compare = p;
-            }
-            c.approved = k.approve.clone();
-        }
-        for name in c.domain.keys() {
-            if !c.params.iter().any(|p| &p.name == name) {
-                bail!("bfa.toml: domain for unknown parameter `{name}` of {function}");
-            }
-        }
-        c.normalize();
-        Ok(c)
-    }
-
-    pub fn profile(&mut self) -> Result<J> {
-        let script = self
-            .cfg
-            .project
-            .workload
-            .clone()
-            .ok_or_else(|| anyhow!("set [project] workload = \"script\" to profile"))?;
-        self.call_ok("profile", json!({"script": script, "args": self.cfg.project.workload_args}), 3600)
+        finish_contract(&self.cfg, function, r)
     }
 
     // ------------------------------------------------------------ corpora
@@ -215,12 +212,8 @@ impl Engine {
     fn run_impl(&mut self, ks: &mut KernelSession, id: &str, imp: J) -> Result<Vec<Outcome>, RpcError> {
         self.ensure(ks, id)?;
         let n = ks.corpora[id].len() as u64;
-        let budget = 60 + n.saturating_mul(self.cfg.verify.case_timeout_ms) / 1000;
-        let r = self.call(
-            "execute",
-            json!({"function": ks.contract.function, "impl": imp, "corpus": id, "timeout_ms": self.cfg.verify.case_timeout_ms}),
-            budget,
-        )?;
+        let budget = 60 + n.saturating_mul(self.v().case_timeout_ms) / 1000;
+        let r = self.call("execute", json!({"function": ks.contract.function, "impl": imp, "corpus": id, "timeout_ms": self.v().case_timeout_ms}), budget)?;
         r["outcomes"]
             .as_array()
             .ok_or_else(|| RpcError::Remote("execute: missing outcomes".into()))?
@@ -298,7 +291,7 @@ impl Engine {
     fn harness_cases(&self, ks: &KernelSession) -> Vec<Case> {
         let mut cases: Vec<Case> = ks.corpora.get("edge").cloned().unwrap_or_default();
         if let Some(r) = ks.corpora.get("rand-0") {
-            cases.extend(r.iter().take(self.cfg.verify.harness_cases).cloned());
+            cases.extend(r.iter().take(self.v().harness_cases).cloned());
         }
         if let Some(b) = ks.corpora.get("bench") {
             cases.extend(b.iter().take(8).cloned());
@@ -307,8 +300,9 @@ impl Engine {
     }
 
     // ------------------------------------------------------------ session
-    pub fn start_kernel(&mut self, function: &str, profile_share: Option<f64>) -> Result<KernelSession> {
+    pub fn start_kernel(&mut self, function: &str, profile_share: Option<f64>, captured: Vec<Case>) -> Result<KernelSession> {
         let contract = self.contract(function)?;
+        let c_for_fit = contract.clone();
         let mut ks = KernelSession {
             contract,
             corpora: HashMap::new(),
@@ -318,32 +312,15 @@ impl Engine {
             profile_share,
             captured: vec![],
         };
-        let v = self.cfg.verify.clone();
+        let v = self.v();
         let c = ks.contract.clone();
         let edge = Generator::new(&c, v.seed ^ 0xED6E).edge_corpus(v.edge_cases);
         self.add_corpus(&mut ks, "edge", edge);
-        // Real inputs from the workload, if any.
-        if let (Some(script), true) = (self.cfg.project.workload.clone(), self.adapter.has("capture")) {
-            let r = self.call_ok(
-                "capture",
-                json!({"script": script, "args": self.cfg.project.workload_args, "functions": [function], "limit": 64}),
-                3600,
-            );
-            match r {
-                Ok(r) => {
-                    let samples = r["samples"][function].as_array().cloned().unwrap_or_default();
-                    ks.captured = samples
-                        .iter()
-                        .filter_map(|s| s.as_array().and_then(|a| a.iter().map(|x| Value::from_json(x).ok()).collect()))
-                        .collect();
-                }
-                Err(e) => self.log(format!("  capture failed: {e}")),
-            }
-        }
-        let bench: Vec<Case> = if self.cfg.bench.use_captured && ks.captured.len() >= 4 {
+        ks.captured = captured.into_iter().filter(|c| case_fits(&c_for_fit, c)).collect();
+        let bench: Vec<Case> = if self.cfg.native.bench.use_captured && ks.captured.len() >= 4 {
             ks.captured.clone()
         } else {
-            Generator::new(&c, v.seed ^ 0xBE7C).corpus(self.cfg.bench.corpus_cases, Mode::Bench { len: self.cfg.bench.len })
+            Generator::new(&c, v.seed ^ 0xBE7C).corpus(self.cfg.native.bench.corpus_cases, Mode::Bench { len: self.cfg.native.bench.len })
         };
         self.add_corpus(&mut ks, "bench", bench);
         if !ks.captured.is_empty() {
@@ -354,7 +331,7 @@ impl Engine {
     }
 
     fn ensure_generation_corpora(&mut self, ks: &mut KernelSession, g: usize) -> Vec<String> {
-        let v = self.cfg.verify.clone();
+        let v = self.v();
         let rid = format!("rand-{g}");
         let fid = format!("fuzz-{g}");
         if !ks.corpora.contains_key(&rid) {
@@ -382,9 +359,7 @@ impl Engine {
 
     fn glue_for(&mut self, ks: &KernelSession, cand: &Candidate) -> Result<Glue> {
         let r = self.call_ok("glue", json!({"contract": ks.contract, "ext_name": codegen::ext_name(cand)}), 60)?;
-        let strs = |k: &str| -> Vec<String> {
-            r[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
-        };
+        let strs = |k: &str| -> Vec<String> { r[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
         Ok(Glue { source: r["source"].as_str().unwrap_or_default().to_string(), cflags: strs("cflags"), ldflags: strs("ldflags") })
     }
 
@@ -437,10 +412,7 @@ impl Engine {
                 format!("relies on {}", chk.approved.iter().map(|(i, p)| format!("{i} ({p:?})")).collect::<Vec<_>>().join(", "))
             })
         } else {
-            Status::Fail(format!(
-                "unapproved assumptions: unknown {:?}, needs developer approval {:?}",
-                chk.unknown, chk.needs_approval
-            ))
+            Status::Fail(format!("unapproved assumptions: unknown {:?}, needs developer approval {:?}", chk.unknown, chk.needs_approval))
         };
         let failed = st.failed();
         ev.gates.push(gate(Gate::Assumptions, st, t));
@@ -497,7 +469,7 @@ impl Engine {
         }
 
         // Short benchmark against the reference.
-        match self.benchmark(ks, &built, self.cfg.bench.rounds) {
+        match self.benchmark(ks, &built, self.cfg.native.bench.rounds) {
             Ok(s) => ev.speedup = Some(s),
             Err(e) => ev.failure = Some(format!("benchmark failed: {e}")),
         }
@@ -531,11 +503,11 @@ impl Engine {
             }
         };
         let t1 = once(self, &reference, 1)?;
-        let target_ns = self.cfg.bench.sample_ms as f64 * 1e6;
+        let target_ns = self.cfg.native.bench.sample_ms as f64 * 1e6;
         let inner = ((target_ns / t1.max(1.0)).ceil() as u64).clamp(1, 100_000);
         once(self, &cand, inner)?; // warm-up
         once(self, &reference, inner)?;
-        let mut rng = Rng::derive(self.cfg.verify.seed, &built.ext_name);
+        let mut rng = Rng::derive(self.v().seed, &built.ext_name);
         let (mut a, mut b) = (vec![], vec![]);
         for _ in 0..rounds.max(5) {
             if rng.chance(0.5) {
@@ -546,98 +518,14 @@ impl Engine {
                 a.push(once(self, &reference, inner)?);
             }
         }
-        Ok(compare_samples(&a, &b, self.cfg.objective.metric, self.cfg.objective.confidence, rng.next_u64()))
+        Ok(compare_samples(&a, &b, self.cfg.native.bench.metric, self.cfg.proof.confidence, rng.next_u64()))
     }
 
-    // ------------------------------------------------------------ full gates
-    fn overrides(&self, ks: &KernelSession, built: &Built) -> J {
-        json!([{"function": ks.contract.function, "ext": built.ext_name, "lib": built.lib.display().to_string()}])
-    }
-
-    pub fn project_tests(&mut self, overrides: J) -> Status {
-        let Some(cmd) = self.cfg.project.test_command.clone() else {
-            return Status::Skipped("no [project] test_command configured".into());
-        };
-        if self.test_baseline.is_none() {
-            let out = proc::sh(&cmd, &self.root, &BTreeMap::new(), Duration::from_secs(1800));
-            self.test_baseline = Some(match out {
-                Ok(o) if o.ok() => Ok(()),
-                Ok(o) => Err(format!("{}: {}", o.describe(), o.tail(3))),
-                Err(e) => Err(e.to_string()),
-            });
-        }
-        if let Some(Err(e)) = &self.test_baseline {
-            return Status::Skipped(format!("the test suite already fails on the original code ({e})"));
-        }
-        let env = match self.call_ok("test_env", json!({"overrides": overrides}), 60) {
-            Ok(r) => serde_json::from_value::<BTreeMap<String, String>>(r["env"].clone()).unwrap_or_default(),
-            Err(e) => return Status::Skipped(format!("adapter cannot inject candidates: {e}")),
-        };
-        match proc::sh(&cmd, &self.root, &env, Duration::from_secs(1800)) {
-            Ok(o) if o.ok() => Status::Pass(format!("`{cmd}` passed with the native kernel(s) installed")),
-            Ok(o) => Status::Fail(format!("`{cmd}` {}:\n{}", o.describe(), o.tail(15))),
-            Err(e) => Status::Fail(e.to_string()),
-        }
-    }
-
-    fn replay_once(&mut self, env: &BTreeMap<String, String>) -> Result<(String, f64), String> {
-        let cmd = self.cfg.project.replay_command.clone().unwrap();
-        match proc::sh(&cmd, &self.root, env, Duration::from_secs(3600)) {
-            Ok(o) if o.ok() => Ok((o.stdout, o.elapsed.as_secs_f64())),
-            Ok(o) => Err(format!("{}: {}", o.describe(), o.tail(5))),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    pub fn replay(&mut self, overrides: J) -> Status {
-        let Some(cmd) = self.cfg.project.replay_command.clone() else {
-            return Status::Skipped("no [project] replay_command configured".into());
-        };
-        if self.replay_baseline.is_none() {
-            self.replay_baseline = Some(self.replay_once(&BTreeMap::new()));
-        }
-        let base = match self.replay_baseline.clone().unwrap() {
-            Ok(b) => b,
-            Err(e) => return Status::Skipped(format!("replay fails on the original code: {e}")),
-        };
-        let env = match self.call_ok("test_env", json!({"overrides": overrides}), 60) {
-            Ok(r) => serde_json::from_value::<BTreeMap<String, String>>(r["env"].clone()).unwrap_or_default(),
-            Err(e) => return Status::Skipped(format!("adapter cannot inject candidates: {e}")),
-        };
-        match self.replay_once(&env) {
-            Ok((out, _)) if out == base.0 => Status::Pass(format!("`{cmd}` output identical ({} bytes)", out.len())),
-            Ok((out, _)) => {
-                let diff = base.0.lines().zip(out.lines()).position(|(a, b)| a != b).unwrap_or(0);
-                Status::Fail(format!(
-                    "output differs at line {}: expected {:?}, got {:?}",
-                    diff + 1,
-                    base.0.lines().nth(diff).unwrap_or(""),
-                    out.lines().nth(diff).unwrap_or("")
-                ))
-            }
-            Err(e) => Status::Fail(e),
-        }
-    }
-
-    /// Interleaved end-to-end timing of the replay command.
-    pub fn end_to_end(&mut self, overrides: J, runs: usize) -> Option<(f64, f64)> {
-        self.cfg.project.replay_command.as_ref()?;
-        let env = self.call_ok("test_env", json!({"overrides": overrides}), 60).ok()?;
-        let env: BTreeMap<String, String> = serde_json::from_value(env["env"].clone()).ok()?;
-        let (mut a, mut b) = (vec![], vec![]);
-        for _ in 0..runs {
-            a.push(self.replay_once(&BTreeMap::new()).ok()?.1);
-            b.push(self.replay_once(&env).ok()?.1);
-        }
-        Some((bfa_core::stats::median(&a), bfa_core::stats::median(&b)))
-    }
-
+    // ------------------------------------------------------------ final gates
     fn formal(&mut self, ks: &mut KernelSession, built: &Built) -> Status {
-        let limit = self.cfg.verify.exhaustive_limit as u128;
+        let limit = self.v().exhaustive_limit as u128;
         let Some(size) = bfa_core::gen::domain_size(&ks.contract) else {
-            return Status::Skipped(
-                "input domain is unbounded (sequences, floats, or unrestricted ints); no proof backend for it yet".into(),
-            );
+            return Status::Skipped("input domain is unbounded (sequences, floats, or unrestricted ints); no proof backend for it yet".into());
         };
         if size > limit {
             return Status::Skipped(format!("domain has {size} points, above exhaustive_limit {limit}"));
@@ -668,11 +556,12 @@ impl Engine {
         }
     }
 
-    /// Expensive gates for a finalist, plus held-out re-verification.
-    pub fn finalize(&mut self, ks: &mut KernelSession, ev: &mut Evaluation) {
+    /// Expensive gates for a finalist, plus held-out re-verification. The
+    /// integration gates (tests, replay) run at patch level in `verify`.
+    pub fn finalize(&mut self, ks: &mut KernelSession, ev: &mut Evaluation, bench: bool) {
         let Some(built) = ev.built.clone() else { return };
         ev.finalist = true;
-        let v = self.cfg.verify.clone();
+        let v = self.v();
         // Held-out differential: a fresh seed no generator has ever seen.
         if !ks.corpora.contains_key("heldout") {
             let c = ks.contract.clone();
@@ -690,23 +579,16 @@ impl Engine {
         let hcases = self.harness_cases(ks);
         let st = harness::sanitizer_check(&ks.contract, &ev.candidate, &built, &self.tc, &hcases);
         ev.gates.push(gate(Gate::Sanitizers, st, t));
-        let ov = self.overrides(ks, &built);
-        let t = Instant::now();
-        let st = self.project_tests(ov.clone());
-        ev.gates.push(gate(Gate::ProjectTests, st, t));
-        let t = Instant::now();
-        let st = self.replay(ov);
-        ev.gates.push(gate(Gate::Replay, st, t));
         let t = Instant::now();
         let st = self.formal(ks, &built);
         ev.gates.push(gate(Gate::Formal, st, t));
         ev.level = level_of(&ev.gates);
-        if !any_failed(&ev.gates) {
-            match self.benchmark(ks, &built, self.cfg.bench.final_rounds) {
+        if !any_failed(&ev.gates) && bench {
+            match self.benchmark(ks, &built, self.cfg.native.bench.final_rounds) {
                 Ok(s) => ev.speedup = Some(s),
                 Err(e) => ev.failure = Some(format!("final benchmark failed: {e}")),
             }
-        } else {
+        } else if any_failed(&ev.gates) {
             let first = ev.gates.iter().find(|g| g.status.failed()).map(|g| g.gate.title()).unwrap_or("?");
             ev.failure = Some(format!("failed final gate: {first}"));
         }
@@ -833,7 +715,8 @@ impl Engine {
         format!("{lvl}{speed}{fb}{why}")
     }
 
-    pub fn optimize_kernel(&mut self, function: &str, profile_share: Option<f64>) -> KernelReport {
+    /// Search for the fastest verified kernel for one function.
+    pub fn search(&mut self, function: &str, profile_share: Option<f64>, captured: Vec<Case>) -> KernelReport {
         let t0 = Instant::now();
         let mut report = KernelReport {
             function: function.to_string(),
@@ -849,7 +732,7 @@ impl Engine {
             seconds: 0.0,
         };
         self.log(format!("\n▶ {function}"));
-        let mut ks = match self.start_kernel(function, profile_share) {
+        let mut ks = match self.start_kernel(function, profile_share, captured) {
             Ok(k) => k,
             Err(e) => {
                 report.reason = Some(format!("{e:#}"));
@@ -861,9 +744,9 @@ impl Engine {
         report.contract = Some(ks.contract.clone());
         report.captured_inputs = ks.captured.len();
         let kc = self.cfg.kernel(function).cloned();
-        let budget = self.cfg.budget.clone();
-        let deadline = t0 + Duration::from_secs(budget.time_limit_secs);
-        let mut ai_calls = self.cfg.ai.calls_per_kernel;
+        let budget = self.cfg.native.search.clone();
+        let deadline = t0 + Duration::from_secs(budget.time_limit.0.as_secs());
+        let mut ai_calls = self.cfg.ai.calls_per_function;
         let mut tried: HashSet<(String, String)> = HashSet::new();
         let mut evals: Vec<Evaluation> = vec![];
 
@@ -932,18 +815,16 @@ impl Engine {
         }
 
         // Finalists: highest quick speedup first; only plausible improvements.
-        let min_level = Level::parse(&self.cfg.objective.min_level).unwrap_or(Level::V3);
-        let min_imp = self.cfg.objective.min_improvement;
-        let mut order: Vec<usize> = (0..evals.len())
-            .filter(|&i| evals[i].correct() && evals[i].speedup.as_ref().is_some_and(|s| s.speedup > 1.0 + min_imp))
-            .collect();
+        // Integration evidence (V4+) only exists at patch level.
+        let min_level = Level::parse(&self.cfg.native.min_level).unwrap_or(Level::V3).min(Level::V3);
+        let min_imp = self.cfg.native.min_kernel_gain;
+        let mut order: Vec<usize> =
+            (0..evals.len()).filter(|&i| evals[i].correct() && evals[i].speedup.as_ref().is_some_and(|s| s.speedup > 1.0 + min_imp)).collect();
         order.sort_by(|&a, &b| evals[b].score().total_cmp(&evals[a].score()));
         for &i in order.iter().take(budget.finalists) {
             let mut ev = evals[i].clone();
-            self.finalize(&mut ks, &mut ev);
-            let ok = ev.level.is_some_and(|l| l >= min_level)
-                && !any_failed(&ev.gates)
-                && ev.speedup.as_ref().is_some_and(|s| s.is_improvement(min_imp));
+            self.finalize(&mut ks, &mut ev, true);
+            let ok = ev.level.is_some_and(|l| l >= min_level) && !any_failed(&ev.gates) && ev.speedup.as_ref().is_some_and(|s| s.is_improvement(min_imp));
             self.log(format!("  final {:<43} {}", ev.candidate.label(), Self::describe_eval(&ev)));
             evals[i] = ev;
             if ok {
@@ -962,138 +843,94 @@ impl Engine {
                 format!("no finalist reached {min_level:?} with a significant speedup")
             });
         }
-        if let Some(w) = report.winner {
-            report.artifacts = self.export_artifacts(&ks, &evals[w]);
-        }
         report.evaluations = evals;
         report.seconds = t0.elapsed().as_secs_f64();
         report
     }
 
-    fn export_artifacts(&self, ks: &KernelSession, ev: &Evaluation) -> Vec<String> {
-        let Some(b) = &ev.built else { return vec![] };
-        let dir = self.state.join("out").join(ks.contract.function.replace('.', "_"));
-        let _ = std::fs::create_dir_all(&dir);
-        let mut out = vec![];
-        let mut copy = |src: &Path, name: &str| {
-            if src.exists() && std::fs::copy(src, dir.join(name)).is_ok() {
-                out.push(dir.join(name).display().to_string());
-            }
-        };
-        copy(&b.kernel_src, b.kernel_src.file_name().unwrap().to_str().unwrap());
-        copy(&b.dir.join("bfa_kernel.h"), "bfa_kernel.h");
-        if let Some(a) = &b.asm {
-            copy(a, "kernel.s");
-        }
-        if let Some(i) = &b.ir {
-            copy(i, "kernel.ll");
-        }
-        copy(&b.lib, &format!("{}.so", b.ext_name));
-        let _ = std::fs::write(dir.join("contract.json"), serde_json::to_string_pretty(&ks.contract).unwrap_or_default());
-        out.push(dir.join("contract.json").display().to_string());
-        out
-    }
-
-    /// Optimize the given functions (or pick them from discovery + profile).
-    pub fn optimize(&mut self, only: &[String]) -> Result<RunReport> {
-        let mut shares: HashMap<String, f64> = HashMap::new();
-        let mut profile_wall = None;
-        if self.cfg.project.workload.is_some() && self.adapter.has("profile") {
-            self.log("profiling workload…");
-            match self.profile() {
-                Ok(p) => {
-                    profile_wall = p["wall_s"].as_f64();
-                    for f in p["functions"].as_array().cloned().unwrap_or_default() {
-                        if let (Some(n), Some(s)) = (f["function"].as_str(), f["cum_frac"].as_f64()) {
-                            shares.insert(n.to_string(), s);
-                        }
-                    }
-                }
-                Err(e) => self.log(format!("profiling failed: {e:#}")),
-            }
-        }
-        let mut targets: Vec<String> = if !only.is_empty() {
-            only.to_vec()
-        } else if !self.cfg.kernels.is_empty() {
-            self.cfg.kernels.iter().filter(|k| !k.skip).map(|k| k.function.clone()).collect()
-        } else {
-            let found = self.discover()?;
-            found
-                .iter()
-                .filter(|f| f["supported"].as_bool() == Some(true))
-                .filter_map(|f| f["function"].as_str().map(str::to_string))
-                .filter(|f| shares.is_empty() || shares.get(f).copied().unwrap_or(0.0) >= self.cfg.project.min_profile_share)
-                .collect()
-        };
-        if !shares.is_empty() {
-            targets.sort_by(|a, b| shares.get(b).unwrap_or(&0.0).total_cmp(shares.get(a).unwrap_or(&0.0)));
-        }
-        if targets.is_empty() {
-            bail!("nothing to optimize: no [[kernel]] configured and no supported hot function found");
-        }
-        let mut kernels = vec![];
-        for f in &targets {
-            let share = shares.get(f).copied();
-            kernels.push(self.optimize_kernel(f, share));
-        }
-        // Integration: all winners installed together.
-        let winners: Vec<J> = kernels
-            .iter()
-            .filter_map(|k| {
-                let e = &k.evaluations[k.winner?];
-                let b = e.built.as_ref()?;
-                Some(json!({"function": k.function, "ext": b.ext_name, "lib": b.lib.display().to_string()}))
-            })
-            .collect();
-        let mut integration = vec![];
-        let mut emitted = None;
-        let mut e2e = None;
-        if !winners.is_empty() {
-            self.log("\nintegration: all optimized kernels installed together");
-            let ov = J::Array(winners.clone());
-            let t = Instant::now();
-            let st = self.project_tests(ov.clone());
-            integration.push(gate(Gate::ProjectTests, st, t));
-            let t = Instant::now();
-            let st = self.replay(ov.clone());
-            integration.push(gate(Gate::Replay, st, t));
-            for g in &integration {
-                self.log(format!("  {:<22} {} {}", g.gate.title(), g.status.label(), g.status.detail().lines().next().unwrap_or("")));
-            }
-            if !any_failed(&integration) {
-                e2e = self.end_to_end(ov, 5);
-                let out_dir = self.state.join("out").join(&self.cfg.project.adapter);
-                match self.call_ok("emit", json!({"kernels": winners, "out_dir": out_dir.display().to_string()}), 120) {
-                    Ok(r) => emitted = Some(r),
-                    Err(e) => self.log(format!("emit failed: {e}")),
-                }
-            }
-        }
-        Ok(RunReport {
-            project: self.cfg.project.name.clone(),
-            target: self.tc.clone(),
-            adapter: self.adapter.info.clone(),
-            kernels,
-            emitted,
-            integration,
-            end_to_end: e2e,
-            profile_wall_s: profile_wall,
-        })
-    }
-
-    /// Verify (and benchmark) a single hand-written candidate end to end.
-    pub fn verify_file(&mut self, function: &str, file: &Path, flags: Vec<String>) -> Result<Evaluation> {
-        let mut ks = self.start_kernel(function, None)?;
-        let src = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-        let lang = SourceLang::from_path(file).ok_or_else(|| anyhow!("candidate must be .c, .s or .ll"))?;
-        let mut c = Candidate::new(&ks.contract, &self.tc, &format!("user:{}", file.display()), None, lang, src.clone(), flags);
-        c.assumptions = declared_assumptions(&src);
+    /// Run every lab gate on one given kernel (used by `verify` for the
+    /// kernels inside a port patch).
+    pub fn check(&mut self, function: &str, lang: SourceLang, source: &str, flags: Vec<String>, captured: Vec<Case>) -> Result<(Contract, Evaluation)> {
+        let mut ks = self.start_kernel(function, None, captured)?;
+        let mut c = Candidate::new(&ks.contract, &self.tc, "patch", None, lang, source.to_string(), flags);
+        c.assumptions = declared_assumptions(source);
         let mut ev = self.evaluate(&mut ks, c, 0);
         if ev.correct() {
-            self.finalize(&mut ks, &mut ev);
+            self.finalize(&mut ks, &mut ev, false);
         }
-        Ok(ev)
+        Ok((ks.contract, ev))
     }
+
+    pub fn glue(&mut self, contract: &Contract, ext: &str) -> Result<Glue> {
+        let r = self.call_ok("glue", json!({"contract": contract, "ext_name": ext}), 60)?;
+        let strs = |k: &str| -> Vec<String> { r[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+        Ok(Glue { source: r["source"].as_str().unwrap_or_default().to_string(), cflags: strs("cflags"), ldflags: strs("ldflags") })
+    }
+
+    /// Native eligibility of a target (fills `native`, `lowerable`, `signature`).
+    pub fn eligibility(&mut self, t: &mut Target) {
+        if self.cfg.kernel(&t.function).is_some_and(|k| k.skip) {
+            t.native = false;
+            t.native_reason = Some("skipped in bfa.toml".into());
+            return;
+        }
+        match self.contract(&t.function) {
+            Ok(c) => {
+                t.native = true;
+                t.signature = Some(c.summary());
+                t.lowerable = c.adapter.get("lowerable").and_then(J::as_bool).unwrap_or(false);
+                t.native_reason = c.adapter.get("lower_error").and_then(J::as_str).map(str::to_string);
+            }
+            Err(e) => {
+                t.native = false;
+                t.native_reason = Some(format!("{e:#}"));
+            }
+        }
+    }
+}
+
+/// Adapter facts + developer configuration from `[[kernel]]`.
+pub fn finish_contract(cfg: &Config, function: &str, raw: J) -> Result<Contract> {
+    let mut c: Contract = serde_json::from_value(raw).with_context(|| format!("contract for {function}"))?;
+    if let Some(k) = cfg.kernel(function) {
+        c.domain = k.domain.clone();
+        c.equal_len = k.equal_len.clone();
+        if let Some(p) = k.compare {
+            c.compare = p;
+        }
+        c.approved = k.approve.clone();
+    }
+    for name in c.domain.keys() {
+        if !c.params.iter().any(|p| &p.name == name) {
+            bail!("bfa.toml: domain for unknown parameter `{name}` of {function}");
+        }
+    }
+    c.normalize();
+    Ok(c)
+}
+
+/// A typed case as replay arguments (in-place byte buffers are bytearrays).
+pub fn case_to_replay(c: &Contract, case: &Case) -> Vec<J> {
+    case.iter()
+        .zip(&c.params)
+        .map(|(v, p)| match (v, p.ty) {
+            (Value::Bytes(b), Ty::MutSlice(_)) => Value::ByteArray(b.clone()).to_json(),
+            _ => v.to_json(),
+        })
+        .collect()
+}
+
+/// Captured values usable by the typed lab corpus (contract types only
+/// cover scalars, lists and bytes).
+fn case_fits(c: &Contract, case: &Case) -> bool {
+    fn ok(v: &Value) -> bool {
+        match v {
+            Value::None | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::ByteArray(_) => true,
+            Value::List(xs) => xs.iter().all(ok),
+            _ => false,
+        }
+    }
+    case.len() == c.params.len() && case.iter().all(ok)
 }
 
 /// Search dedup key: same code and same declared assumptions (assumptions

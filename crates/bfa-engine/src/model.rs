@@ -1,0 +1,184 @@
+//! Persistent records: sessions, attempts and verification evidence.
+//!
+//! A **session** owns a frozen snapshot of the project, the baseline runs, the
+//! profile, the ranked targets and the captured replay cases. An **attempt**
+//! owns one change: its focus functions, strategy, workspace, patch and the
+//! evidence of every verification run.
+
+use bfa_core::{Check, Conclusion, Planted, Timing};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const SESSION_SCHEMA: &str = "bfa-session/1";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Session {
+    pub schema: String,
+    pub id: String,
+    pub created: u64,
+    pub root: String,
+    pub base_commit: String,
+    /// Snapshot contents: path → sha256 of the bytes frozen in the session.
+    pub files: BTreeMap<String, String>,
+    pub config_sha: String,
+    pub quick: bool,
+    pub whole: bool,
+    pub baselines: Vec<Baseline>,
+    pub profile: Vec<Profiled>,
+    pub targets: Vec<Target>,
+    pub notes: Vec<String>,
+    pub attempts: Vec<String>,
+}
+
+/// One clean run of a workload in the snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Baseline {
+    pub workload: String,
+    /// `replay` (calls can be captured and replayed), `profile` (functions
+    /// can be ranked but not replayed) or `workload` (timing and output only).
+    pub observability: String,
+    pub seconds: f64,
+    pub peak_kb: Option<u64>,
+    pub stdout_sha: String,
+    pub exit: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Profiled {
+    pub function: String,
+    pub file: String,
+    pub line: u64,
+    pub self_s: f64,
+    pub total_s: f64,
+    pub calls: u64,
+    /// Share of profiled time spent in the function itself.
+    pub share: f64,
+    /// Share including callees.
+    pub total_share: f64,
+    pub portable: bool,
+    pub workload: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Target {
+    pub function: String,
+    pub file: String,
+    pub line: u64,
+    pub share: f64,
+    pub total_share: f64,
+    pub calls: u64,
+    /// Captured calls (visible to briefs and the lab).
+    pub captured: usize,
+    /// Captured calls held out for verification only.
+    pub held_out: usize,
+    pub distinct: usize,
+    /// Calls whose arguments could not be captured for replay.
+    pub unreplayable: usize,
+    /// Native port eligibility (contract could be built).
+    pub native: bool,
+    pub native_reason: Option<String>,
+    pub lowerable: bool,
+    pub signature: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strategy {
+    /// Native kernel from the exact deterministic lowering (+ lab search).
+    PortLowering,
+    /// Native kernel from the lab search with a model.
+    PortSearch,
+    /// Built-in same-language recipe.
+    SameRecipe,
+    /// Same-language edit by the configured model.
+    SameEditor,
+    /// Same-language edit by an external agent program.
+    SameAgent,
+    /// The user (or their agent) edits the workspace by hand.
+    Manual,
+}
+
+impl Strategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Strategy::PortLowering => "port:lowering",
+            Strategy::PortSearch => "port:search",
+            Strategy::SameRecipe => "same:recipe",
+            Strategy::SameEditor => "same:editor",
+            Strategy::SameAgent => "same:agent",
+            Strategy::Manual => "manual",
+        }
+    }
+    pub fn is_port(self) -> bool {
+        matches!(self, Strategy::PortLowering | Strategy::PortSearch)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Attempt {
+    pub id: String,
+    pub created: u64,
+    pub strategy: Strategy,
+    /// `module.function` ids this attempt may change.
+    pub focus: Vec<String>,
+    /// Files the attempt may change (the focus functions' files, plus
+    /// `bfa_native/` for ports).
+    pub scope: Vec<String>,
+    /// Language of the change: `python` or `c`.
+    pub language: String,
+    /// prepared | draft | verified | rejected | inconclusive | applied | undone
+    pub state: String,
+    pub patch_sha: Option<String>,
+    pub notes: Vec<String>,
+    pub verifications: Vec<String>,
+    pub applied: Option<Applied>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Applied {
+    pub at: u64,
+    pub patch_sha: String,
+    /// Installed path → sha256 of the bytes written (None: file deleted).
+    pub installed: BTreeMap<String, Option<String>>,
+    /// Paths that did not exist before apply.
+    pub created: Vec<String>,
+    pub built: bool,
+}
+
+/// One verification run of an attempt's patch.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Evidence {
+    pub id: String,
+    pub attempt: String,
+    pub at: u64,
+    pub patch_sha: String,
+    pub changed: Vec<String>,
+    pub checks: Vec<Check>,
+    pub planted: Option<Planted>,
+    pub timings: Vec<Timing>,
+    pub native: Vec<NativeEvidence>,
+    pub conclusion: Conclusion,
+    pub seconds: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NativeEvidence {
+    pub function: String,
+    pub level: Option<bfa_core::Level>,
+    pub calls: Option<u64>,
+    pub fallbacks: Option<u64>,
+    pub kernel_speedup: Option<String>,
+}
+
+/// One captured replay case set for a function.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Cases {
+    pub function: String,
+    /// Encoded argument lists (see `bfa_core::Value`).
+    pub visible: Vec<Vec<serde_json::Value>>,
+    pub held_out: Vec<Vec<serde_json::Value>>,
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}

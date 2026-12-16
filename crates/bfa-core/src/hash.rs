@@ -6,6 +6,11 @@ pub fn hex_prefix(bytes: &[u8], n: usize) -> String {
     crate::value::hex(bytes).chars().take(n).collect()
 }
 
+/// Full SHA-256 of a byte string, hex encoded.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    crate::value::hex(&Sha256::digest(bytes))
+}
+
 /// Hash a sequence of byte strings with unambiguous framing.
 pub fn hash_parts<I, T>(parts: I) -> String
 where

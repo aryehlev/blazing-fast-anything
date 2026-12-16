@@ -21,20 +21,7 @@ pub enum Mode {
     Bench { len: usize },
 }
 
-const SPECIAL_FLOATS: [f64; 12] = [
-    0.0,
-    -0.0,
-    1.0,
-    -1.0,
-    0.5,
-    f64::INFINITY,
-    f64::NEG_INFINITY,
-    f64::NAN,
-    f64::MIN_POSITIVE,
-    5e-324,
-    f64::MAX,
-    -f64::MAX,
-];
+const SPECIAL_FLOATS: [f64; 12] = [0.0, -0.0, 1.0, -1.0, 0.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::MIN_POSITIVE, 5e-324, f64::MAX, -f64::MAX];
 
 pub struct Generator<'a> {
     c: &'a Contract,
@@ -116,7 +103,11 @@ impl<'a> Generator<'a> {
                 _ => {
                     // Beyond any fixed-width ABI: only legal for bigint.
                     let mag = r.range_i128(1i128 << 63, 1i128 << 100);
-                    if r.chance(0.5) { -mag } else { mag }
+                    if r.chance(0.5) {
+                        -mag
+                    } else {
+                        mag
+                    }
                 }
             }
         };
@@ -180,10 +171,7 @@ impl<'a> Generator<'a> {
     }
 
     fn len_for(&mut self, d: Option<&ParamDomain>, mode: Mode) -> usize {
-        let (min_l, max_l) = (
-            d.and_then(|d| d.min_len).unwrap_or(0),
-            d.and_then(|d| d.max_len).unwrap_or(usize::MAX),
-        );
+        let (min_l, max_l) = (d.and_then(|d| d.min_len).unwrap_or(0), d.and_then(|d| d.max_len).unwrap_or(usize::MAX));
         let n = match mode {
             Mode::Bench { len } => len,
             Mode::Random { max_len } => match self.rng.below(10) {
@@ -278,11 +266,29 @@ impl<'a> Generator<'a> {
             _ => {
                 let (lo, hi) = int_bounds(s, d);
                 let mut cands: Vec<i128> = vec![
-                    0, 1, -1, 2, -2, 3, 7, 8, 255, 256, -256,
-                    (1 << 31) - 1, -(1 << 31), 1 << 31, (1 << 32) + 1,
-                    (1i128 << 53) + 1, i64::MAX as i128, i64::MIN as i128,
-                    i64::MAX as i128 - 1, i64::MIN as i128 + 1,
-                    (1i128 << 32) - 1, 3037000499, 3037000500, // sqrt(i64::MAX) boundary
+                    0,
+                    1,
+                    -1,
+                    2,
+                    -2,
+                    3,
+                    7,
+                    8,
+                    255,
+                    256,
+                    -256,
+                    (1 << 31) - 1,
+                    -(1 << 31),
+                    1 << 31,
+                    (1 << 32) + 1,
+                    (1i128 << 53) + 1,
+                    i64::MAX as i128,
+                    i64::MIN as i128,
+                    i64::MAX as i128 - 1,
+                    i64::MIN as i128 + 1,
+                    (1i128 << 32) - 1,
+                    3037000499,
+                    3037000500, // sqrt(i64::MAX) boundary
                 ];
                 if s == Scalar::BigInt {
                     cands.extend([1i128 << 63, -(1i128 << 63) - 1, 1i128 << 64, -(1i128 << 100)]);
@@ -293,10 +299,7 @@ impl<'a> Generator<'a> {
                 if let Some(h) = hi {
                     cands.extend([h, h - 1]);
                 }
-                let mut out: Vec<i128> = cands
-                    .into_iter()
-                    .filter(|v| lo.is_none_or(|l| *v >= l) && hi.is_none_or(|h| *v <= h))
-                    .collect();
+                let mut out: Vec<i128> = cands.into_iter().filter(|v| lo.is_none_or(|l| *v >= l) && hi.is_none_or(|h| *v <= h)).collect();
                 out.sort();
                 out.dedup();
                 out.into_iter().map(Value::int).collect()
@@ -310,8 +313,7 @@ impl<'a> Generator<'a> {
         let c = self.c;
         let base = self.case(Mode::Random { max_len: 8 });
         let mut out: Vec<Case> = vec![base.clone()];
-        const LENS: [usize; 22] =
-            [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1000];
+        const LENS: [usize; 22] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1000];
         for (i, p) in c.params.iter().enumerate() {
             let d = self.domain(&p.name);
             let edges = self.edge_scalars(p.ty.elem(), d);
@@ -343,11 +345,7 @@ impl<'a> Generator<'a> {
                             }
                             let mut case = base.clone();
                             for &j in &group {
-                                case[j] = if s == Scalar::U8 {
-                                    Value::Bytes(vec![e.as_i128().unwrap_or(0) as u8; n])
-                                } else {
-                                    Value::List(vec![e.clone(); n])
-                                };
+                                case[j] = if s == Scalar::U8 { Value::Bytes(vec![e.as_i128().unwrap_or(0) as u8; n]) } else { Value::List(vec![e.clone(); n]) };
                             }
                             out.push(case);
                         }
@@ -369,20 +367,8 @@ impl<'a> Generator<'a> {
         let name = &c.params[i].name;
         let group = c.equal_len.iter().find(|g| g.contains(name));
         match group {
-            Some(g) => c
-                .params
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| g.contains(&p.name))
-                .map(|(j, _)| j)
-                .collect(),
-            None if c.equal_len.is_empty() => c
-                .params
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| p.ty.is_seq())
-                .map(|(j, _)| j)
-                .collect(),
+            Some(g) => c.params.iter().enumerate().filter(|(_, p)| g.contains(&p.name)).map(|(j, _)| j).collect(),
+            None if c.equal_len.is_empty() => c.params.iter().enumerate().filter(|(_, p)| p.ty.is_seq()).map(|(j, _)| j).collect(),
             None => vec![i],
         }
     }
@@ -400,11 +386,7 @@ impl<'a> Generator<'a> {
         let edges = self.edge_scalars(p.ty.elem(), d);
         match (&mut out[i], p.ty) {
             (slot, Ty::Scalar(_)) => {
-                *slot = if self.rng.chance(0.5) && !edges.is_empty() {
-                    self.rng.pick(&edges).clone()
-                } else {
-                    self.scalar(p.ty.elem(), d, false)
-                };
+                *slot = if self.rng.chance(0.5) && !edges.is_empty() { self.rng.pick(&edges).clone() } else { self.scalar(p.ty.elem(), d, false) };
             }
             (Value::List(items), _) => match self.rng.below(4) {
                 0 if !items.is_empty() && !edges.is_empty() => {
@@ -451,6 +433,135 @@ fn r_chance(r: &mut Rng, p: f64) -> bool {
     r.chance(p)
 }
 
+/// Type-preserving mutation of a general (captured) value, for fuzzing
+/// replay inputs whose types no contract describes.
+pub fn mutate_value(v: &Value, r: &mut Rng) -> Value {
+    match v {
+        Value::Bool(b) => Value::Bool(!b),
+        Value::Int(s) => {
+            let x: i128 = s.parse().unwrap_or(0);
+            let y = match r.below(7) {
+                0 => x.wrapping_add(1),
+                1 => x.wrapping_sub(1),
+                2 => x.wrapping_neg(),
+                3 => 0,
+                4 => x.wrapping_mul(2),
+                5 => *r.pick(&[1i128 << 31, (1 << 31) - 1, 1 << 63, -(1 << 63), 255, 256, -1]),
+                _ => x / 2,
+            };
+            Value::Int(y.to_string())
+        }
+        Value::Float(f) => Value::Float(match r.below(6) {
+            0 => -f,
+            1 => f * (1.0 + 1e-9),
+            2 => 0.0,
+            3 => -0.0,
+            4 => f + 1.0,
+            _ => f / 3.0,
+        }),
+        Value::Str(s) => {
+            let mut c: Vec<char> = s.chars().collect();
+            match r.below(5) {
+                0 if !c.is_empty() => {
+                    c.remove(r.below(c.len() as u64) as usize);
+                }
+                1 if !c.is_empty() => {
+                    let i = r.below(c.len() as u64) as usize;
+                    c.insert(i, c[i]);
+                }
+                2 => c.clear(),
+                3 => c.iter_mut().for_each(|x| *x = if x.is_lowercase() { x.to_ascii_uppercase() } else { x.to_ascii_lowercase() }),
+                _ => c.insert(r.below(c.len() as u64 + 1) as usize, *r.pick(&[' ', 'a', '0', '\u{e9}', ','])),
+            }
+            Value::Str(c.into_iter().collect())
+        }
+        Value::Bytes(b) | Value::ByteArray(b) => {
+            let mut b = b.clone();
+            match r.below(3) {
+                0 if !b.is_empty() => {
+                    let i = r.below(b.len() as u64) as usize;
+                    b[i] ^= 1 << r.below(8);
+                }
+                1 => b.truncate(b.len() / 2),
+                _ => b.push(r.below(256) as u8),
+            }
+            if matches!(v, Value::Bytes(_)) {
+                Value::Bytes(b)
+            } else {
+                Value::ByteArray(b)
+            }
+        }
+        Value::List(items) | Value::Tuple(items) => {
+            let mut it = items.clone();
+            match r.below(6) {
+                0 if !it.is_empty() => {
+                    it.remove(r.below(it.len() as u64) as usize);
+                }
+                1 if !it.is_empty() => {
+                    let i = r.below(it.len() as u64) as usize;
+                    it.insert(i, it[i].clone());
+                }
+                2 if it.len() > 1 => {
+                    let i = r.below(it.len() as u64) as usize;
+                    let j = r.below(it.len() as u64) as usize;
+                    it.swap(i, j);
+                }
+                3 => it.reverse(),
+                4 => it.truncate(it.len() / 2),
+                _ if !it.is_empty() => {
+                    let i = r.below(it.len() as u64) as usize;
+                    it[i] = mutate_value(&it[i], r);
+                }
+                _ => {}
+            }
+            if matches!(v, Value::List(_)) {
+                Value::List(it)
+            } else {
+                Value::Tuple(it)
+            }
+        }
+        Value::Dict(kv) => {
+            let mut kv = kv.clone();
+            if !kv.is_empty() {
+                let i = r.below(kv.len() as u64) as usize;
+                if r.chance(0.5) {
+                    kv.remove(i);
+                } else {
+                    kv[i].1 = mutate_value(&kv[i].1, r);
+                }
+            }
+            Value::Dict(kv)
+        }
+        Value::Set { items, frozen } => {
+            let mut it = items.clone();
+            if !it.is_empty() && r.chance(0.6) {
+                it.remove(r.below(it.len() as u64) as usize);
+            } else if let Some(x) = it.first().cloned() {
+                let m = mutate_value(&x, r);
+                if !it.iter().any(|y| y.canonical() == m.canonical()) {
+                    it.push(m);
+                }
+            }
+            Value::Set { items: it, frozen: *frozen }
+        }
+        other => other.clone(),
+    }
+}
+
+/// Mutate one or two arguments of a captured case.
+pub fn mutate_case(case: &[Value], r: &mut Rng) -> Case {
+    let mut out = case.to_vec();
+    if out.is_empty() {
+        return out;
+    }
+    let times = if r.chance(0.3) { 2 } else { 1 };
+    for _ in 0..times {
+        let i = r.below(out.len() as u64) as usize;
+        out[i] = mutate_value(&out[i], r);
+    }
+    out
+}
+
 /// Number of distinct inputs in the contract's (developer-restricted) domain,
 /// if it is finite. Only scalar integer and boolean parameters qualify.
 pub fn domain_size(c: &Contract) -> Option<u128> {
@@ -493,12 +604,7 @@ pub fn exhaustive_corpus(c: &Contract, limit: u128) -> Option<(Vec<Case>, String
     let mut cases = Vec::with_capacity(size as usize);
     let mut cur: Vec<i128> = ranges.iter().map(|r| r.0).collect();
     loop {
-        cases.push(
-            cur.iter()
-                .zip(&ranges)
-                .map(|(v, r)| if r.2 { Value::Bool(*v == 1) } else { Value::int(*v) })
-                .collect(),
-        );
+        cases.push(cur.iter().zip(&ranges).map(|(v, r)| if r.2 { Value::Bool(*v == 1) } else { Value::int(*v) }).collect());
         let mut k = 0;
         loop {
             if k == cur.len() {
@@ -599,6 +705,18 @@ mod tests {
         assert_eq!(cases.len(), 200);
         assert!(desc.contains("n ∈ [1, 100]"));
         assert_eq!(domain_size(&contract(vec![("x", Ty::Scalar(Scalar::U8))])), Some(256));
+    }
+
+    #[test]
+    fn general_mutation_preserves_types() {
+        let mut r = Rng::new(3);
+        let v = Value::Tuple(vec![Value::Str("abc".into()), Value::List(vec![Value::int(1), Value::int(2)])]);
+        for _ in 0..50 {
+            let m = mutate_value(&v, &mut r);
+            assert!(matches!(m, Value::Tuple(_)));
+        }
+        let case = vec![Value::Dict(vec![(Value::Str("k".into()), Value::int(5))])];
+        assert!(matches!(mutate_case(&case, &mut r)[0], Value::Dict(_)));
     }
 
     #[test]

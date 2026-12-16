@@ -83,12 +83,7 @@ fn post_json(url: &str, headers: &[(String, String)], body: &J, timeout: Duratio
 
 /// A short-lived access token from an `ant auth login` session, if any.
 fn ant_access_token() -> Option<String> {
-    let out = Command::new("ant")
-        .args(["auth", "print-credentials", "--access-token"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let out = Command::new("ant").args(["auth", "print-credentials", "--access-token"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     let t = String::from_utf8(out.stdout).ok()?.trim().to_string();
     (out.status.success() && !t.is_empty() && !t.contains(char::is_whitespace)).then_some(t)
 }
@@ -174,10 +169,7 @@ impl Provider for OpenAiCompatible {
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
         });
         let v = post_json(&format!("{}/chat/completions", self.base_url.trim_end_matches('/')), &headers, &body, self.timeout, &self.scratch)?;
-        v["choices"][0]["message"]["content"]
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| anyhow!("response has no choices[0].message.content"))
+        v["choices"][0]["message"]["content"].as_str().map(str::to_string).ok_or_else(|| anyhow!("response has no choices[0].message.content"))
     }
 }
 
@@ -250,10 +242,7 @@ pub fn parse_response(text: &str) -> Result<Proposal> {
     let mut rationale = String::new();
     if let Some((_, j)) = blocks.iter().find(|(t, _)| t == "json") {
         if let Ok(v) = serde_json::from_str::<J>(j) {
-            assumptions = v["assumptions"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
+            assumptions = v["assumptions"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
             rationale = v["rationale"].as_str().unwrap_or("").to_string();
         }
     }

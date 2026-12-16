@@ -14,8 +14,6 @@ generated libraries.
 import importlib
 import importlib.machinery
 import importlib.util
-import json
-import os
 import sys
 
 _installed = {}
@@ -64,13 +62,3 @@ def stats():
         if ext is not None:
             out[module_name + "." + qualname] = ext.stats()
     return out
-
-
-def install_from_env(var="BFA_OVERRIDES"):
-    """Used by the generated sitecustomize to inject candidates into a test or
-    replay run: BFA_OVERRIDES is a JSON list of {module, qualname, ext, lib}."""
-    raw = os.environ.get(var)
-    if not raw or os.environ.get("BFA_DISABLE") == "1":
-        return
-    for o in json.loads(raw):
-        install(o["module"], o["qualname"], o["ext"], o["lib"])

@@ -3,8 +3,9 @@
 ## Contracts
 
 A contract is what a native implementation must preserve. `bfa contract
-module.function` prints it; it is also saved next to every emitted kernel as
-`contract.json` and its hash is part of every candidate id.
+module.function` prints it; a port ships it as
+`bfa_native/kernels/<symbol>/contract.json`, and its hash is part of every
+candidate id and of the kernel manifest (`bfa_native/kernels.json`).
 
 ```json
 {
@@ -69,6 +70,11 @@ inconclusive. A float tolerance must be approved in the contract.
 
 ## Gates and levels
 
+These are the native lab's gates: they judge a C kernel against the
+contract. `bfa verify` re-runs them on the kernel in the attempt's patch and
+then judges the whole change (tests, replay of captured calls, planted bugs,
+workloads, timing); see the README.
+
 | Gate | What it does | Run for |
 |---|---|---|
 | Compilation & ABI | build kernel + glue against the generated header, check the exported symbol | every candidate |
@@ -78,9 +84,9 @@ inconclusive. A float tolerance must be approved in the contract.
 | Edge cases & fuzzing | boundary values, special floats, empty/one-element, beyond-int64, then mutation fuzzing | every candidate |
 | Held-out differential | a fresh seed and longer inputs, never seen by the search | finalists |
 | ASan/UBSan | kernel rebuilt with sanitizers (C candidates) | finalists |
-| Project tests | `test_command` with the kernel installed (baseline must pass without it) | finalists + all winners together |
-| Application replay | `replay_command` stdout identical with the kernel installed | finalists + all winners together |
 | Formal / exhaustive | every input of a finite developer domain | finalists |
+| Project tests | `[checks] test` in the trial checkout with the port built (must pass on the original first) | `bfa verify` |
+| Replay + workloads | captured calls, generated cases and the workloads' output, original vs trial | `bfa verify` |
 
 | Level | Requires |
 |---|---|
@@ -88,13 +94,20 @@ inconclusive. A float tolerance must be approved in the contract.
 | V1 Differential | + assumption audit, differential |
 | V2 Hardened | + edge cases & fuzzing |
 | V3 Memory-safe | + guard-page harness (and sanitizers if they ran) |
-| V4 Integrated | + project tests and/or replay passed (at least one ran, none failed) |
+| V4 Integrated | + project tests and/or replay passed in `bfa verify` (at least one ran, none failed) |
 | V5 Proven | + formal/exhaustive equivalence over the declared domain |
 
 A failed gate caps the level below it; a skipped gate is reported with its
-reason. `objective.min_level` (default V3) is the minimum for shipping.
+reason. `[native] min_level` (default V3) is the minimum kernel level for a
+port; below it the attempt is inconclusive.
 
 ## Benchmarks
+
+Two different measurements are made. The lab's microbenchmark (below) ranks
+kernels during the search; a kernel must beat the original by
+`[native] min_kernel_gain` to be proposed. Whether a change ships is decided
+only by `bfa verify`, which times the real workloads (original, control and
+trial checkouts, interleaved) against the bar `max(control noise, min_gain)`.
 
 * The candidate and the original are timed through the same call path
   (including the language boundary), in the same process, in interleaved
@@ -103,7 +116,7 @@ reason. `objective.min_level` (default V3) is the minimum for shipping.
 * The speedup is the ratio of medians (configurable) with a bootstrap
   confidence interval; a Mann–Whitney U test guards against noise; the
   relative noise (MAD/median) is reported and acts as a floor.
-* Accepted only if the CI lower bound exceeds `1 + max(min_improvement, noise)`
-  and p < 1 − confidence.
+* A kernel is kept only if the CI lower bound exceeds
+  `1 + max(min_kernel_gain, noise)` and p < 1 − confidence.
 * The fallback rate on benchmark inputs is reported: a fast kernel that
   mostly falls back is visible as such.

@@ -22,7 +22,10 @@ const PYTHON_ADAPTER: &[(&str, &str)] = &[
     ("bfa_analysis.py", include_str!("../../../adapters/python/bfa_analysis.py")),
     ("bfa_glue.py", include_str!("../../../adapters/python/bfa_glue.py")),
     ("bfa_lower.py", include_str!("../../../adapters/python/bfa_lower.py")),
+    ("bfa_replay.py", include_str!("../../../adapters/python/bfa_replay.py")),
     ("bfa_runtime.py", include_str!("../../../adapters/python/bfa_runtime.py")),
+    ("port/__init__.py", include_str!("../../../adapters/python/port/__init__.py")),
+    ("port/build.py", include_str!("../../../adapters/python/port/build.py")),
 ];
 
 #[derive(Debug)]
@@ -69,6 +72,9 @@ pub fn adapter_command(name: &str, python: &str, state_dir: &Path) -> Result<Vec
             std::fs::create_dir_all(&dir)?;
             for (file, text) in PYTHON_ADAPTER {
                 let p = dir.join(file);
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
                 if std::fs::read_to_string(&p).ok().as_deref() != Some(*text) {
                     std::fs::write(&p, text).with_context(|| format!("writing {}", p.display()))?;
                 }
@@ -122,17 +128,7 @@ pub fn shell_words(s: &str) -> Vec<String> {
 
 impl Adapter {
     pub fn start(cmd: Vec<String>, root: &Path, init: J) -> Result<Adapter> {
-        let mut a = Adapter {
-            cmd,
-            root: root.to_path_buf(),
-            init,
-            child: None,
-            stdin: None,
-            rx: None,
-            next_id: 0,
-            info: J::Null,
-            generation: 0,
-        };
+        let mut a = Adapter { cmd, root: root.to_path_buf(), init, child: None, stdin: None, rx: None, next_id: 0, info: J::Null, generation: 0 };
         a.spawn()?;
         Ok(a)
     }
@@ -168,9 +164,7 @@ impl Adapter {
         self.child = Some(child);
         self.rx = Some(rx);
         self.generation += 1;
-        let info = self
-            .call("initialize", self.init.clone(), Duration::from_secs(60))
-            .map_err(|e| anyhow!("adapter initialize failed: {e}"))?;
+        let info = self.call("initialize", self.init.clone(), Duration::from_secs(60)).map_err(|e| anyhow!("adapter initialize failed: {e}"))?;
         let proto = info.get("protocol").and_then(J::as_u64).unwrap_or(0);
         if proto != PROTOCOL_VERSION {
             return Err(anyhow!("adapter speaks protocol {proto}, engine expects {PROTOCOL_VERSION}"));
@@ -197,9 +191,7 @@ impl Adapter {
     }
 
     pub fn has(&self, capability: &str) -> bool {
-        self.info["capabilities"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|c| c.as_str() == Some(capability)))
+        self.info["capabilities"].as_array().is_some_and(|a| a.iter().any(|c| c.as_str() == Some(capability)))
     }
 
     pub fn call(&mut self, method: &str, params: J, timeout: Duration) -> Result<J, RpcError> {

@@ -57,15 +57,7 @@ pub struct Candidate {
 }
 
 impl Candidate {
-    pub fn new(
-        contract: &Contract,
-        tc: &Toolchain,
-        origin: &str,
-        parent: Option<String>,
-        lang: SourceLang,
-        source: String,
-        flags: Vec<String>,
-    ) -> Candidate {
+    pub fn new(contract: &Contract, tc: &Toolchain, origin: &str, parent: Option<String>, lang: SourceLang, source: String, flags: Vec<String>) -> Candidate {
         let id = hash_parts([
             contract.hash().as_bytes(),
             tc.fingerprint().as_bytes(),
@@ -88,8 +80,16 @@ impl Candidate {
 /// Flags that change floating-point or overflow semantics. They are only
 /// allowed when the developer approved a float tolerance in the contract.
 pub const UNSAFE_FLAGS: &[&str] = &[
-    "-ffast-math", "-Ofast", "-fassociative-math", "-freciprocal-math", "-funsafe-math-optimizations",
-    "-ffinite-math-only", "-fno-signed-zeros", "-ffp-contract=fast", "-ffp-contract=on", "-fwrapv",
+    "-ffast-math",
+    "-Ofast",
+    "-fassociative-math",
+    "-freciprocal-math",
+    "-funsafe-math-optimizations",
+    "-ffinite-math-only",
+    "-fno-signed-zeros",
+    "-ffp-contract=fast",
+    "-ffp-contract=on",
+    "-fwrapv",
     "-fno-trapping-math",
 ];
 
@@ -282,13 +282,8 @@ pub fn mca_summary(tc: &Toolchain, asm: &Path) -> Option<String> {
     if !out.ok() {
         return None;
     }
-    let pick = |key: &str| {
-        out.stdout.lines().find(|l| l.trim_start().starts_with(key)).map(|l| l.trim().to_string())
-    };
-    let parts: Vec<String> = ["Instructions:", "Total Cycles:", "IPC:", "Block RThroughput:"]
-        .iter()
-        .filter_map(|k| pick(k))
-        .collect();
+    let pick = |key: &str| out.stdout.lines().find(|l| l.trim_start().starts_with(key)).map(|l| l.trim().to_string());
+    let parts: Vec<String> = ["Instructions:", "Total Cycles:", "IPC:", "Block RThroughput:"].iter().filter_map(|k| pick(k)).collect();
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 

@@ -1,190 +1,348 @@
 # BlazinglyFastAnything (BFA)
 
-Make existing software faster **with evidence**. BFA finds the hot functions
-in a program, generates native replacements (deterministic lowering, your own
-hand-written kernels, AI models, compiler-flag search), and ships one only if
-it is both *proven or tested equivalent* to the original and *measurably
-faster* through the real call path. Every result comes with a verification
-level, the assumptions it relies on, and a confidence interval.
+Make existing programs faster, and keep a change only when the evidence says
+it is both **behaviour-preserving** and **measurably faster** on your real
+workload.
+
+BFA follows the working model of
+[fast-anything](https://github.com/EL4CTEO/fast-anything):
+
+1. Freeze a snapshot of the project.
+2. Profile it.
+3. Make each optimization an *attempt* with its own workspace and patch.
+4. Verify the patch in fresh checkouts next to an untouched control.
+5. Let a small, pure function decide the verdict.
+
+Your files change only when you `apply` a verified attempt, and `undo` puts
+them back. On top of that model BFA adds its own strategy, the **native
+port**: it moves a hot function into a C kernel. The kernel is found by
+search, checked against a behavioural contract, packaged as reviewable
+source in `bfa_native/` and verified like any other patch.
 
 ```
-$ bfa -C examples/python-kernels optimize
-kernels.close_pairs          optimized  V4   49.42x [95% CI 47.56x–51.27x, p=1.41e-11, noise 8.0%]
-kernels.count_eligible_bids  optimized  V4    6.98x [95% CI 6.70x–7.15x,  p=1.41e-11, noise 5.7%]
-kernels.scale_in_place       optimized  V4    3.09x [95% CI 3.06x–3.12x,  p=1.41e-11, noise 2.4%]
-kernels.sum_squares          optimized  V4   10.54x [95% CI 10.39x–10.73x, p=1.41e-11, noise 2.5%]
-kernels.collatz_steps        optimized  V5   51.02x [95% CI 47.24x–55.21x, p=1.41e-11, noise 13.8%]
-kernels.fnv1a32              optimized  V4    7.64x [95% CI 7.28x–7.79x,  p=1.41e-11, noise 4.5%]
-kernels.rms                  optimized  V4    8.96x [95% CI 8.84x–9.11x,  p=1.41e-11, noise 2.6%]
-kernels.dot                  optimized  V4    7.02x [95% CI 6.80x–7.23x,  p=1.41e-11, noise 5.1%]
+$ bfa -C examples/python-kernels scan
+  function                                  self   total est. max    replay  native
+  kernels.close_pairs                      45.1%   70.3%    3.37x  128+32    port (exact lowering)
 
-Amdahl estimate for the workload: 1.92x (48% less CPU)
-measured end to end: 0.111s → 0.080s (1.40x)
+$ bfa -C examples/python-kernels go
+[verified] attempt a1 verified at V4 Integrated: bids 1.88x
+a1   port:lowering  verified      V4 Integrated bids 1.88x  kernels.close_pairs
+       bids: 1.88x [95% CI 1.71x–2.00x] vs bar 1.10x (noise 10.5%), 7 runs: 0.1766s → 0.0919s
 
-drop-in module: examples/python-kernels/.bfa/out/python/bfa_native.py
-  import bfa_native; bfa_native.install_all()
+$ bfa -C examples/python-dedupe go
+[verified] attempt a1 verified at V4 Integrated: catalog 2.85x
+a1   same:recipe    verified      V4 Integrated catalog 2.85x  catalog.unique_tags
+       catalog: 2.85x [95% CI 2.53x–3.32x] vs bar 1.14x (noise 14.4%), 7 runs: 0.1890s → 0.0654s
 ```
 
-(One run on a 4-core Xeon at 2.1 GHz with clang 18 and CPython 3.13. Kernel
-speedups are measured through the Python call boundary, including argument
-conversion. The end-to-end figure includes interpreter start-up and the
-workload's own Python code, which is why it is lower than the Amdahl estimate.)
+(One run each on a shared 4-core cloud VM with CPython 3.13 and clang 18.
+The figures are whole-program times, including interpreter start-up. "est.
+max" is the Amdahl limit derived from the profiler's share; deterministic
+profiling distorts shares, so a rewrite can beat it, as the dedupe example
+does.)
 
-## What it does today (Phase 1)
-
-| Capability | Status |
-|---|---|
-| **Mode B — native hot functions** for Python (lists of int/float, bytes, bytearray, int/float/bool scalars) | working |
-| **Mode A — build/runtime tuning** for any language with build/test/bench commands (`bfa tune`, presets for C/C++, Rust, Go) | working |
-| Profiling + Amdahl estimates, real-input capture from a workload | working (Python) |
-| Verification ladder V0–V5 (build, assumption audit, guard-page harness, differential, edge/fuzz, ASan/UBSan, held-out re-verification, project tests, application replay, exhaustive proof over finite domains) | working |
-| Statistical benchmarking (interleaved, randomized order, bootstrap CI, Mann–Whitney, noise floor) | working |
-| Candidate generators: exact Python→C lowering, hand-written C / assembly / LLVM IR, AI (Anthropic, OpenAI-compatible, any local command), compiler-flag search | working |
-| Beam search with verification-guided AI repair (rejected candidates' counterexamples go into the next prompt) | working |
-| Language-agnostic adapter protocol (JSON-RPC over stdio) | working; Python adapter included |
-| Mode C — transpiling whole modules/applications | **not yet** (see [docs/PLAN.md](docs/PLAN.md)) |
-| SMT / Alive2 / superoptimizer backends | **not yet** |
-
-## How it decides
-
-```
-profile → hot functions (Amdahl gate) → behavioral contract → capture real inputs
-  → seeds: exact lowering · your candidates · AI
-  → cheap gates for every candidate: build/ABI · assumption audit · guard-page harness
-                                     · differential · edge cases + fuzzing · short benchmark
-  → beam search: compiler-flag mutations + AI mutations fed with failures
-  → finalists only: held-out re-verification (fresh seed) · ASan/UBSan · project tests
-                    · application replay · exhaustive proof · long benchmark
-  → winner, or the original if nothing is both correct and significantly faster
-  → drop-in module + kernel.c/.s/.ll + contract.json + report.md/json
-```
-
-* **Trusted core, untrusted producers.** `bfa-core` is small, deterministic
-  and does no I/O: it holds the contract, the input generators, the
-  comparison rules, the statistics and the level ladder. Compilers, adapters,
-  AI models and the search only produce evidence.
-* **Guarded native with fallback.** A native kernel covers a verified
-  envelope; the generated boundary glue routes everything else — wrong types,
-  ints beyond int64, inputs outside the developer's declared domain, results
-  that would overflow or raise — to the original function. Correct for every
-  input is "equivalent on the envelope + exact fallback outside it".
-* **No invented preconditions.** Every contract fact has a provenance
-  (`language`, `inferred`, `developer`). Candidates must declare the facts they
-  rely on; anything not in the contract, or inferred and neither runtime-guarded
-  nor approved, fails the assumption audit.
-* **Speedups are claims with error bars.** A winner needs a confidence
-  interval whose lower bound clears both `min_improvement` and the measured
-  noise, and a significant rank test, on real captured inputs where available.
-
-## Quick start
-
-Requirements: Rust 1.82+, a C compiler (clang recommended; gcc or clang with
-sanitizer runtimes enables the ASan/UBSan gate), Python 3.9+ with headers for
-the Python adapter.
+## Workflow
 
 ```sh
-cargo build --release
-export PATH="$PWD/target/release:$PATH"
-
-cd examples/python-kernels
-bfa discover                 # what can go native, and why not
-bfa contract kernels.dot     # the behavioral contract a kernel must satisfy
-bfa profile                  # where time goes + Amdahl what-ifs
-bfa optimize                 # search, verify, benchmark, emit
-bfa report                   # .bfa/report.md
-
-# check a hand-written kernel against everything
-bfa verify kernels.sum_squares candidates/sum_squares_wide.c --flags="-O3 -march=native"
-
-# Mode A on any project with build/test/bench commands
-bfa -C ../c-tune tune
+cargo build --release && export PATH="$PWD/target/release:$PATH"
+cd your-project
+bfa init                 # writes bfa.toml: workloads, tests, proof settings
+bfa doctor               # python, compilers, sanitizers, git
+bfa scan                 # snapshot + baselines + profile + captured calls
+bfa plan                 # strategies per hot function, ranked
+bfa go                   # try them; every attempt is verified
+bfa diff                 # review the verified patch
+bfa apply                # install it (checks your files still match the snapshot)
+bfa undo                 # restore exactly what apply changed
 ```
 
-Use the result without BFA installed:
+Or work by hand, or with any coding agent:
 
-```python
-import bfa_native            # from .bfa/out/python (copy it next to your code)
-bfa_native.install_all()     # BFA_DISABLE=1 turns it off
+```sh
+bfa prepare --focus catalog.unique_tags        # a workspace + BRIEF.md
+$EDITOR ~/.bfa/v1/<project>/sessions/<id>/attempts/a1/workspace/catalog.py
+bfa verify                                      # rejected / inconclusive / verified, with reasons
+bfa go --same --agent "my-agent --flags" --rounds 3   # BRIEF.md on stdin, feedback between rounds
 ```
+
+`--json` turns every command into one structured result. Each result
+carries `schema`, `action`, `outcome`, `summary`, `session`, `attempt`,
+`data`, and `actions`: the next steps, each with its tool, arguments and
+equivalent command line.
+
+### Commands
+
+| Command | What it does | Changes |
+|---|---|---|
+| `inspect`, `doctor`, `languages` | configuration, environment, supported languages | nothing |
+| `init [--force]` | write `bfa.toml` | `bfa.toml` |
+| `scan [--quick] [--whole] [--profile-command CMD] [--limit N]` | new session: snapshot, baseline runs, profile, targets, captured calls | BFA state only |
+| `context [--focus F] [--attempt A] [--details]` | a session, one function (source, calls) or one attempt's evidence | nothing |
+| `plan [--focus F…] [--port\|--same\|--auto]` | ranked strategies | nothing |
+| `prepare --focus F… [--port]` | an attempt workspace (with a `bfa_native/` scaffold for `--port`) and `BRIEF.md` | BFA state only |
+| `verify [--attempt A] [--runs N]` | the full verification below | BFA state only |
+| `go [--port\|--same\|--auto] [--focus F] [--also G] [--separate] [--no-recipes] [--agent CMD] [--rounds N]` | automatic attempts | BFA state only |
+| `status`, `history`, `diff`, `report` | attempts and verdicts, sessions, the patch (`draftChanged` if the workspace has unverified edits), Markdown/JSON/HTML report | nothing |
+| `apply [--no-build] [--force]` | install a verified attempt; backups kept | **project files** |
+| `undo [--force]` | restore what `apply` changed (refuses if you edited those files since) | **project files** |
+| `contract F` | the behavioural contract a native kernel must meet | nothing |
+| `tune` | build-flag search for any project with build/test/bench commands (see `examples/c-tune`) | nothing (works in a copy) |
+| `mcp` | MCP server over stdio | — |
+
+State lives under `$BFA_HOME` (default `~/.bfa`), never in your project. A
+writer lock serialises commands that change state; reads never wait.
+
+### Use from Claude Code or another MCP client
+
+```json
+{ "mcpServers": { "bfa": { "command": "bfa", "args": ["mcp"] } } }
+```
+
+(or `claude mcp add bfa -- bfa mcp`). The server exposes 17 tools
+(`bfa_inspect` … `bfa_contract`) that mirror the commands. Every tool takes
+an optional `project` path and returns `structuredContent`. Tool annotations
+mark which tools are read-only and which (`bfa_apply`, `bfa_undo`) change your
+files.
+
+## Strategies
+
+| Strategy | Where the change comes from |
+|---|---|
+| `port:lowering` | exact, deterministic Python→C lowering (checked int64 arithmetic, Python floor/modulo semantics, CPython float algorithms; anything else returns `BFA_FALLBACK`), then a compiler-flag search |
+| `port:search` | the native lab: a beam search over the lowering, your hand-written candidates (`[[kernel]] candidates`), and model-written kernels repaired with the counterexamples of rejected ones |
+| `same:recipe` | built-in, behaviour-preserving rewrites (today: ordered de-duplication through a set, with a list fallback once an unhashable item appears) |
+| `same:editor` | the configured model rewrites the function, with verification feedback between rounds |
+| `same:agent` | any external agent command; it edits the workspace and gets the verdict's reasons in the next brief |
+| `manual` | `prepare`, edit, `verify` |
+
+`go --auto` (the default) tries a port where the function is portable, and
+the same-language strategies otherwise. Ports of several functions are
+bundled into one attempt. If the bundle does not verify, BFA retries each
+kernel on its own.
+
+### What a port looks like
+
+A port patch adds plain source files and a short import hook. Nothing is
+pre-built:
+
+```
+bfa_native/__init__.py                      runtime: loads built kernels, falls back if any is missing
+bfa_native/build.py                         compiles every kernel + glue with the recorded flags
+bfa_native/kernels.json                     manifest: function, file, symbol, flags, contract hash
+bfa_native/kernels/<symbol>/kernel.c        the kernel (yours to read and edit)
+bfa_native/kernels/<symbol>/glue.c          generated CPython boundary glue
+bfa_native/kernels/<symbol>/bfa_kernel.h    generated ABI header
+bfa_native/kernels/<symbol>/contract.json   the contract the kernel was verified against
+kernels.py                                  + `# --- bfa:native` hook block (delete it to turn ports off)
+```
+
+The glue converts only arguments it can represent exactly. Anything else
+(other types, ints beyond int64, inputs outside a developer domain, results
+that would overflow or raise) goes to the original Python function, so the
+envelope where native code runs is explicit. Set `BFA_DISABLE=1` to turn
+every port off at run time, and call `bfa_native.status()` to see the calls
+and fallbacks of each kernel.
+
+## Verification
+
+`bfa verify` runs in three fresh checkouts of the snapshot:
+
+* **original**: the snapshot as it is;
+* **control**: an identical copy, used to measure noise and nondeterminism;
+* **trial**: the snapshot with the attempt's patch applied.
+
+It then runs these checks:
+
+1. **Scope.** Only the focus functions, private helpers they add, and
+   `bfa_native/` may change. A module-level change, or an import hook without
+   a port, is out of scope.
+2. **Build.** `[checks] build`, then `bfa_native/build.py` for ports.
+3. **Native.** The generated header, glue, names and flags are regenerated
+   and must match. Then every lab gate runs on each kernel: compilation and
+   ABI, assumption audit, guard-page harness, differential testing, edge cases
+   and fuzzing, held-out cases, ASan/UBSan, and exhaustive proof when the
+   domain is finite.
+4. **Tests.** `[checks] test` must pass on the original (otherwise the check
+   is *unclear*) and on the trial.
+5. **Replay.** Each focus function is called on several sets of inputs:
+   * calls captured from the workload (including 20% held out from briefs and
+     the lab);
+   * type-preserving mutations of those calls;
+   * for ports, contract edge cases and random cases.
+
+   Original and trial outcomes (return value, argument mutations, exception
+   type) must match. Ports must actually run natively. Then **planted bugs**
+   (seeded mutants of the original) must be caught by the same cases. If a
+   mutant survives, BFA probes it with a much larger corpus: a mutant the probe
+   catches counts as *uncaught*, and one that nothing distinguishes is
+   reported as likely equivalent and replaced.
+6. **Workloads.** Exit status, stdout (minus `ignore_lines`), declared
+   output files and state commands must match. A file the trial writes that
+   the original does not is an error unless declared. Nondeterminism seen in
+   the control makes the check *unclear* instead of failing.
+7. **Timing.** Original, control and trial run in interleaved, shuffled
+   rounds, and peak memory (VmHWM) is sampled. The speedup's 95% bootstrap CI
+   must clear the bar `max(control noise, min_gain)`. A result that is too
+   close to call is extended from `runs` to `max_runs` once.
+
+The verdict is `bfa_core::conclude`, a pure function. It applies these rules
+in order:
+
+1. **rejected**: any check failed, or a required check did not run;
+2. **rejected**: the change is not measurably faster than the bar, a
+   workload got slower, or memory grew more than `max_memory_growth`;
+3. **inconclusive**: the evidence is thin (an unclear check, an uncaught
+   planted bug, or no passing correctness check);
+4. **verified**: otherwise.
+
+### Levels
+
+The verdict also reports the level reached:
+
+| Level | Earned by |
+|---|---|
+| V0 Builds | compiles and links against the generated ABI; exported symbol checked |
+| V1 Differential | identical outcomes on random, captured and benchmark inputs |
+| V2 Hardened | edge cases (boundaries, ±0.0, NaN, ±inf, empty, int64 limits) and fuzzing |
+| V3 Memory-safe | guard-page harness (inputs flush against `PROT_NONE`, read-only inputs `mprotect`ed), ASan+UBSan |
+| V4 Integrated | project tests and/or replay pass in the trial checkout |
+| V5 Proven | equivalent on every input of a finite declared domain (exhaustive enumeration) |
+
+For ports, the level is the lowest across the kernels, and a port below
+`[native] min_level` is inconclusive. Contracts, provenance and the
+assumption audit are described in [docs/CONTRACTS.md](docs/CONTRACTS.md).
 
 ## Configuration
 
-`bfa init` writes a commented `bfa.toml`. The important parts:
-
 ```toml
 [project]
-adapter = "python"                      # or a command speaking the adapter protocol
-test_command = "python3 -m pytest -q"   # V4: runs with each finalist installed
-replay_command = "python3 app.py"       # V4: stdout must be identical; also timed end to end
-workload = "app.py"                     # profiled in-process; real inputs captured from it
+name = "shop"
+language = "python"                 # or a command speaking the adapter protocol
+min_share = "1%"                    # functions below this share of the profile are not targets
 
-[objective]
-min_improvement = 0.10                  # ship only if ≥10% faster (and above noise)
+[[workload]]                        # one or more; each is timed and its output compared
+name = "main"
+run = ["python3", "workload.py"]
+timeout = "120s"
+ignore_lines = ["^elapsed"]
+outputs = ["out/report.json"]
+
+[checks]
+build = ["make"]
+test = ["python3", "-m", "pytest", "-q"]
+
+[proof]
+runs = 7
+max_runs = 21
+min_gain = "3%"
+max_memory_growth = "15%"
+planted_bugs = 3
+fuzz = 64                           # generated replay cases per function
+held_out = "20%"
+
+[native]
+enabled = true
+cpu = "native"                      # or e.g. "x86-64-v3" for a portable build
 min_level = "V3"
+[native.search]
+generations = 3
+beam_width = 3
 
 [ai]
-provider = "anthropic"                  # none | anthropic | openai | command
+provider = "anthropic"              # none | anthropic | openai | command
 
-[[kernel]]
+[[kernel]]                          # developer-approved facts for one port
 function = "kernels.collatz_steps"
-[kernel.domain.n]                       # developer-approved input domain, enforced at the boundary
+candidates = ["candidates/collatz.c"]
+[kernel.domain.n]                   # enforced by the glue; enables V5 by enumeration
 min = 1
 max = 65536
 ```
 
 ### AI providers
 
-AI output is treated like any other untrusted candidate.
+Model output is treated like any other untrusted change: it goes through the
+same verification.
 
 * `anthropic` calls the Messages API (default model `claude-opus-5-5`,
-  `effort = "high"`). It enables **server-side refusal fallbacks**
-  (`fallbacks: "default"` with the `server-side-fallback-2026-07-01` beta), so
-  a request the primary model declines is retried on a fallback model instead
-  of failing the generation. Credentials: `ant auth login   # or set ANTHROPIC_API_KEY`
-  (an `ANTHROPIC_AUTH_TOKEN` bearer token also works). Secrets are passed to
-  curl on stdin, never on the command line.
-* `openai`: any OpenAI-compatible chat-completions endpoint (`base_url`, `model`, `api_key_env`).
-* `command`: any local tool; the prompt arrives on stdin and in `$BFA_PROMPT_FILE`.
+  `effort = "high"`). It turns on server-side refusal fallbacks
+  (`fallbacks: "default"`, beta `server-side-fallback-2026-07-01`), so a
+  declined request is retried on a fallback model instead of failing.
+  Credentials: `ant auth login   # or set ANTHROPIC_API_KEY`. An
+  `ANTHROPIC_AUTH_TOKEN` also works, and secrets go to curl on stdin, never on
+  its command line.
+* `openai` works with any OpenAI-compatible chat-completions endpoint
+  (`base_url`, `model`, `api_key_env`).
+* `command` runs any local tool, with the prompt on stdin.
 
-The model sees the contract, the ABI header, the target CPU, the current best
-candidate with its assembly and llvm-mca estimate, and the reasons earlier
-candidates were rejected. It never sees the held-out verification seed.
+Briefs and prompts never contain the held-out calls.
 
-## Verification levels
+## Relationship to fast-anything
 
-| Level | Earned by |
-|---|---|
-| V0 Builds | compiles and links against the generated ABI header; exported symbol checked |
-| V1 Differential | identical outcomes (return value, mutations, exception type, timeouts) on randomized, captured and benchmark inputs |
-| V2 Hardened | edge cases (boundaries, ±0.0, NaN, ±inf, empty, int64 limits, beyond int64) and mutation fuzzing |
-| V3 Memory-safe | guard-page harness (inputs flush against PROT_NONE, read-only inputs `mprotect`ed); ASan+UBSan for C finalists |
-| V4 Integrated | the project's own tests and/or application replay pass with the kernel installed |
-| V5 Proven | equivalent on *every* input of the declared domain (today: exhaustive enumeration of finite domains) |
+**Mirrored from fast-anything:**
 
-A level is earned only if every gate up to it passed and none failed.
-Finalists are re-verified on a fresh held-out seed that the search never saw.
+* sessions over a frozen snapshot, with baselines, profile, targets and
+  captured cases;
+* attempts with their own workspace, patch and evidence;
+* `diff`, `apply` (checks source hashes) and `undo` (checks installed bytes);
+* the writer lock;
+* verification in fresh original, control and trial checkouts, with the
+  noise bar and automatic extension;
+* the pure verdict function and its rule order;
+* planted bugs (boundary, constant, off-by-one, arithmetic, logic and drop
+  mutants, round-robin and seeded);
+* a CLI and MCP server whose structured results carry next actions.
+
+**Added or changed by BFA:**
+
+* one Rust binary, MCP server included;
+* the native-port strategy as reviewable source, with generated files
+  regenerated and compared at verify time;
+* contract-typed edge and random cases in the replay;
+* survivor probing, so equivalent mutants do not count against a change;
+* peak memory from VmHWM;
+* V0–V5 levels next to the verdict;
+* dicts and sets compared order-insensitively;
+* per-kernel retry when a bundle fails.
+
+## Limits
+
+* Python is the only built-in language. Workloads in any language are timed
+  and their output compared, and `--profile-command` can rank functions, but
+  replay and ports need an adapter ([docs/ADAPTER_PROTOCOL.md](docs/ADAPTER_PROTOCOL.md)).
+* Native ports cover numeric and byte kernels: lists of int or float, bytes,
+  bytearray, and int, float or bool scalars.
+* There is one built-in same-language recipe. Beyond it, use a model, an
+  agent or your own edit.
+* On a noisy machine a real but small gain can come out *inconclusive*.
+  That is deliberate: raise `runs` or `max_runs`, or quiet the machine.
 
 ## Repository layout
 
 ```
-crates/bfa-core     trusted core: types, values, contracts, generators, comparison, stats, levels, Amdahl
-crates/bfa-engine   adapters client, toolchain, codegen, harness, AI providers, search, reports, Mode A
+crates/bfa-core     trusted core: values, contracts, generators, comparison, statistics, verdict, levels
+crates/bfa-engine   sessions/store, scan, verify, go, port packaging, native lab, adapters, AI, MCP, reports, tune
 crates/bfa-cli      the `bfa` binary and end-to-end tests
-adapters/python     Python adapter (analysis, exact lowering, CPython glue, runtime)
-examples/           python-kernels (Mode B), c-tune (Mode A)
-docs/               PLAN.md (the refined plan), ADAPTER_PROTOCOL.md, CONTRACTS.md
+adapters/python     Python adapter: profiling, capture, replay, planted bugs, recipes, lowering, glue, port runtime
+examples/           python-kernels (port), python-dedupe (same-language), c-tune (build flags)
+docs/               PLAN.md, ADAPTER_PROTOCOL.md, CONTRACTS.md
 ```
 
 ## Testing
 
 ```sh
-cargo test --workspace          # unit tests + end-to-end (needs python3 and a C compiler)
+cargo test --workspace     # unit tests + end-to-end (needs python3 with headers and a C compiler)
 ```
 
-The end-to-end tests run the optimizer on a copy of the example with a
-scripted AI that first returns a wrapping-overflow kernel (caught by
-differential testing), then one citing an invented precondition (caught by
-the assumption audit), then a correct one; they also check that a one-element
-over-read is caught by the guard-page harness, that the finite domain yields a
-V5 proof, and that the emitted module works stand-alone, including fallback
-for big ints.
+The end-to-end tests run the binary on private copies of the examples, each
+with its own `BFA_HOME`:
+
+* a port is verified, then applied, and the workload's output is unchanged
+  with the kernel running natively; `undo` restores the project byte for
+  byte;
+* the same-language recipe is verified;
+* a mock agent's first edit (`dict.fromkeys`, which breaks unhashable items)
+  is rejected, and its second edit, made after the feedback, is verified;
+* a kernel that reads one element past the end is rejected by the guard-page
+  harness, and the rejected attempt cannot be applied;
+* the MCP server lists its tools and answers calls.

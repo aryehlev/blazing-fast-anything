@@ -5,7 +5,7 @@ members = ["crates/bfa-core", "crates/bfa-engine", "crates/bfa-cli"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.89"
 repository = "https://github.com/aryehlev/blazing-fast-anything"
 
 [workspace.dependencies]
@@ -15,6 +15,8 @@ serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order
 toml = "0.8"
 clap = { version = "4", features = ["derive"] }
 sha2 = "0.10"
+regex = "1"
+libc = "0.2"
 
 [profile.release]
 debug = 1

@@ -14,8 +14,10 @@ pub mod rng;
 pub mod stats;
 pub mod types;
 pub mod value;
+pub mod verdict;
 
 pub use contract::{AssumptionCheck, Contract, Fact, Num, Param, ParamDomain, Provenance};
 pub use level::{level_of, Gate, GateResult, Level, Status};
 pub use types::{RetTy, Scalar, Ty};
 pub use value::{compare, ComparePolicy, Outcome, Value, Verdict};
+pub use verdict::{conclude, Check, CheckStatus, Conclusion, Decision, Planted, Speed, Timing};

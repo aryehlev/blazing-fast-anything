@@ -249,9 +249,7 @@ impl Contract {
             let a = a.trim();
             match self.fact(a) {
                 Some(f) => match f.provenance {
-                    Provenance::Language | Provenance::Developer => {
-                        out.approved.push((f.id.clone(), f.provenance))
-                    }
+                    Provenance::Language | Provenance::Developer => out.approved.push((f.id.clone(), f.provenance)),
                     Provenance::Inferred => {
                         if f.guarded || f.precondition || self.approved.iter().any(|x| x == a) {
                             out.approved.push((f.id.clone(), Provenance::Developer))
@@ -337,7 +335,13 @@ mod tests {
             params: vec![Param { name: "xs".into(), ty: Ty::Slice(Scalar::BigInt), c_name: String::new() }],
             returns: RetTy::Scalar(Scalar::BigInt),
             facts: vec![
-                Fact { id: "lang.int_arbitrary_precision".into(), text: "ints are unbounded".into(), provenance: Provenance::Language, guarded: false, precondition: false },
+                Fact {
+                    id: "lang.int_arbitrary_precision".into(),
+                    text: "ints are unbounded".into(),
+                    provenance: Provenance::Language,
+                    guarded: false,
+                    precondition: false,
+                },
                 Fact { id: "inferred.pure".into(), text: "no side effects".into(), provenance: Provenance::Inferred, guarded: false, precondition: false },
                 Fact { id: "inferred.const.K".into(), text: "K == 3".into(), provenance: Provenance::Inferred, guarded: true, precondition: false },
             ],

@@ -4,8 +4,8 @@ This revises the original BlazinglyFastAnything design. The architecture is
 kept (adapters → profiler/behavior extraction → optimization engine → native
 codegen → verifier + benchmark engine → output). What changes is the
 *order* in which it is built and the *spine* it is built around: the trust
-boundary and the evidence each result carries. Phase 1 of this plan is
-implemented in this repository.
+boundary and the evidence each result carries. Phases 1 and 1b of this plan
+are implemented in this repository.
 
 ## 1. What changed, and why
 
@@ -54,7 +54,42 @@ failed gate and the adapter restarts.
   integration tests and replay passing; e2e tests show wrong, over-reading and
   precondition-inventing candidates rejected.
 
+### Phase 1b — the fast-anything working model (done)
+
+Phase 1 optimized kernels in isolation and emitted a drop-in module. Phase 1b
+restructures the tool around the working model of fast-anything, so every
+change, native or not, is a reviewable patch judged by the same rules:
+
+| Phase 1 | Phase 1b | Why |
+|---|---|---|
+| `bfa optimize` writes `.bfa/` into the project | sessions over a frozen Git snapshot in `$BFA_HOME`; attempts with their own workspace, patch and evidence; `apply`/`undo` with hash checks | the project is untouched until a person installs a verified patch, and the install is reversible |
+| native kernels are the only strategy | strategies: native port (lowering / lab search), same-language recipe, model, external agent, manual edit | many hot spots are algorithmic and need no native code |
+| tests and replay run with candidates injected into one process | fresh original / control / trial checkouts; a replay adapter per checkout | compares real installations; the control measures noise and nondeterminism |
+| the gate ladder decides | a pure `conclude` over checks, planted bugs and timings (rejected → slower/lacking → thin evidence → verified); levels are reported alongside | a single, testable rule set; "the tests could not tell" is no longer silently a pass |
+| speedup per kernel through the call boundary | whole-workload timing against `max(control noise, min_gain)`, auto-extended when close; peak memory | the claim is about the program, not a microbenchmark |
+| a drop-in `bfa_native.py` with pre-built libraries | `bfa_native/` as source (kernels, generated glue and header, manifest, build script) + an import hook; regenerated and compared at verify time | reviewable and rebuildable on the target machine; nothing opaque is committed |
+| CLI only | CLI with `--json` results carrying next actions, and an MCP server with the same tools | agents can drive the whole loop safely; only `apply`/`undo` touch the project |
+
+Improvements over fast-anything that came with it:
+
+* one Rust binary;
+* contract-typed edge and random cases in the replay;
+* survivor probing for planted bugs, so equivalent mutants are replaced
+  instead of counted;
+* peak memory from VmHWM;
+* order-insensitive comparison for dicts and sets;
+* per-kernel retry when a bundled port fails.
+* **Exit criteria met:** end-to-end tests cover a port verified at V4,
+  applied and undone byte for byte; a same-language recipe verified; an
+  agent's wrong first edit rejected and its corrected edit verified after
+  feedback; an over-reading kernel rejected by the guard-page harness and
+  refused by `apply`; and the MCP server.
+
 ### Phase 2 — breadth and stronger evidence
+* More same-language recipes, each with a precondition check like
+  ordered-dedupe's (the list may only grow through the matched append).
+* Replay for multi-function edits through recorded call trees, not just the
+  focus functions' own calls.
 * **BFA-Bench**: a corpus of functions with known-correct and *known-buggy*
   candidates (overflow, NaN handling, -0.0, off-by-one, aliasing, reassociation).
   Primary metric: **false-accept rate** (must be 0 on the bug corpus);
@@ -92,11 +127,12 @@ Continuing the original plan's whole-repo steps, which stopped at
 2. Contract every boundary that will be crossed.
 3. Migrate leaves first, each with fallback, each at ≥ V3.
 4. **Merge native components**: install all winners together; run the
-   project's tests and replay with the full set (implemented today as the
-   integration gate); inspect cross-kernel fallback rates.
-5. **Ship**: drop-in module or standalone binary, plus artifacts (kernel
-   sources, assembly, LLVM IR, contracts) and the report.
-6. **Monitor**: runtime fallback counters (`stats()` on every kernel today);
+   project's tests and replay with the full set (implemented today: ports
+   are bundled into one attempt and verified together, with a per-kernel
+   retry); inspect cross-kernel fallback rates.
+5. **Ship**: a reviewable patch (`bfa_native/` sources, contracts, build
+   script, import hooks) or a standalone binary, plus the report.
+6. **Monitor**: runtime fallback counters (`bfa_native.status()` today);
    re-verify automatically when the toolchain or CPU fingerprint changes.
 7. **Retire the fallback** only for code paths proven (V5) on their full
    observed domain — and keep it available behind a flag.

@@ -1,0 +1,735 @@
+//! Patch-level verification.
+//!
+//! The attempt's patch is reconstructed in a fresh **trial** checkout of the
+//! frozen snapshot, next to a fresh **original** and a **control** (the same
+//! code as the original). Every check compares trial against original; the
+//! control measures what "the same" looks like on this machine right now
+//! (nondeterministic output, timing noise).
+//!
+//! 1. scope: only the focus functions (and `bfa_native/`) may change.
+//! 2. build: `[checks] build`, plus `bfa_native/build.py` for ports.
+//! 3. native: generated files audited; every lab gate on each kernel.
+//! 4. tests: `[checks] test` must pass on the original and the trial.
+//! 5. replay: captured calls (visible + held out) and generated cases,
+//!    original vs trial, nondeterminism removed via control; planted bugs
+//!    must be caught by the same cases.
+//! 6. workloads: exit status, stdout, declared outputs, state, undeclared
+//!    file changes.
+//! 7. timing: interleaved original/control/trial rounds, peak memory,
+//!    extended once when close.
+//! 8. verdict: `bfa_core::conclude`.
+
+use crate::adapter::{adapter_command, Adapter};
+use crate::config::{Config, Workload};
+use crate::lab::{case_to_replay, finish_contract, Lab};
+use crate::model::{now, Attempt, Evidence, NativeEvidence, Session};
+use crate::port;
+use crate::proc::{self, RunOut};
+use crate::store::{tree_state, Store};
+use anyhow::{anyhow, bail, Context, Result};
+use bfa_core::gen::{mutate_case, Generator, Mode};
+use bfa_core::hash::sha256_hex;
+use bfa_core::level::level_of;
+use bfa_core::rng::Rng;
+use bfa_core::{compare, conclude, Check, CheckStatus, ComparePolicy, Gate, GateResult, Level, Outcome, Planted, Status, Timing, Value, Verdict};
+use serde_json::{json, Value as J};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub struct Options {
+    pub runs: Option<usize>,
+    pub log: Box<dyn Fn(&str)>,
+}
+
+/// A replay adapter rooted in one checkout.
+pub struct Replayer {
+    pub adapter: Adapter,
+}
+
+impl Replayer {
+    pub fn start(store: &Store, cfg: &Config, root: &Path) -> Result<Replayer> {
+        let cmd = adapter_command(&cfg.project.language, &cfg.project.python, &store.dir)?;
+        let adapter =
+            Adapter::start(cmd, root, json!({"root": root.display().to_string(), "state_dir": store.dir.join("adapter-state").display().to_string()}))?;
+        Ok(Replayer { adapter })
+    }
+
+    pub fn call(&mut self, method: &str, params: J, secs: u64) -> Result<J> {
+        let r = self.adapter.call(method, params, Duration::from_secs(secs)).map_err(|e| anyhow!("{method}: {e}"));
+        if r.is_err() && !self.adapter.alive() {
+            let _ = self.adapter.restart();
+        }
+        r
+    }
+
+    pub fn run(&mut self, function: &str, id: &str, n: usize, imp: J, timeout_ms: u64) -> Result<(Vec<Outcome>, J)> {
+        let budget = 60 + (n as u64).saturating_mul(timeout_ms) / 1000;
+        let r = self.call("run_cases", json!({"function": function, "id": id, "impl": imp, "timeout_ms": timeout_ms}), budget)?;
+        let outs = r["outcomes"].as_array().ok_or_else(|| anyhow!("run_cases: no outcomes"))?.iter().map(Outcome::from_json).collect::<Result<Vec<_>>>()?;
+        Ok((outs, r["native"].clone()))
+    }
+}
+
+fn argv_for(cfg: &Config, argv: &[String]) -> Vec<String> {
+    // `python` / `python3` in configs means the configured interpreter.
+    let mut v = argv.to_vec();
+    if let Some(first) = v.first_mut() {
+        if (first == "python" || first == "python3") && cfg.project.python != "python3" {
+            *first = cfg.project.python.clone();
+        }
+    }
+    v
+}
+
+fn run_argv(cfg: &Config, argv: &[String], dir: &Path, env: &BTreeMap<String, String>, timeout: Duration) -> Result<RunOut> {
+    proc::run_measured(&argv_for(cfg, argv), dir, env, None, timeout)
+}
+
+fn filtered(stdout: &str, ignore: &[regex::Regex]) -> String {
+    stdout.lines().filter(|l| !ignore.iter().any(|r| r.is_match(l))).collect::<Vec<_>>().join("\n")
+}
+
+fn first_difference(a: &str, b: &str) -> String {
+    let (la, lb): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+    let i = la.iter().zip(&lb).position(|(x, y)| x != y).unwrap_or(la.len().min(lb.len()));
+    format!("line {}: expected {:?}, got {:?}", i + 1, la.get(i).copied().unwrap_or("<end>"), lb.get(i).copied().unwrap_or("<end>"))
+}
+
+fn exit_label(o: &RunOut) -> String {
+    if o.timed_out {
+        "timeout".into()
+    } else {
+        o.status.map(|s| crate::adapter::describe_status(&s)).unwrap_or_else(|| "?".into())
+    }
+}
+
+struct WorkloadRun {
+    exit: String,
+    stdout: String,
+    outputs: BTreeMap<String, Option<String>>,
+    state: Option<String>,
+    changed: BTreeSet<String>,
+    out: RunOut,
+}
+
+fn run_workload_once(cfg: &Config, w: &Workload, dir: &Path, ignore: &[regex::Regex]) -> Result<WorkloadRun> {
+    let before = tree_state(dir);
+    let out = run_argv(cfg, &w.run, dir, &w.env, w.timeout.0)?;
+    let after = tree_state(dir);
+    let mut changed = BTreeSet::new();
+    for (k, v) in &after {
+        if before.get(k) != Some(v) {
+            changed.insert(k.clone());
+        }
+    }
+    for k in before.keys() {
+        if !after.contains_key(k) {
+            changed.insert(k.clone());
+        }
+    }
+    let outputs = w.outputs.iter().map(|p| (p.clone(), std::fs::read(dir.join(p)).ok().map(|b| sha256_hex(&b)))).collect();
+    let state = if w.state.is_empty() {
+        None
+    } else {
+        let s = run_argv(cfg, &w.state, dir, &w.env, w.timeout.0)?;
+        Some(format!("{}\n{}", exit_label(&s), filtered(&s.stdout, ignore)))
+    };
+    Ok(WorkloadRun { exit: exit_label(&out), stdout: filtered(&out.stdout, ignore), outputs, state, changed, out })
+}
+
+/// Python function ids defined in a file, for scope checks.
+fn qual_of(function: &str, file: &str) -> String {
+    let module = file.trim_end_matches(".py").trim_end_matches("/__init__").replace('/', ".");
+    function.strip_prefix(&format!("{module}.")).unwrap_or(function).to_string()
+}
+
+pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut Attempt, opts: &Options) -> Result<Evidence> {
+    let t0 = Instant::now();
+    let log = &opts.log;
+    let sid = session.id.clone();
+    // ---------------------------------------------------------------- patch
+    let (patch, changed) = if store.workspace(&sid, &attempt.id).exists() {
+        store.draft_patch(&sid, &attempt.id)?
+    } else {
+        let p = store.saved_patch(&sid, &attempt.id).ok_or_else(|| anyhow!("attempt {} has neither a workspace nor a patch", attempt.id))?;
+        let c = store.patch_paths(&sid, &p)?;
+        (p, c)
+    };
+    if patch.is_empty() {
+        bail!("nothing to verify: attempt {} has no changes (edit {} first)", attempt.id, store.workspace(&sid, &attempt.id).display());
+    }
+    let patch_sha = sha256_hex(&patch);
+    std::fs::write(store.attempt_dir(&sid, &attempt.id).join("patch.diff"), &patch)?;
+    attempt.patch_sha = Some(patch_sha.clone());
+    let vid = format!("v{}", attempt.verifications.len() + 1);
+    let mut checks: Vec<Check> = vec![];
+    let mut native_ev: Vec<NativeEvidence> = vec![];
+    let mut kernel_gates: BTreeMap<String, Vec<GateResult>> = BTreeMap::new();
+    let mut planted = Planted::default();
+    let mut planted_ran = false;
+
+    // ---------------------------------------------------------------- checkouts
+    let runs_dir = store.attempt_dir(&sid, &attempt.id).join("runs").join(&vid);
+    let orig = runs_dir.join("original");
+    let ctrl = runs_dir.join("control");
+    let trial = runs_dir.join("trial");
+    log(&format!("verifying {} ({} changed file(s)) in fresh checkouts", attempt.id, changed.len()));
+    for d in [&orig, &ctrl, &trial] {
+        store.checkout(&sid, d)?;
+    }
+    let cleanup = |store: &Store| {
+        for d in [&orig, &ctrl, &trial] {
+            let _ = store.remove_checkout(&sid, d);
+        }
+        let _ = std::fs::remove_dir_all(&runs_dir);
+    };
+    if let Err(e) = store.apply_patch(&trial, &patch) {
+        cleanup(store);
+        bail!("the patch does not apply to the snapshot: {e:#}");
+    }
+
+    let result = (|| -> Result<Evidence> {
+        // ------------------------------------------------------------ scope
+        let is_port_file = |p: &str| p.starts_with(&format!("{}/", port::DIR));
+        let has_port = changed.iter().any(|p| is_port_file(p));
+        let mut scope_problems = vec![];
+        let mut orig_rep = Replayer::start(store, cfg, &orig)?;
+        for p in &changed {
+            if is_port_file(p) {
+                continue;
+            }
+            if !attempt.scope.iter().any(|s| s == p) {
+                scope_problems.push(format!("{p} is outside the attempt's scope ({})", attempt.scope.join(", ")));
+                continue;
+            }
+            if p.ends_with(".py") {
+                let old = std::fs::read_to_string(orig.join(p)).unwrap_or_default();
+                let new = std::fs::read_to_string(trial.join(p)).unwrap_or_default();
+                let d = orig_rep.call("diff_scope", json!({"old": old, "new": new}), 60)?;
+                if let Some(e) = d["error"].as_str() {
+                    scope_problems.push(format!("{p}: {e}"));
+                    continue;
+                }
+                let allowed: BTreeSet<String> = attempt.focus.iter().map(|f| qual_of(f, p)).collect();
+                for q in d["changed"].as_array().into_iter().flatten().filter_map(J::as_str) {
+                    if !allowed.contains(q) {
+                        scope_problems.push(format!("{p}: changes `{q}`, which is not in focus (re-plan with --also)"));
+                    }
+                }
+                for q in d["removed"].as_array().into_iter().flatten().filter_map(J::as_str) {
+                    scope_problems.push(format!("{p}: removes `{q}`"));
+                }
+                for q in d["added"].as_array().into_iter().flatten().filter_map(J::as_str) {
+                    if !q.rsplit('.').next().unwrap_or(q).starts_with('_') {
+                        scope_problems.push(format!("{p}: adds public `{q}` (new helpers must be private: `_name`)"));
+                    }
+                }
+                if d["module_changed"].as_bool() == Some(true) {
+                    scope_problems.push(format!("{p}: changes module-level statements"));
+                }
+                if d["native_hook"].as_bool() == Some(true) && !has_port {
+                    scope_problems.push(format!("{p}: has a bfa:native hook but the patch has no {}/", port::DIR));
+                }
+            }
+        }
+        checks.push(if scope_problems.is_empty() {
+            Check::pass("scope", format!("changes stay within {}", attempt.focus.join(", "))).required()
+        } else {
+            Check::fail("scope", scope_problems.join("; ")).required()
+        });
+
+        // ------------------------------------------------------------ build
+        let t = Instant::now();
+        if !cfg.checks.build.is_empty() {
+            let o = run_argv(cfg, &cfg.checks.build, &orig, &BTreeMap::new(), cfg.checks.timeout.0)?;
+            let tr = run_argv(cfg, &cfg.checks.build, &trial, &BTreeMap::new(), cfg.checks.timeout.0)?;
+            let _ = run_argv(cfg, &cfg.checks.build, &ctrl, &BTreeMap::new(), cfg.checks.timeout.0)?;
+            checks.push(
+                match (o.ok(), tr.ok()) {
+                    (_, false) => Check::fail("build", format!("{}: {}", tr.describe(), tr.tail(8))),
+                    (false, true) => Check::unclear("build", format!("the original does not build: {}", o.tail(4))),
+                    (true, true) => Check::pass("build", "builds"),
+                }
+                .gate(Gate::Build)
+                .required()
+                .millis(t.elapsed().as_millis() as u64),
+            );
+        }
+        if has_port {
+            let t = Instant::now();
+            let argv = vec![cfg.project.python.clone(), format!("{}/build.py", port::DIR), "--quiet".into()];
+            let o = proc::run_measured(&argv, &trial, &BTreeMap::new(), None, cfg.checks.timeout.0)?;
+            checks.push(
+                if o.ok() {
+                    Check::pass("native build", "bfa_native/build.py compiled every kernel")
+                } else {
+                    Check::fail("native build", format!("{}: {}", o.describe(), o.tail(10)))
+                }
+                .required()
+                .millis(t.elapsed().as_millis() as u64),
+            );
+        }
+
+        // ------------------------------------------------------------ native gates
+        if has_port {
+            log("  native: auditing generated files and running lab gates on each kernel");
+            let lab_state = store.attempt_dir(&sid, &attempt.id).join("lab");
+            let mut lab = Lab::open(&orig, cfg.clone(), &lab_state, None)?;
+            lab.verbose = false;
+            let (audit_checks, kernels) = port::audit(&trial, &mut lab)?;
+            checks.extend(audit_checks.into_iter().map(Check::required));
+            for k in kernels {
+                let captured = store.load_cases(&sid, &k.kernel.function).map(|c| decode_cases(&c.visible)).unwrap_or_default();
+                let (_contract, ev) = lab.check(&k.kernel.function, k.lang, &k.source, k.kernel.flags.clone(), captured)?;
+                for g in &ev.gates {
+                    let mut c = Check::from_gate(&format!("kernel {}: ", k.kernel.function), g);
+                    c.gate = None; // levels are computed per kernel below
+                    checks.push(c);
+                }
+                if ev.gates.is_empty() {
+                    checks.push(Check::fail(format!("kernel {}", k.kernel.function), ev.failure.clone().unwrap_or_else(|| "did not build".into())));
+                }
+                kernel_gates.insert(k.kernel.function.clone(), ev.gates.clone());
+                native_ev.push(NativeEvidence {
+                    function: k.kernel.function.clone(),
+                    level: ev.level,
+                    calls: None,
+                    fallbacks: None,
+                    kernel_speedup: ev.speedup.as_ref().map(|s| s.describe()),
+                });
+            }
+        }
+
+        // ------------------------------------------------------------ tests
+        if !cfg.checks.test.is_empty() {
+            log("  tests: original, then trial");
+            let t = Instant::now();
+            let o = run_argv(cfg, &cfg.checks.test, &orig, &BTreeMap::new(), cfg.checks.timeout.0)?;
+            let c = if !o.ok() {
+                Check::unclear("tests", format!("the test suite fails on the original snapshot ({}): {}", o.describe(), o.tail(4)))
+            } else {
+                let tr = run_argv(cfg, &cfg.checks.test, &trial, &BTreeMap::new(), cfg.checks.timeout.0)?;
+                if tr.ok() {
+                    Check::pass("tests", format!("`{}` passes on original and trial", cfg.checks.test.join(" ")))
+                } else {
+                    Check::fail("tests", format!("{}:\n{}", tr.describe(), tr.tail(15)))
+                }
+            };
+            checks.push(c.gate(Gate::ProjectTests).required().millis(t.elapsed().as_millis() as u64));
+        } else {
+            checks.push(Check::not_run("tests", "no [checks] test configured"));
+        }
+
+        // ------------------------------------------------------------ replay
+        let failed_so_far = checks.iter().any(|c| c.status == CheckStatus::Fail);
+        if !failed_so_far {
+            let mut ctrl_rep = Replayer::start(store, cfg, &ctrl)?;
+            let mut trial_rep = Replayer::start(store, cfg, &trial)?;
+            let manifest = port::read_manifest(&trial);
+            for function in &attempt.focus {
+                let t = Instant::now();
+                let cases = store.load_cases(&sid, function).unwrap_or_default();
+                let mut all: Vec<Vec<J>> = cases.visible.clone();
+                all.extend(cases.held_out.iter().cloned());
+                let seeds = decode_cases(&all);
+                let mut rng = Rng::derive(cfg.proof.seed, function);
+                let mut generated = vec![];
+                if !seeds.is_empty() {
+                    for i in 0..cfg.proof.fuzz {
+                        let m = mutate_case(&seeds[i % seeds.len()], &mut rng);
+                        generated.push(m.iter().map(Value::to_json).collect::<Vec<J>>());
+                    }
+                }
+                // Contract-typed edge and random cases, when the function has a
+                // contract: boundaries real workloads rarely reach.
+                let mut typed = vec![];
+                let contract = orig_rep.call("inspect", json!({"function": function}), 120).ok().and_then(|raw| finish_contract(cfg, function, raw).ok());
+                if let Some(c) = &contract {
+                    let mut g = Generator::new(c, cfg.proof.seed ^ 0x7E57);
+                    let mut v = g.edge_corpus(cfg.native.lab.edge_cases.min(400));
+                    v.extend(g.corpus(200, Mode::Random { max_len: cfg.native.lab.max_len }));
+                    typed = v.iter().map(|case| case_to_replay(c, case)).collect();
+                }
+                let (nv, nh, ng, nt) = (cases.visible.len(), cases.held_out.len(), generated.len(), typed.len());
+                all.extend(generated);
+                all.extend(typed);
+                if all.is_empty() {
+                    checks.push(Check::not_run(format!("replay {function}"), "no replayable calls were captured and the function has no contract"));
+                    continue;
+                }
+                let origin = |i: usize| {
+                    if i < nv {
+                        "captured"
+                    } else if i < nv + nh {
+                        "held-out"
+                    } else if i < nv + nh + ng {
+                        "generated"
+                    } else {
+                        "contract edge"
+                    }
+                };
+                let id = format!("replay-{}", &sha256_hex(function.as_bytes())[..12]);
+                let tmo = cfg.proof.case_timeout_ms;
+                let cur = json!({"kind": "current"});
+                // The original first: cases where it does not finish are dropped.
+                orig_rep.call("load_cases", json!({"id": id, "cases": all}), 300)?;
+                let (mut o, _) = orig_rep.run(function, &id, all.len(), cur.clone(), tmo)?;
+                let mut kinds: Vec<&str> = (0..all.len()).map(origin).collect();
+                let hung = o.iter().filter(|x| x.timeout).count();
+                if hung > 0 {
+                    let keep: Vec<bool> = o.iter().map(|x| !x.timeout).collect();
+                    let mut k = keep.iter();
+                    all.retain(|_| *k.next().unwrap());
+                    let mut k = keep.iter();
+                    kinds.retain(|_| *k.next().unwrap());
+                    o.retain(|x| !x.timeout);
+                    orig_rep.call("load_cases", json!({"id": id, "cases": all}), 300)?;
+                }
+                for r in [&mut ctrl_rep, &mut trial_rep] {
+                    r.call("load_cases", json!({"id": id, "cases": all}), 300)?;
+                }
+                let (c, _) = ctrl_rep.run(function, &id, all.len(), cur.clone(), tmo)?;
+                let (tr, native) = match trial_rep.run(function, &id, all.len(), cur.clone(), tmo) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        checks.push(Check::fail(format!("replay {function}"), format!("the trial crashed or hung: {e:#}")).gate(Gate::Replay));
+                        continue;
+                    }
+                };
+                let policy = cfg.kernel(function).and_then(|k| k.compare).unwrap_or_default();
+                let det = ComparePolicy::default();
+                let stable: Vec<bool> = o.iter().zip(&c).map(|(a, b)| compare(a, b, &det) == Verdict::Match).collect();
+                let unstable = stable.iter().filter(|s| !**s).count();
+                let mut mismatch = None;
+                let mut compared = 0;
+                for (i, (a, b)) in o.iter().zip(&tr).enumerate() {
+                    if !stable[i] {
+                        continue;
+                    }
+                    match compare(a, b, &policy) {
+                        Verdict::Match => compared += 1,
+                        Verdict::Inconclusive => {}
+                        Verdict::Mismatch(why) => {
+                            let args = decode_case(&all[i]).iter().map(|v| v.render(6)).collect::<Vec<_>>().join(", ");
+                            mismatch = Some(format!("{} case {i} ({function}({args})): {why}", kinds[i]));
+                            break;
+                        }
+                    }
+                }
+                let mut detail = format!("{compared} cases identical ({nv} captured, {nh} held out, {ng} generated, {nt} contract edge)");
+                if unstable > 0 {
+                    detail.push_str(&format!("; {unstable} nondeterministic cases skipped"));
+                }
+                if hung > 0 {
+                    detail.push_str(&format!("; {hung} cases dropped (the original did not finish in {tmo} ms)"));
+                }
+                let is_ported = manifest.as_ref().is_some_and(|m| m.kernels.iter().any(|k| &k.function == function));
+                let mut native_problem = None;
+                if is_ported {
+                    let state = native["state"].as_str().unwrap_or("not imported");
+                    let (calls, fb) = (native["calls"].as_u64(), native["fallbacks"].as_u64());
+                    if state != "native" {
+                        native_problem = Some(format!("the native kernel was not used ({state}); the patch would run the original"));
+                    } else if let (Some(cl), Some(f)) = (calls, fb) {
+                        detail.push_str(&format!("; native kernel handled {}/{} calls", cl - f.min(cl), cl));
+                    }
+                    if let Some(n) = native_ev.iter_mut().find(|n| &n.function == function) {
+                        n.calls = calls;
+                        n.fallbacks = fb;
+                    }
+                }
+                let check = if let Some(m) = mismatch {
+                    Check::fail(format!("replay {function}"), m)
+                } else if let Some(p) = native_problem {
+                    Check::fail(format!("replay {function}"), p)
+                } else if compared == 0 {
+                    Check::unclear(format!("replay {function}"), format!("no comparable cases ({unstable} nondeterministic)"))
+                } else if unstable * 5 > all.len() {
+                    Check::unclear(format!("replay {function}"), format!("{unstable}/{} cases are nondeterministic", all.len()))
+                } else {
+                    Check::pass(format!("replay {function}"), detail)
+                };
+                let failed = check.status == CheckStatus::Fail;
+                checks.push(check.gate(Gate::Replay).millis(t.elapsed().as_millis() as u64));
+                // Planted bugs: can these cases tell a wrong implementation apart?
+                if !failed && cfg.proof.planted_bugs > 0 {
+                    planted_ran = true;
+                    let want = cfg.proof.planted_bugs;
+                    let m = orig_rep.call("plant", json!({"function": function, "count": want + 4, "seed": cfg.proof.seed}), 120)?;
+                    let mut probe: Option<(String, Vec<Outcome>)> = None;
+                    let mut counted = 0;
+                    for mutant in m["mutants"].as_array().cloned().unwrap_or_default() {
+                        if counted == want {
+                            break;
+                        }
+                        let label = format!("{} line {}", mutant["description"].as_str().unwrap_or("?"), mutant["line"]);
+                        if mutant_caught(&mut orig_rep, function, &id, &o, Some(&stable), &mutant, tmo) {
+                            counted += 1;
+                            planted.planted += 1;
+                            planted.caught += 1;
+                            continue;
+                        }
+                        // Survived the replay: is the replay thin, or is the mutant equivalent?
+                        if probe.is_none() {
+                            let cases = probe_cases(cfg, function, contract.as_ref(), &seeds);
+                            let pid = format!("{id}-probe");
+                            orig_rep.call("load_cases", json!({"id": pid, "cases": cases}), 300)?;
+                            let (po, _) = orig_rep.run(function, &pid, cases.len(), json!({"kind": "current"}), tmo)?;
+                            probe = Some((pid, po));
+                        }
+                        let (pid, po) = probe.as_ref().unwrap();
+                        if mutant_caught(&mut orig_rep, function, pid, po, None, &mutant, tmo) {
+                            counted += 1;
+                            planted.planted += 1;
+                            planted.uncaught.push(label);
+                        } else {
+                            planted.equivalent.push(label);
+                        }
+                    }
+                    if let Some((pid, _)) = probe {
+                        let _ = orig_rep.call("drop_corpus", json!({"id": pid}), 30);
+                    }
+                }
+                for r in [&mut orig_rep, &mut ctrl_rep, &mut trial_rep] {
+                    let _ = r.call("drop_corpus", json!({"id": id}), 30);
+                }
+            }
+        }
+
+        // ------------------------------------------------------------ workloads
+        let mut timings = vec![];
+        if !checks.iter().any(|c| c.status == CheckStatus::Fail) {
+            for w in &cfg.workloads {
+                let t = Instant::now();
+                let ignore: Vec<regex::Regex> = w.ignore_lines.iter().filter_map(|r| regex::Regex::new(r).ok()).collect();
+                log(&format!("  workload {}: output check", w.name));
+                let ro = run_workload_once(cfg, w, &orig, &ignore)?;
+                let rc = run_workload_once(cfg, w, &ctrl, &ignore)?;
+                let rt = run_workload_once(cfg, w, &trial, &ignore)?;
+                let name = format!("workload {}", w.name);
+                let declared: BTreeSet<&String> = w.outputs.iter().collect();
+                let undeclared: Vec<&String> = rt.changed.iter().filter(|p| !declared.contains(p) && !ro.changed.contains(*p)).collect();
+                let check = if !ro.out.ok() && ro.exit != rt.exit {
+                    Check::fail(&name, format!("exit status changed: original {}, trial {}", ro.exit, rt.exit))
+                } else if !rt.out.ok() && !ro.out.ok() {
+                    Check::unclear(&name, format!("the workload fails on the original too ({})", ro.exit))
+                } else if !rt.out.ok() {
+                    Check::fail(&name, format!("the trial {}: {}", rt.exit, rt.out.tail(6)))
+                } else if ro.stdout != rt.stdout {
+                    if ro.stdout != rc.stdout {
+                        Check::unclear(
+                            &name,
+                            format!(
+                                "stdout is nondeterministic (control differs from original: {}); add ignore_lines",
+                                first_difference(&ro.stdout, &rc.stdout)
+                            ),
+                        )
+                    } else {
+                        Check::fail(&name, format!("stdout differs: {}", first_difference(&ro.stdout, &rt.stdout)))
+                    }
+                } else if let Some((p, _)) = ro.outputs.iter().find(|(p, h)| rt.outputs.get(*p) != Some(h)) {
+                    if ro.outputs.get(p) != rc.outputs.get(p) {
+                        Check::unclear(&name, format!("declared output {p} is nondeterministic"))
+                    } else {
+                        Check::fail(&name, format!("declared output {p} differs"))
+                    }
+                } else if !undeclared.is_empty() {
+                    Check::fail(
+                        &name,
+                        format!("undeclared output file(s) written by the trial: {}", undeclared.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")),
+                    )
+                } else if ro.state != rt.state {
+                    Check::fail(&name, "state command output differs".to_string())
+                } else if ro.stdout != rc.stdout {
+                    Check::unclear(&name, "stdout is nondeterministic (control differs); add ignore_lines")
+                } else {
+                    Check::pass(
+                        &name,
+                        format!(
+                            "{}, stdout identical ({} lines), {} declared output(s) identical, no undeclared files",
+                            rt.exit,
+                            rt.stdout.lines().count(),
+                            w.outputs.len()
+                        ),
+                    )
+                };
+                checks.push(check.gate(Gate::Replay).required().millis(t.elapsed().as_millis() as u64));
+            }
+            // -------------------------------------------------------- timing
+            if !checks.iter().any(|c| c.status == CheckStatus::Fail) {
+                for w in &cfg.workloads {
+                    timings.push(time_workload(cfg, w, [&orig, &ctrl, &trial], opts.runs.unwrap_or(cfg.proof.runs), log)?);
+                }
+            }
+        }
+
+        // ------------------------------------------------------------ verdict
+        let planted_ref = planted_ran.then_some(&planted);
+        let mut conclusion = conclude(&checks, planted_ref, &timings, cfg.proof.max_memory_growth.0);
+        // Levels: same-language edits are memory-safe by construction;
+        // ports take the weakest kernel's level with patch-level evidence.
+        let integration: Vec<GateResult> = checks
+            .iter()
+            .filter(|c| matches!(c.gate, Some(Gate::ProjectTests | Gate::Replay)))
+            .map(|c| GateResult { gate: c.gate.unwrap(), status: to_status(c), millis: c.millis })
+            .collect();
+        conclusion.level = if has_port {
+            kernel_gates
+                .values()
+                .map(|g| {
+                    let mut all = g.clone();
+                    all.extend(integration.iter().cloned());
+                    level_of(&all)
+                })
+                .min()
+                .flatten()
+        } else {
+            let replay_ok = integration.iter().any(|g| g.gate == Gate::Replay && g.status.passed());
+            let mut all = vec![
+                GateResult { gate: Gate::Build, status: Status::Pass("python".into()), millis: 0 },
+                GateResult { gate: Gate::Assumptions, status: Status::Pass("same language".into()), millis: 0 },
+                GateResult { gate: Gate::MemoryGuard, status: Status::Pass("memory-safe language".into()), millis: 0 },
+            ];
+            if replay_ok {
+                all.push(GateResult { gate: Gate::Differential, status: Status::Pass("replay".into()), millis: 0 });
+                all.push(GateResult { gate: Gate::EdgeFuzz, status: Status::Pass("generated cases".into()), millis: 0 });
+            }
+            all.extend(integration.iter().cloned());
+            if checks.iter().any(|c| c.status == CheckStatus::Fail) {
+                None
+            } else {
+                level_of(&all)
+            }
+        };
+        if let (Some(min), Some(l)) = (Level::parse(&cfg.native.min_level), conclusion.level) {
+            if has_port && l < min && conclusion.decision == bfa_core::Decision::Verified {
+                conclusion.decision = bfa_core::Decision::Inconclusive;
+                conclusion.reasons.insert(0, format!("kernel verification reached {l} but [native] min_level is {min}"));
+            }
+        }
+        Ok(Evidence {
+            id: vid.clone(),
+            attempt: attempt.id.clone(),
+            at: now(),
+            patch_sha: patch_sha.clone(),
+            changed: changed.clone(),
+            checks: checks.clone(),
+            planted: planted_ran.then(|| planted.clone()),
+            timings,
+            native: native_ev.clone(),
+            conclusion,
+            seconds: t0.elapsed().as_secs_f64(),
+        })
+    })();
+    cleanup(store);
+    let ev = result?;
+    store.save_evidence(&sid, &ev)?;
+    attempt.verifications.push(ev.id.clone());
+    attempt.state = ev.conclusion.decision.as_str().to_string();
+    store.save_attempt(&sid, attempt)?;
+    Ok(ev)
+}
+
+/// Run a planted mutant over a loaded case set; true if any stable case
+/// differs from the reference (a hang or crash also counts).
+fn mutant_caught(rep: &mut Replayer, function: &str, id: &str, reference: &[Outcome], stable: Option<&[bool]>, mutant: &J, tmo: u64) -> bool {
+    let imp = json!({"kind": "source", "source": mutant["source"], "label": mutant["kind"]});
+    let det = ComparePolicy::default();
+    match rep.call("run_cases", json!({"function": function, "id": id, "impl": imp, "timeout_ms": tmo, "stop_on_timeout": true}), 120 + 2 * tmo / 1000) {
+        Ok(r) => {
+            let mo: Vec<Outcome> = r["outcomes"].as_array().into_iter().flatten().filter_map(|x| Outcome::from_json(x).ok()).collect();
+            mo.len() < reference.len()
+                || mo
+                    .iter()
+                    .zip(reference)
+                    .enumerate()
+                    .any(|(i, (x, y))| !y.timeout && stable.is_none_or(|s| s[i]) && (x.timeout || matches!(compare(y, x, &det), Verdict::Mismatch(_))))
+        }
+        Err(_) => true,
+    }
+}
+
+/// A much larger corpus used only to tell equivalent mutants from a thin
+/// replay: contract-typed random and edge cases, or heavy fuzzing of the
+/// captured calls when there is no contract.
+fn probe_cases(cfg: &Config, function: &str, contract: Option<&bfa_core::Contract>, seeds: &[Vec<Value>]) -> Vec<Vec<J>> {
+    let mut out = vec![];
+    let mut rng = Rng::derive(cfg.proof.seed ^ 0x9B0B, function);
+    if let Some(c) = contract {
+        let mut g = Generator::new(c, cfg.proof.seed ^ 0x9B0B);
+        let mut v = g.edge_corpus(cfg.native.lab.edge_cases);
+        v.extend(g.corpus(cfg.native.lab.differential_cases.max(1000), Mode::Random { max_len: cfg.native.lab.max_len }));
+        out.extend(v.iter().map(|case| case_to_replay(c, case)));
+    }
+    if !seeds.is_empty() {
+        for i in 0..(cfg.proof.fuzz * 8).max(256) {
+            let mut m = mutate_case(&seeds[i % seeds.len()], &mut rng);
+            if i % 3 == 0 {
+                m = mutate_case(&m, &mut rng);
+            }
+            out.push(m.iter().map(Value::to_json).collect());
+        }
+    }
+    out
+}
+
+fn to_status(c: &Check) -> Status {
+    match c.status {
+        CheckStatus::Pass => Status::Pass(c.detail.clone()),
+        CheckStatus::Fail => Status::Fail(c.detail.clone()),
+        _ => Status::Skipped(c.detail.clone()),
+    }
+}
+
+pub fn decode_case(c: &[J]) -> Vec<Value> {
+    c.iter().filter_map(|v| Value::from_json(v).ok()).collect()
+}
+
+pub fn decode_cases(cs: &[Vec<J>]) -> Vec<Vec<Value>> {
+    cs.iter().map(|c| decode_case(c)).filter(|c| !c.is_empty()).collect()
+}
+
+/// Interleaved timing: every round runs original, control and trial in a
+/// random order; extended once to `max_runs` when the result is unclear.
+fn time_workload(cfg: &Config, w: &Workload, dirs: [&PathBuf; 3], runs: usize, log: &dyn Fn(&str)) -> Result<Timing> {
+    let mut rng = Rng::derive(cfg.proof.seed, &format!("timing:{}", w.name));
+    for _ in 0..w.warmup {
+        for d in dirs {
+            run_argv(cfg, &w.run, d, &w.env, w.timeout.0)?;
+        }
+    }
+    let mut secs: [Vec<f64>; 3] = [vec![], vec![], vec![]];
+    let mut mem: [Vec<u64>; 3] = [vec![], vec![], vec![]];
+    let mut round = |n: usize, secs: &mut [Vec<f64>; 3], mem: &mut [Vec<u64>; 3]| -> Result<()> {
+        for _ in 0..n {
+            let mut order = [0usize, 1, 2];
+            rng.shuffle(&mut order);
+            for i in order {
+                let o = run_argv(cfg, &w.run, dirs[i], &w.env, w.timeout.0)?;
+                if !o.ok() {
+                    bail!("workload {} {} during timing in the {} checkout", w.name, o.describe(), ["original", "control", "trial"][i]);
+                }
+                secs[i].push(o.elapsed.as_secs_f64());
+                if let Some(k) = o.peak_kb {
+                    mem[i].push(k);
+                }
+            }
+        }
+        Ok(())
+    };
+    log(&format!("  workload {}: timing {runs} interleaved rounds", w.name));
+    round(runs, &mut secs, &mut mem)?;
+    let summarize = |secs: &[Vec<f64>; 3], mem: &[Vec<u64>; 3]| {
+        Timing::summarize(&w.name, &secs[0], &secs[1], &secs[2], &mem[0], &mem[2], cfg.proof.min_gain.0, cfg.proof.confidence, cfg.proof.seed)
+    };
+    let mut t = summarize(&secs, &mem);
+    if t.speed == bfa_core::Speed::Unclear && runs < cfg.proof.max_runs {
+        let more = cfg.proof.max_runs - runs;
+        log(&format!("  workload {}: close to the bar ({}); extending by {more} rounds", w.name, t.describe()));
+        round(more, &mut secs, &mut mem).context("extended timing")?;
+        t = summarize(&secs, &mem);
+    }
+    log(&format!("  workload {}: {}", w.name, t.describe()));
+    Ok(t)
+}

@@ -1,284 +1,293 @@
-//! `bfa` — BlazinglyFastAnything command-line interface.
+//! `bfa` — BlazinglyFastAnything command line.
+//!
+//! ```text
+//! bfa inspect | doctor | languages | init
+//! bfa scan                      snapshot, clean runs, profile, capture → session
+//! bfa context / plan            what is hot, what could work
+//! bfa go [--port|--same|--auto] optimize automatically; every attempt verified
+//! bfa prepare --focus F         workspace + brief for a hand or agent edit
+//! bfa verify --attempt aN       fresh original/control/trial checkouts → verdict
+//! bfa status | history | diff | report
+//! bfa apply | undo              the only commands that touch your files
+//! bfa mcp                       the same commands as an MCP server
+//! bfa tune                      build-flag search for compiled projects
+//! ```
 
-use anyhow::{bail, Context, Result};
-use bfa_core::amdahl::{cpu_reduction, overall_speedup};
-use bfa_engine::config::{Config, TEMPLATE};
-use bfa_engine::engine::Engine;
-use bfa_engine::{report, toolchain::Toolchain, tune};
-use clap::{Parser, Subcommand};
+use anyhow::Result;
+use bfa_engine::adapter::shell_words;
+use bfa_engine::go::{go, GoOpts};
+use bfa_engine::mcp;
+use bfa_engine::ops::{self, Ctx, Response};
+use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "bfa", version, about = "Make existing code faster, with evidence: verified native kernels and build tuning.")]
+#[command(name = "bfa", version, about = "BlazinglyFastAnything: make programs faster, proven equivalent", long_about = None)]
 struct Cli {
-    /// Project directory (contains bfa.toml).
-    #[arg(short = 'C', long = "project", default_value = ".", global = true)]
+    /// Project root.
+    #[arg(short = 'C', long = "project", global = true, default_value = ".")]
     project: PathBuf,
     /// Configuration file (default: <project>/bfa.toml).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
-    /// Less progress output.
+    /// Print the structured result as JSON.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Short output: summary and next actions only.
+    #[arg(long, global = true)]
+    compact: bool,
+    /// No progress messages on stderr.
     #[arg(short, long, global = true)]
     quiet: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
+#[derive(Args, Clone, Default)]
+struct Sel {
+    /// Session id (default: the latest).
+    #[arg(long)]
+    session: Option<String>,
+    /// Attempt id, e.g. a1 (default: the latest).
+    #[arg(long)]
+    attempt: Option<String>,
+}
+
+#[derive(Args, Clone, Default)]
+struct Mode {
+    /// Native ports only.
+    #[arg(long, conflicts_with_all = ["same", "auto"])]
+    port: bool,
+    /// Same-language changes only.
+    #[arg(long, conflicts_with = "auto")]
+    same: bool,
+    /// Port where eligible, same-language otherwise (default).
+    #[arg(long)]
+    auto: bool,
+}
+
+impl Mode {
+    fn name(&self) -> &'static str {
+        if self.port {
+            "port"
+        } else if self.same {
+            "same"
+        } else {
+            "auto"
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
-    /// Write a commented bfa.toml into the project directory.
-    Init,
-    /// Show the detected toolchain and hardware target.
-    Target,
-    /// List functions the adapter can see, and whether they can go native.
-    Discover,
-    /// Print the behavioral contract the engine would verify against.
-    Contract { function: String },
-    /// Profile the configured workload and estimate what native kernels could buy (Amdahl).
-    Profile {
-        /// Hypothetical kernel speedup used for the estimate column.
-        #[arg(long, default_value_t = 4.0)]
-        assume: f64,
-    },
-    /// Search, verify and benchmark native kernels; emit a drop-in module and a report.
-    Optimize {
-        /// Only these functions (module.function); default: [[kernel]] entries or profile-selected.
-        #[arg(short, long = "kernel")]
-        kernels: Vec<String>,
-        /// Discard cached builds and outputs first.
+    /// Describe the project, configuration and sessions.
+    Inspect,
+    /// Check git, Python, compilers, state directory, config and AI credentials.
+    Doctor,
+    /// Supported languages and strategies.
+    Languages,
+    /// Write a starter bfa.toml.
+    Init {
         #[arg(long)]
-        fresh: bool,
+        force: bool,
     },
-    /// Verify and benchmark one hand-written candidate (.c, .s, .ll) for a function.
+    /// Freeze a snapshot, run workloads cleanly, profile, rank, capture calls.
+    Scan {
+        /// Skip call capture (faster; replay evidence will be missing).
+        #[arg(long)]
+        quick: bool,
+        /// Rank every profiled function, not only those above min_share.
+        #[arg(long)]
+        whole: bool,
+        /// Custom profiler command (JSON protocol on stdin/stdout).
+        #[arg(long)]
+        profile_command: Option<String>,
+        /// Maximum number of targets.
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+    },
+    /// Show a session, a focus function or an attempt's evidence.
+    Context {
+        #[arg(long)]
+        session: Option<String>,
+        /// module.function or file.py::function
+        #[arg(long)]
+        focus: Option<String>,
+        #[arg(long)]
+        attempt: Option<String>,
+        #[arg(long)]
+        details: bool,
+    },
+    /// Rank strategies for the hot functions.
+    Plan {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        focus: Vec<String>,
+        #[command(flatten)]
+        mode: Mode,
+    },
+    /// Create a workspace and brief for editing the focus functions.
+    Prepare {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, required = true)]
+        focus: Vec<String>,
+        /// Scaffold a native port (bfa_native/ with a seed kernel).
+        #[arg(long)]
+        port: bool,
+    },
+    /// Verify an attempt's patch and conclude verified / rejected / inconclusive.
     Verify {
-        function: String,
-        candidate: PathBuf,
-        /// Compiler flags for the candidate (use --flags="-O3 -march=native").
-        #[arg(long, default_value = "-O2", allow_hyphen_values = true)]
-        flags: String,
+        #[command(flatten)]
+        sel: Sel,
+        /// Timing rounds (default from [proof]).
+        #[arg(long)]
+        runs: Option<usize>,
     },
-    /// Print the last optimize report.
+    /// Optimize automatically; every attempt is verified.
+    Go {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        focus: Vec<String>,
+        /// Extra functions a same-language edit may change.
+        #[arg(long)]
+        also: Vec<String>,
+        #[command(flatten)]
+        mode: Mode,
+        /// One attempt per kernel instead of one bundle.
+        #[arg(long)]
+        separate: bool,
+        /// Skip the built-in same-language recipes.
+        #[arg(long)]
+        no_recipes: bool,
+        /// Number of top targets (default 3).
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        /// External agent: gets BRIEF.md on stdin and edits the workspace (its cwd).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Feedback rounds for model or agent edits (1-4).
+        #[arg(long, default_value_t = 1)]
+        rounds: usize,
+        #[arg(long)]
+        runs: Option<usize>,
+    },
+    /// Attempts of a session and their verdicts.
+    Status {
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// All sessions of this project.
+    History,
+    /// Show an attempt's patch.
+    Diff {
+        #[command(flatten)]
+        sel: Sel,
+    },
+    /// Write Markdown, JSON and HTML reports for an attempt.
     Report {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        sel: Sel,
     },
-    /// Amdahl's law: whole-program speedup from optimizing a fraction of the runtime.
-    Amdahl {
+    /// Install a verified attempt into the project.
+    Apply {
+        #[command(flatten)]
+        sel: Sel,
         #[arg(long)]
-        fraction: f64,
+        no_build: bool,
         #[arg(long)]
-        speedup: f64,
+        force: bool,
     },
-    /// Mode A: tune build/runtime settings for any project ([tune] section).
+    /// Restore the files an applied attempt changed.
+    Undo {
+        #[command(flatten)]
+        sel: Sel,
+        #[arg(long)]
+        force: bool,
+    },
+    /// The behavioural contract a native kernel must satisfy.
+    Contract {
+        function: String,
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Build-flag tuning for compiled projects ([tune] in bfa.toml).
     Tune,
-}
-
-fn load(cli: &Cli) -> Result<(PathBuf, Config)> {
-    let root = cli.project.canonicalize().with_context(|| format!("project directory {}", cli.project.display()))?;
-    let path = cli.config.clone().unwrap_or_else(|| root.join("bfa.toml"));
-    let cfg = if path.exists() {
-        Config::load(&path)?
-    } else if cli.config.is_some() {
-        bail!("{} does not exist", path.display());
-    } else {
-        eprintln!("note: no bfa.toml in {}; using defaults (run `bfa init`)", root.display());
-        Config::default()
-    };
-    Ok((root, cfg))
-}
-
-fn open(cli: &Cli) -> Result<Engine> {
-    let (root, cfg) = load(cli)?;
-    let mut e = Engine::open(&root, cfg)?;
-    e.verbose = !cli.quiet;
-    Ok(e)
+    /// Serve every command as an MCP tool over stdio.
+    Mcp,
 }
 
 fn main() {
     let cli = Cli::parse();
-    if let Err(e) = run(&cli) {
-        eprintln!("error: {e:#}");
-        std::process::exit(1);
+    match run(&cli) {
+        Ok(r) => {
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+            } else {
+                print!("{}", mcp::text_of(&r, cli.compact));
+            }
+        }
+        Err(e) => {
+            if cli.json {
+                println!("{}", serde_json::json!({"schema": ops::SCHEMA, "outcome": "error", "summary": format!("{e:#}")}));
+            } else {
+                eprintln!("error: {e:#}");
+            }
+            std::process::exit(1);
+        }
     }
 }
 
-fn run(cli: &Cli) -> Result<()> {
+fn run(cli: &Cli) -> Result<Response> {
+    if let Cmd::Mcp = cli.cmd {
+        mcp::serve(&cli.project, cli.config.as_deref(), cli.compact)?;
+        std::process::exit(0);
+    }
+    let quiet = cli.quiet;
+    let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |m: &str| {
+        if !quiet {
+            eprintln!("{m}");
+        }
+    });
+    let cx = Ctx::new(&cli.project, cli.config.as_deref(), log)?;
     match &cli.cmd {
-        Cmd::Init => {
-            let path = cli.project.join("bfa.toml");
-            if path.exists() {
-                bail!("{} already exists", path.display());
-            }
-            std::fs::write(&path, TEMPLATE)?;
-            println!("wrote {}", path.display());
+        Cmd::Inspect => ops::inspect(&cx),
+        Cmd::Doctor => ops::doctor(&cx),
+        Cmd::Languages => Ok(ops::languages()),
+        Cmd::Init { force } => ops::init(&cx, *force),
+        Cmd::Scan { quick, whole, profile_command, limit } => {
+            ops::scan(&cx, &ops::ScanOpts { quick: *quick, whole: *whole, profile_command: profile_command.as_deref().map(shell_words), limit: *limit })
         }
-        Cmd::Target => {
-            let (root, cfg) = load(cli)?;
-            let tc = Toolchain::detect(&cfg.target, &root.join(".bfa").join("probe"))?;
-            println!("{}", tc.describe());
-            println!("target flags: {}", tc.target_flags().join(" "));
-            println!("cache key:    {}", tc.fingerprint());
-        }
-        Cmd::Discover => {
-            let mut e = open(cli)?;
-            let fs = e.discover()?;
-            println!("{:<40} {:<10} {:<9} SIGNATURE / REASON", "FUNCTION", "SUPPORTED", "LOWERING");
-            for f in fs {
-                let sup = f["supported"].as_bool() == Some(true);
-                let low = f["lowerable"].as_bool() == Some(true);
-                let detail = if sup {
-                    let mut s = f["signature"].as_str().unwrap_or("").to_string();
-                    if !low {
-                        s.push_str(&format!("  — {}", f["reason"].as_str().unwrap_or("")));
-                    }
-                    s
-                } else {
-                    f["reason"].as_str().unwrap_or("").to_string()
-                };
-                println!(
-                    "{:<40} {:<10} {:<9} {}",
-                    f["function"].as_str().unwrap_or("?"),
-                    if sup { "yes" } else { "no" },
-                    if !sup { "-" } else if low { "exact" } else { "no" },
-                    detail
-                );
-            }
-        }
-        Cmd::Contract { function } => {
-            let mut e = open(cli)?;
-            let c = e.contract(function)?;
-            println!("{}\n", c.summary());
-            println!("ABI v1 prototype:\n  {};\n", c.c_prototype());
-            for f in &c.facts {
-                let tag = match (&f.provenance, f.guarded, f.precondition) {
-                    (bfa_core::Provenance::Inferred, true, _) => "inferred/guarded".to_string(),
-                    (bfa_core::Provenance::Inferred, _, true) => "inferred/precondition".to_string(),
-                    (p, _, _) => format!("{p:?}").to_lowercase(),
-                };
-                println!("  {:<34} {:<22} {}", f.id, tag, f.text);
-            }
-            if !c.compare.is_exact() {
-                println!("\ncomparison: {:?}", c.compare);
-            }
-        }
-        Cmd::Profile { assume } => {
-            let mut e = open(cli)?;
-            let p = e.profile()?;
-            println!("wall time {:.3}s (under cProfile)\n", p["wall_s"].as_f64().unwrap_or(0.0));
-            println!("{:<44} {:>8} {:>8} {:>10} {:>14}", "FUNCTION", "SELF", "CUM", "CALLS", format!("IF {assume}x"));
-            for f in p["functions"].as_array().cloned().unwrap_or_default().iter().take(25) {
-                let cum = f["cum_frac"].as_f64().unwrap_or(0.0);
-                let overall = overall_speedup(cum, *assume);
-                println!(
-                    "{:<44} {:>7.1}% {:>7.1}% {:>10} {:>8.2}x ({:>3.0}%)",
-                    f["function"].as_str().unwrap_or("?"),
-                    f["self_frac"].as_f64().unwrap_or(0.0) * 100.0,
-                    cum * 100.0,
-                    f["calls"],
-                    overall,
-                    cpu_reduction(overall) * 100.0
-                );
-            }
-            println!("\nThe last column is the whole-program speedup (and CPU-time reduction) if that function alone became {assume}x faster.");
-        }
-        Cmd::Optimize { kernels, fresh } => {
-            let (root, _) = load(cli)?;
-            if *fresh {
-                for d in ["candidates", "out", "pyenv"] {
-                    let _ = std::fs::remove_dir_all(root.join(".bfa").join(d));
-                }
-            }
-            let mut e = open(cli)?;
-            e.log(format!("target: {}", e.tc.describe()));
-            if let Some(ai) = &e.ai {
-                e.log(format!("AI provider: {}", ai.name()));
-            }
-            let r = e.optimize(kernels)?;
-            let (md, js) = report::write(&r, &e.state)?;
-            println!();
-            for k in &r.kernels {
-                let w = k.winner.and_then(|w| k.evaluations.get(w));
-                println!(
-                    "{:<40} {:<10} {:<4} {}",
-                    k.function,
-                    k.status,
-                    w.and_then(|w| w.level).map_or("-".into(), |l| format!("{l:?}")),
-                    w.and_then(|w| w.speedup.as_ref()).map_or(k.reason.clone().unwrap_or_default(), |s| s.describe())
-                );
-            }
-            if let Some((overall, _)) = report::amdahl_estimate(&r) {
-                println!("\nAmdahl estimate for the workload: {overall:.2}x ({:.0}% less CPU)", cpu_reduction(overall) * 100.0);
-            }
-            if let Some((a, b)) = r.end_to_end {
-                println!("measured end to end: {a:.3}s → {b:.3}s ({:.2}x)", a / b);
-            }
-            if let Some(em) = &r.emitted {
-                println!("\ndrop-in module: {}\n  {}", em["module"].as_str().unwrap_or("?"), em["usage"].as_str().unwrap_or(""));
-            }
-            println!("\nreport: {}\n        {}", md.display(), js.display());
-        }
-        Cmd::Verify { function, candidate, flags } => {
-            let mut e = open(cli)?;
-            let path = if candidate.is_absolute() { candidate.clone() } else { std::env::current_dir()?.join(candidate) };
-            let flags: Vec<String> = flags.split_whitespace().map(str::to_string).collect();
-            let ev = e.verify_file(function, &path, flags)?;
-            let mut out = String::new();
-            report::gate_table(&mut out, &ev.gates);
-            println!("{out}");
-            println!("level:   {}", ev.level.map_or("none (does not build)".into(), |l| format!("{l:?} {}", l.name())));
-            if let Some(s) = &ev.speedup {
-                println!("speedup: {}", s.describe());
-            }
-            if let Some(f) = &ev.failure {
-                println!("problem: {f}");
-                std::process::exit(2);
-            }
-        }
-        Cmd::Report { json } => {
-            let root = cli.project.canonicalize()?;
-            let p = root.join(".bfa").join(if *json { "report.json" } else { "report.md" });
-            let text = std::fs::read_to_string(&p).with_context(|| format!("{} (run `bfa optimize` first)", p.display()))?;
-            print!("{text}");
-        }
-        Cmd::Amdahl { fraction, speedup } => {
-            if !(0.0..=1.0).contains(fraction) || *speedup <= 0.0 {
-                bail!("--fraction must be in [0, 1] and --speedup > 0");
-            }
-            let o = overall_speedup(*fraction, *speedup);
-            println!(
-                "{:.0}% of runtime made {speedup}x faster → {o:.2}x overall, {:.0}% less CPU time (ceiling {:.2}x even if infinitely fast)",
-                fraction * 100.0,
-                cpu_reduction(o) * 100.0,
-                1.0 / (1.0 - fraction).max(1e-12)
-            );
-        }
-        Cmd::Tune => {
-            let (root, cfg) = load(cli)?;
-            let t = cfg.tune.clone().context("bfa.toml has no [tune] section")?;
-            let state = root.join(".bfa");
-            let arch = std::env::consts::ARCH;
-            let quiet = cli.quiet;
-            let log = move |m: String| {
-                if !quiet {
-                    eprintln!("{m}");
-                }
-            };
-            let r = tune::tune(&root, &state, &t, &cfg.objective, arch, cfg.verify.seed, &log)?;
-            let md = tune::markdown(&r);
-            std::fs::create_dir_all(&state)?;
-            std::fs::write(state.join("tune.md"), &md)?;
-            std::fs::write(state.join("tune.json"), serde_json::to_string_pretty(&r)?)?;
-            println!("{md}");
-            match r.best {
-                Some(b) => println!(
-                    "best: {} — {}",
-                    r.variants[b].name,
-                    r.variants[b].env.iter().map(|(k, v)| format!("{k}={v:?}")).collect::<Vec<_>>().join(" ")
-                ),
-                None => println!("no variant was both correct and significantly faster; keep the current build"),
-            }
-        }
+        Cmd::Context { session, focus, attempt, details } => ops::context(&cx, session.as_deref(), focus.as_deref(), attempt.as_deref(), *details),
+        Cmd::Plan { session, focus, mode } => ops::plan(&cx, session.as_deref(), focus, mode.name()),
+        Cmd::Prepare { session, focus, port } => ops::prepare(&cx, session.as_deref(), focus, *port),
+        Cmd::Verify { sel, runs } => ops::verify(&cx, sel.session.as_deref(), sel.attempt.as_deref(), *runs),
+        Cmd::Go { session, focus, also, mode, separate, no_recipes, limit, agent, rounds, runs } => go(
+            &cx,
+            session.as_deref(),
+            &GoOpts {
+                mode: mode.name().into(),
+                focus: focus.clone(),
+                also: also.clone(),
+                separate: *separate,
+                no_recipes: *no_recipes,
+                limit: *limit,
+                agent: agent.as_deref().map(shell_words),
+                rounds: *rounds,
+                runs: *runs,
+            },
+        ),
+        Cmd::Status { session } => ops::status(&cx, session.as_deref()),
+        Cmd::History => ops::history(&cx),
+        Cmd::Diff { sel } => ops::diff(&cx, sel.session.as_deref(), sel.attempt.as_deref()),
+        Cmd::Report { sel } => ops::report(&cx, sel.session.as_deref(), sel.attempt.as_deref()),
+        Cmd::Apply { sel, no_build, force } => ops::apply(&cx, sel.session.as_deref(), sel.attempt.as_deref(), !no_build, *force),
+        Cmd::Undo { sel, force } => ops::undo(&cx, sel.session.as_deref(), sel.attempt.as_deref(), *force),
+        Cmd::Contract { function, session } => ops::contract(&cx, session.as_deref(), function),
+        Cmd::Tune => ops::tune(&cx),
+        Cmd::Mcp => unreachable!(),
     }
-    Ok(())
 }
-
