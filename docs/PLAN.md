@@ -68,7 +68,7 @@ change, native or not, is a reviewable patch judged by the same rules:
 | the gate ladder decides | a pure `conclude` over checks, planted bugs and timings (rejected → slower/lacking → thin evidence → verified); levels are reported alongside | a single, testable rule set; "the tests could not tell" is no longer silently a pass |
 | speedup per kernel through the call boundary | whole-workload timing against `max(control noise, min_gain)`, auto-extended when close; peak memory | the claim is about the program, not a microbenchmark |
 | a drop-in `bfa_native.py` with pre-built libraries | `bfa_native/` as source (kernels, generated glue and header, manifest, build script) + an import hook; regenerated and compared at verify time | reviewable and rebuildable on the target machine; nothing opaque is committed |
-| CLI only | CLI with `--json` results carrying next actions, and an MCP server with the same tools | agents can drive the whole loop safely; only `apply`/`undo` touch the project |
+| CLI only | CLI with `--json` results carrying next actions; an MCP server with the same tools, bound to one project; a Claude Code plugin (manifest, marketplace, `.mcp.json`, four skills) | Claude drives the whole loop and is itself the editor; only `apply`/`undo` touch the project |
 
 Improvements over fast-anything that came with it:
 

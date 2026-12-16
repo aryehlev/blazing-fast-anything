@@ -19,6 +19,11 @@ port**: it moves a hot function into a C kernel. The kernel is found by
 search, checked against a behavioural contract, packaged as reviewable
 source in `bfa_native/` and verified like any other patch.
 
+Like fast-anything, BFA is meant to be driven from **Claude Code**: it ships
+as a plugin with an MCP server and skills (see
+[Use it in Claude Code](#use-it-in-claude-code)). The same commands work from
+a terminal.
+
 ```
 $ bfa -C examples/python-kernels scan
   function                                  self   total est. max    replay  native
@@ -41,7 +46,52 @@ max" is the Amdahl limit derived from the profiler's share; deterministic
 profiling distorts shares, so a rewrite can beat it, as the dedupe example
 does.)
 
-## Workflow
+## Use it in Claude Code
+
+Install the binary, then the plugin:
+
+```sh
+cargo install --path crates/bfa-cli      # puts `bfa` on PATH (the Python adapter is built in)
+```
+
+```
+/plugin install bfa --marketplace aryehlev/blazing-fast-anything
+```
+
+On Claude Code older than 2.1.275, use two steps instead:
+`/plugin marketplace add aryehlev/blazing-fast-anything`, then
+`/plugin install bfa@blazing-fast-anything`. Then ask in your project, for
+example: *"Find what makes `python3 report.py` slow and make it faster."*
+
+The plugin adds the `bfa` MCP server (17 tools, `bfa_inspect` …
+`bfa_contract`) and four skills that teach Claude the loop:
+
+| Skill | Used when |
+|---|---|
+| `bfa:profile` | finding the bottleneck: inspect, scan, read the targets and context, plan |
+| `bfa:optimize` | a same-language fix: built-in recipes via `bfa_go`, or `bfa_prepare` → Claude edits the workspace → `bfa_verify` → revise on rejection |
+| `bfa:port` | a native kernel: contract, lab search via `bfa_go`, or a hand-written `kernel.c` |
+| `bfa:verify` | judging, explaining, applying or undoing an attempt |
+
+Claude is the editor. It edits the workspace that `bfa_prepare` returns with
+its own file tools, under your normal Claude Code permissions. The MCP
+server:
+
+* is bound to the project Claude Code starts it in, and no tool takes
+  another path;
+* never launches another program as an editor;
+* reports progress on long calls;
+* changes your files only through `bfa_apply` and `bfa_undo`, which are
+  marked destructive. The skills call them only when you ask.
+
+Without the plugin:
+
+* `claude mcp add bfa -- bfa mcp` gives the tools without the skills.
+* `bfa mcp --print-config json` prints an `.mcp.json` entry pinned to this
+  binary and project. `--print-config toml` prints an `mcp_servers` entry
+  for clients that use TOML.
+
+## From a terminal
 
 ```sh
 cargo build --release && export PATH="$PWD/target/release:$PATH"
@@ -62,8 +112,13 @@ Or work by hand, or with any coding agent:
 bfa prepare --focus catalog.unique_tags        # a workspace + BRIEF.md
 $EDITOR ~/.bfa/v1/<project>/sessions/<id>/attempts/a1/workspace/catalog.py
 bfa verify                                      # rejected / inconclusive / verified, with reasons
-bfa go --same --agent "my-agent --flags" --rounds 3   # BRIEF.md on stdin, feedback between rounds
+bfa go --same --agent claude --rounds 3        # or codex, or any command: BRIEF.md on stdin, feedback between rounds
 ```
+
+`--agent claude` runs `claude -p` in the attempt's workspace, with its file
+tools limited to Read, Edit, Write, Glob and Grep. `--agent codex` runs
+`codex exec --sandbox workspace-write`. Any other value is run as a command.
+The agent needs its own login, and it sends the brief to its provider.
 
 `--json` turns every command into one structured result. Each result
 carries `schema`, `action`, `outcome`, `summary`, `session`, `attempt`,
@@ -87,22 +142,10 @@ equivalent command line.
 | `undo [--force]` | restore what `apply` changed (refuses if you edited those files since) | **project files** |
 | `contract F` | the behavioural contract a native kernel must meet | nothing |
 | `tune` | build-flag search for any project with build/test/bench commands (see `examples/c-tune`) | nothing (works in a copy) |
-| `mcp` | MCP server over stdio | — |
+| `mcp [--print-config json\|toml]` | MCP server over stdio, bound to the project; or print a client configuration | — |
 
 State lives under `$BFA_HOME` (default `~/.bfa`), never in your project. A
 writer lock serialises commands that change state; reads never wait.
-
-### Use from Claude Code or another MCP client
-
-```json
-{ "mcpServers": { "bfa": { "command": "bfa", "args": ["mcp"] } } }
-```
-
-(or `claude mcp add bfa -- bfa mcp`). The server exposes 17 tools
-(`bfa_inspect` … `bfa_contract`) that mirror the commands. Every tool takes
-an optional `project` path and returns `structuredContent`. Tool annotations
-mark which tools are read-only and which (`bfa_apply`, `bfa_undo`) change your
-files.
 
 ## Strategies
 
@@ -291,7 +334,12 @@ Briefs and prompts never contain the held-out calls.
 * the pure verdict function and its rule order;
 * planted bugs (boundary, constant, off-by-one, arithmetic, logic and drop
   mutants, round-robin and seeded);
-* a CLI and MCP server whose structured results carry next actions.
+* a CLI and MCP server whose structured results carry next actions, with
+  the server bound to one project and never launching a second editor;
+* packaging as a Claude Code plugin: manifest, marketplace, `.mcp.json` and
+  skills for profiling, same-language optimization, porting and
+  verification;
+* `--agent claude` and `--agent codex` presets.
 
 **Added or changed by BFA:**
 
@@ -326,6 +374,9 @@ crates/bfa-cli      the `bfa` binary and end-to-end tests
 adapters/python     Python adapter: profiling, capture, replay, planted bugs, recipes, lowering, glue, port runtime
 examples/           python-kernels (port), python-dedupe (same-language), c-tune (build flags)
 docs/               PLAN.md, ADAPTER_PROTOCOL.md, CONTRACTS.md
+.claude-plugin/     Claude Code plugin manifest and marketplace
+skills/             the plugin's skills: profile, optimize, port, verify
+.mcp.json           starts `bfa mcp` for the plugin (and for Claude Code opened in this repo)
 ```
 
 ## Testing
@@ -345,4 +396,8 @@ with its own `BFA_HOME`:
   is rejected, and its second edit, made after the feedback, is verified;
 * a kernel that reads one element past the end is rejected by the guard-page
   harness, and the rejected attempt cannot be applied;
-* the MCP server lists its tools and answers calls.
+* the MCP server lists its tools (none takes a project path or an agent),
+  answers calls, sends increasing progress notifications on a long call,
+  honours `compact`, and prints a client configuration;
+* the plugin manifest, marketplace and `.mcp.json` agree, and every tool a
+  skill names exists.

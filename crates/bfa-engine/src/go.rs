@@ -42,6 +42,18 @@ pub struct GoOpts {
     pub runs: Option<usize>,
 }
 
+/// The argv for `--agent`. `claude` and `codex` are presets that run those
+/// CLIs non-interactively with file tools limited to the workspace (the
+/// agent's working directory); anything else is split like a shell command.
+pub fn agent_command(spec: &str) -> Vec<String> {
+    let v: Vec<&str> = match spec.trim() {
+        "claude" => vec!["claude", "-p", "--allowedTools", "Read,Edit,Write,Glob,Grep"],
+        "codex" => vec!["codex", "exec", "--sandbox", "workspace-write", "-"],
+        other => return crate::adapter::shell_words(other),
+    };
+    v.into_iter().map(str::to_string).collect()
+}
+
 const EDIT_SYSTEM: &str = "You are a performance engineer making one Python function faster without changing its behaviour. \
 Behaviour includes return values, the type of any exception raised, changes made to mutable arguments, and output. \
 The function will be verified by replaying real calls (some hidden from you), generated variants of them, the project's tests, \
@@ -322,7 +334,6 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
         r.act("Install it into the project", "project", "bfa_apply", json!({"session": run.s.id, "attempt": a.id}));
     } else if let Some(f) = focus.first() {
         r.act("Prepare a workspace to edit by hand", "write", "bfa_prepare", json!({"session": run.s.id, "focus": f}));
-        r.act("Try with an external agent", "runs", "bfa_go", json!({"session": run.s.id, "focus": [f], "same": true, "agent": "PROGRAM"}));
     }
     r.data = json!({
         "attempts": run.results.iter().map(|(a, e)| json!({"id": a.id, "strategy": a.strategy, "focus": a.focus, "decision": e.conclusion.decision, "level": e.conclusion.level, "timings": e.timings})).collect::<Vec<_>>(),
@@ -333,6 +344,13 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn agent_presets() {
+        assert_eq!(super::agent_command("claude")[..2], ["claude", "-p"]);
+        assert_eq!(super::agent_command("codex").last().unwrap(), "-");
+        assert_eq!(super::agent_command("python3 agent.py --x 'a b'"), ["python3", "agent.py", "--x", "a b"]);
+    }
+
     #[test]
     fn extracts_python_blocks() {
         assert_eq!(super::extract_python("x\n```python\ndef f():\n    return 1\n```\n").unwrap(), "def f():\n    return 1\n");

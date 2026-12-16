@@ -1,0 +1,16 @@
+{
+  "name": "bfa",
+  "version": "0.1.0",
+  "description": "Profile a real workload, try same-language fixes and verified native ports of the hot functions, and keep only patches that are behaviour-preserving and measurably faster.",
+  "author": {
+    "name": "aryehlev"
+  },
+  "repository": "https://github.com/aryehlev/blazing-fast-anything",
+  "keywords": [
+    "profiling",
+    "optimization",
+    "benchmark",
+    "verification",
+    "mcp"
+  ]
+}

@@ -268,38 +268,93 @@ fn mcp_server_lists_tools_and_answers_calls() {
     if !prerequisites() {
         return;
     }
+    let _serial = timing();
     let p = Project::new("python-dedupe", "mcp");
     let mut child = p.command().arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut call = |id: u64, method: &str, params: J| -> J {
+    // Returns the response and the notifications that arrived before it.
+    let mut call = |id: u64, method: &str, params: J| -> (J, Vec<J>) {
         writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
         stdin.flush().unwrap();
-        let v: J = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        assert_eq!(v["id"], id, "{v}");
-        v
+        let mut notes = vec![];
+        loop {
+            let v: J = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            if v.get("id").is_none() {
+                notes.push(v);
+                continue;
+            }
+            assert_eq!(v["id"], id, "{v}");
+            return (v, notes);
+        }
     };
 
-    let init = call(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}}));
+    let (init, _) = call(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}}));
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
 
-    let list = call(2, "tools/list", json!({}));
-    let tools: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let (list, _) = call(2, "tools/list", json!({}));
+    let all = list["result"]["tools"].as_array().unwrap();
+    let tools: Vec<&str> = all.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for t in ["bfa_inspect", "bfa_scan", "bfa_go", "bfa_prepare", "bfa_verify", "bfa_diff", "bfa_apply", "bfa_undo"] {
         assert!(tools.contains(&t), "missing {t}: {tools:?}");
     }
-    let apply = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "bfa_apply").unwrap();
+    for t in all {
+        let props = &t["inputSchema"]["properties"];
+        // Bound to one project; never launches a second editor.
+        assert!(props.get("project").is_none() && props.get("agent").is_none(), "{t}");
+        assert!(props.get("compact").is_some(), "{t}");
+    }
+    let apply = all.iter().find(|t| t["name"] == "bfa_apply").unwrap();
     assert_eq!(apply["annotations"]["destructiveHint"], true);
 
-    let r = call(3, "tools/call", json!({"name": "bfa_inspect", "arguments": {}}));
+    let (r, _) = call(3, "tools/call", json!({"name": "bfa_inspect", "arguments": {}}));
     let sc = &r["result"]["structuredContent"];
     assert_eq!(sc["action"], "inspect", "{r}");
     assert_eq!(sc["outcome"], "ready", "{r}");
     assert!(sc["actions"].as_array().is_some_and(|a| !a.is_empty()), "{r}");
 
-    let bad = call(4, "tools/call", json!({"name": "bfa_nope", "arguments": {}}));
+    // A long call with a progress token reports progress before its result.
+    let (r, notes) = call(4, "tools/call", json!({"name": "bfa_scan", "arguments": {"quick": true, "compact": true}, "_meta": {"progressToken": "scan-1"}}));
+    assert_eq!(r["result"]["structuredContent"]["outcome"], "measured", "{r}");
+    assert!(r["result"]["structuredContent"]["data"].get("text").is_none(), "compact drops the text: {r}");
+    let progress: Vec<&J> = notes.iter().filter(|n| n["method"] == "notifications/progress").collect();
+    assert!(!progress.is_empty(), "no progress notifications: {notes:?}");
+    assert!(progress.iter().all(|n| n["params"]["progressToken"] == "scan-1"));
+    let steps: Vec<u64> = progress.iter().map(|n| n["params"]["progress"].as_u64().unwrap()).collect();
+    assert!(steps.windows(2).all(|w| w[0] < w[1]), "progress must increase: {steps:?}");
+
+    let (bad, _) = call(5, "tools/call", json!({"name": "bfa_nope", "arguments": {}}));
     assert!(bad.get("error").is_some() || bad["result"]["isError"] == true, "{bad}");
 
     drop(stdin);
     assert!(child.wait().unwrap().success());
+
+    // A client configuration pinned to this binary and project.
+    let out = p.command().args(["mcp", "--print-config", "json"]).output().unwrap();
+    let cfg: J = serde_json::from_slice(&out.stdout).unwrap();
+    let server = &cfg["mcpServers"]["bfa"];
+    assert!(Path::new(server["command"].as_str().unwrap()).is_absolute(), "{cfg}");
+    let args: Vec<&str> = server["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+    assert_eq!(args, ["-C", p.dir.canonicalize().unwrap().to_str().unwrap(), "mcp"]);
+}
+
+#[test]
+fn plugin_manifest_lists_skills_and_server() {
+    let root = repo();
+    let plugin: J = serde_json::from_str(&std::fs::read_to_string(root.join(".claude-plugin/plugin.json")).unwrap()).unwrap();
+    let market: J = serde_json::from_str(&std::fs::read_to_string(root.join(".claude-plugin/marketplace.json")).unwrap()).unwrap();
+    let mcp: J = serde_json::from_str(&std::fs::read_to_string(root.join(".mcp.json")).unwrap()).unwrap();
+    assert_eq!(plugin["name"], "bfa");
+    assert_eq!(plugin["version"], env!("CARGO_PKG_VERSION"), "plugin.json version follows the crate version");
+    assert_eq!(market["plugins"][0]["name"], plugin["name"]);
+    assert_eq!(mcp["mcpServers"]["bfa"]["args"], json!(["mcp"]));
+    for skill in ["profile", "optimize", "port", "verify"] {
+        let text = std::fs::read_to_string(root.join("skills").join(skill).join("SKILL.md")).unwrap();
+        assert!(text.starts_with(&format!("---\nname: {skill}\ndescription: ")), "{skill}: bad front matter");
+        // Every tool a skill names exists.
+        let names = text.split('`').skip(1).step_by(2).filter(|w| w.starts_with("bfa_") && w.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+        for word in names.filter(|w| *w != "bfa_native") {
+            assert!(bfa_engine::mcp::tools().iter().any(|t| t.0 == word), "{skill} names unknown tool {word}");
+        }
+    }
 }

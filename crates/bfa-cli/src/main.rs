@@ -167,6 +167,7 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         limit: usize,
         /// External agent: gets BRIEF.md on stdin and edits the workspace (its cwd).
+        /// `claude` and `codex` run those CLIs with file tools limited to the workspace.
         #[arg(long)]
         agent: Option<String>,
         /// Feedback rounds for model or agent edits (1-4).
@@ -216,8 +217,12 @@ enum Cmd {
     },
     /// Build-flag tuning for compiled projects ([tune] in bfa.toml).
     Tune,
-    /// Serve every command as an MCP tool over stdio.
-    Mcp,
+    /// Serve every command as an MCP tool over stdio, bound to this project.
+    Mcp {
+        /// Print a client configuration (json: mcpServers, toml: mcp_servers) instead of serving.
+        #[arg(long, value_parser = ["json", "toml"])]
+        print_config: Option<String>,
+    },
 }
 
 fn main() {
@@ -242,7 +247,11 @@ fn main() {
 }
 
 fn run(cli: &Cli) -> Result<Response> {
-    if let Cmd::Mcp = cli.cmd {
+    if let Cmd::Mcp { print_config } = &cli.cmd {
+        if let Some(f) = print_config {
+            print!("{}", mcp::config_snippet(&cli.project, cli.config.as_deref(), f)?);
+            std::process::exit(0);
+        }
         mcp::serve(&cli.project, cli.config.as_deref(), cli.compact)?;
         std::process::exit(0);
     }
@@ -275,7 +284,7 @@ fn run(cli: &Cli) -> Result<Response> {
                 separate: *separate,
                 no_recipes: *no_recipes,
                 limit: *limit,
-                agent: agent.as_deref().map(shell_words),
+                agent: agent.as_deref().map(bfa_engine::go::agent_command),
                 rounds: *rounds,
                 runs: *runs,
             },
@@ -288,6 +297,6 @@ fn run(cli: &Cli) -> Result<Response> {
         Cmd::Undo { sel, force } => ops::undo(&cx, sel.session.as_deref(), sel.attempt.as_deref(), *force),
         Cmd::Contract { function, session } => ops::contract(&cx, session.as_deref(), function),
         Cmd::Tune => ops::tune(&cx),
-        Cmd::Mcp => unreachable!(),
+        Cmd::Mcp { .. } => unreachable!(),
     }
 }

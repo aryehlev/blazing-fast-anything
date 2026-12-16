@@ -1,0 +1,14 @@
+{
+  "name": "blazing-fast-anything",
+  "description": "BlazinglyFastAnything: measured, verified performance work for Claude Code.",
+  "owner": {
+    "name": "aryehlev"
+  },
+  "plugins": [
+    {
+      "name": "bfa",
+      "source": "./",
+      "description": "Profile a real workload, try same-language fixes and verified native ports of the hot functions, and keep only patches that are behaviour-preserving and measurably faster."
+    }
+  ]
+}

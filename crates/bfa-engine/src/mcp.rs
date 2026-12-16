@@ -2,14 +2,23 @@
 //!
 //! Every tool maps to one command in [`crate::ops`] and returns the same
 //! structured [`Response`](crate::ops::Response) as `bfa <command> --json`,
-//! both as `structuredContent` and as text. Progress goes to stderr.
+//! both as `structuredContent` and as text.
+//!
+//! The server is bound to the project it was started in for its whole life:
+//! no tool takes a project path, so a client cannot point it at another
+//! directory's `bfa.toml` (whose workloads would run). It never launches an
+//! external editor either: in an agent client the agent itself edits the
+//! workspace `bfa_prepare` returns. Progress goes to stderr, and also as
+//! `notifications/progress` when the call carries a progress token.
 
 use crate::go::{go, GoOpts};
 use crate::ops::{self, Ctx, Response};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value as J};
 use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -30,39 +39,42 @@ fn list(desc: &str) -> J {
 pub fn tools() -> Vec<(&'static str, &'static str, bool, J)> {
     let session = s("Session id (default: the latest)");
     let attempt = s("Attempt id such as a1 (default: the latest)");
-    let project = s("Project root (default: the server's project)");
-    vec![
-        ("bfa_inspect", "Describe the project, its bfa.toml, workloads and sessions. Changes nothing.", true, json!({"project": project})),
-        ("bfa_doctor", "Check git, Python, the C toolchain, state directory, config and AI credentials.", true, json!({"project": project})),
+    let mut v = vec![
+        ("bfa_inspect", "Describe the project, its bfa.toml, workloads and sessions. Changes nothing.", true, json!({})),
+        ("bfa_doctor", "Check git, Python, the C toolchain, state directory, config and AI credentials.", true, json!({})),
         ("bfa_languages", "List supported languages and strategies.", true, json!({})),
-        ("bfa_init", "Write a starter bfa.toml in the project (refuses to overwrite unless force).", false, json!({"project": project, "force": b("Overwrite an existing bfa.toml")})),
+        ("bfa_init", "Write a starter bfa.toml in the project (refuses to overwrite unless force).", false, json!({"force": b("Overwrite an existing bfa.toml")})),
         ("bfa_scan", "Freeze a snapshot of the project, run every workload cleanly, profile, rank hot functions and capture real calls for replay. Starts a session.", false,
-            json!({"project": project, "quick": b("Skip call capture (faster, thinner evidence)"), "whole": b("Rank every profiled function, not only those above min_share"),
+            json!({"quick": b("Skip call capture (faster, thinner evidence)"), "whole": b("Rank every profiled function, not only those above min_share"),
                    "profile_command": list("argv of a custom profiler (reads {version, workload} on stdin, prints {functions: [...]})"), "limit": n("Maximum targets (default 8)")})),
         ("bfa_context", "Show a session: baselines, ranked targets with estimated limits, a focus function's source and captured calls, or an attempt's evidence.", true,
-            json!({"project": project, "session": session, "focus": s("module.function or file.py::function"), "attempt": attempt, "details": b("Full check details and source")})),
+            json!({"session": session, "focus": s("module.function or file.py::function"), "attempt": attempt, "details": b("Full check details and source")})),
         ("bfa_plan", "Rank strategies (native port, same-language) for the hot functions.", true,
-            json!({"project": project, "session": session, "focus": list("Limit to these functions"), "port": b("Native ports only"), "same": b("Same-language only")})),
-        ("bfa_prepare", "Create an attempt workspace and BRIEF.md for a hand (or agent) edit of the focus functions; with port, scaffold bfa_native/ with a seed kernel.", false,
-            json!({"project": project, "session": session, "focus": list("Functions the attempt may change"), "port": b("Scaffold a native port")})),
+            json!({"session": session, "focus": list("Limit to these functions"), "port": b("Native ports only"), "same": b("Same-language only")})),
+        ("bfa_prepare", "Create an attempt workspace and BRIEF.md for your own edit of the focus functions; with port, scaffold bfa_native/ with a seed kernel. Edit only inside the returned workspace, then call bfa_verify.", false,
+            json!({"session": session, "focus": list("Functions the attempt may change"), "port": b("Scaffold a native port")})),
         ("bfa_verify", "Verify an attempt's patch in fresh original/control/trial checkouts and conclude verified / rejected / inconclusive.", false,
-            json!({"project": project, "session": session, "attempt": attempt, "runs": n("Timing rounds (default from [proof])")})),
-        ("bfa_go", "Optimize automatically: native port (lab search + packaging), same-language recipes, the configured model, or an external agent; every attempt is verified.", false,
-            json!({"project": project, "session": session, "focus": list("Functions to work on (default: top targets)"), "also": list("Extra functions same-language edits may touch"),
+            json!({"session": session, "attempt": attempt, "runs": n("Timing rounds (default from [proof])")})),
+        ("bfa_go", "Optimize automatically: native port (lab search + packaging), same-language recipes, or the model configured in bfa.toml; every attempt is verified. For your own edit, use bfa_prepare instead.", false,
+            json!({"session": session, "focus": list("Functions to work on (default: top targets)"), "also": list("Extra functions same-language edits may touch"),
                    "port": b("Native ports only"), "same": b("Same-language only"), "auto": b("Port where eligible, else same-language (default)"),
                    "separate": b("One attempt per kernel instead of a bundle"), "no_recipes": b("Skip the built-in same-language recipes"), "limit": n("Number of top targets (default 3)"),
-                   "agent": s("External agent command: gets BRIEF.md on stdin, runs in the workspace"), "rounds": n("Feedback rounds for model/agent edits (1-4)"), "runs": n("Timing rounds")})),
-        ("bfa_status", "Attempts of a session and their verdicts.", true, json!({"project": project, "session": session})),
-        ("bfa_history", "All sessions of the project.", true, json!({"project": project})),
-        ("bfa_diff", "Show an attempt's patch (draftChanged when the workspace has unverified edits).", true, json!({"project": project, "session": session, "attempt": attempt})),
-        ("bfa_report", "Write Markdown, JSON and HTML reports for an attempt's latest verification.", true, json!({"project": project, "session": session, "attempt": attempt})),
+                   "rounds": n("Feedback rounds for edits by the configured model (1-4)"), "runs": n("Timing rounds")})),
+        ("bfa_status", "Attempts of a session and their verdicts.", true, json!({"session": session})),
+        ("bfa_history", "All sessions of the project.", true, json!({})),
+        ("bfa_diff", "Show an attempt's patch (draftChanged when the workspace has unverified edits).", true, json!({"session": session, "attempt": attempt})),
+        ("bfa_report", "Write Markdown, JSON and HTML reports for an attempt's latest verification.", true, json!({"session": session, "attempt": attempt})),
         ("bfa_apply", "Install a verified attempt into the project (checks the files still match the snapshot; keeps backups; builds native kernels).", false,
-            json!({"project": project, "session": session, "attempt": attempt, "no_build": b("Do not run bfa_native/build.py"), "force": b("Install even if not verified")})),
+            json!({"session": session, "attempt": attempt, "no_build": b("Do not run bfa_native/build.py"), "force": b("Install even if not verified")})),
         ("bfa_undo", "Restore the files an applied attempt changed (refuses if they were edited since, unless force).", false,
-            json!({"project": project, "session": session, "attempt": attempt, "force": b("Overwrite later edits")})),
+            json!({"session": session, "attempt": attempt, "force": b("Overwrite later edits")})),
         ("bfa_contract", "Show the behavioural contract a native kernel for a function must satisfy.", true,
-            json!({"project": project, "session": session, "function": s("module.function")})),
-    ]
+            json!({"session": session, "function": s("module.function")})),
+    ];
+    for (_, _, _, props) in v.iter_mut() {
+        props["compact"] = b("Shorter result: summary, key data and next actions");
+    }
+    v
 }
 
 fn opt<'a>(a: &'a J, k: &str) -> Option<&'a str> {
@@ -131,7 +143,7 @@ pub fn dispatch(cx: &Ctx, tool: &str, a: &J) -> Result<Response> {
                 separate: flag(a, "separate"),
                 no_recipes: flag(a, "no_recipes"),
                 limit: num(a, "limit").unwrap_or(0),
-                agent: opt(a, "agent").map(crate::adapter::shell_words),
+                agent: None,
                 rounds: num(a, "rounds").unwrap_or(1),
                 runs: num(a, "runs"),
             },
@@ -180,10 +192,37 @@ fn tool_result(r: Result<Response>, compact: bool) -> J {
     }
 }
 
+/// A client configuration that starts this binary for `root` (`json`:
+/// `mcpServers`, as Claude Code's `.mcp.json`; `toml`: `mcp_servers`).
+pub fn config_snippet(root: &Path, config: Option<&Path>, format: &str) -> Result<String> {
+    let exe = std::env::current_exe()?;
+    let root = root.canonicalize()?;
+    let mut args = vec!["-C".to_string(), root.display().to_string()];
+    if let Some(c) = config {
+        let c = if c.is_absolute() { c.to_path_buf() } else { root.join(c) };
+        args.extend(["--config".to_string(), c.display().to_string()]);
+    }
+    args.push("mcp".into());
+    let q = |x: &str| serde_json::to_string(x).unwrap_or_default();
+    Ok(match format {
+        "json" => serde_json::to_string_pretty(&json!({"mcpServers": {"bfa": {"command": exe, "args": args}}}))? + "\n",
+        "toml" => {
+            format!("[mcp_servers.bfa]\ncommand = {}\nargs = [{}]\n", q(&exe.display().to_string()), args.iter().map(|x| q(x)).collect::<Vec<_>>().join(", "))
+        }
+        other => return Err(anyhow!("unknown config format {other} (json or toml)")),
+    })
+}
+
 pub fn serve(root: &Path, config: Option<&Path>, compact: bool) -> Result<()> {
+    let root = root.canonicalize()?;
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let send = |out: &Mutex<std::io::Stdout>, v: &J| -> std::io::Result<()> {
+        let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+        writeln!(o, "{v}")?;
+        o.flush()
+    };
+    let stderr_log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|m: &str| eprintln!("{m}"));
     let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
-    let log: std::sync::Arc<dyn Fn(&str) + Send + Sync> = std::sync::Arc::new(|m: &str| eprintln!("{m}"));
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -192,8 +231,7 @@ pub fn serve(root: &Path, config: Option<&Path>, compact: bool) -> Result<()> {
         let req: J = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(e) => {
-                writeln!(stdout, "{}", json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {e}")}}))?;
-                stdout.flush()?;
+                send(&out, &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {e}")}}))?;
                 continue;
             }
         };
@@ -208,7 +246,7 @@ pub fn serve(root: &Path, config: Option<&Path>, compact: bool) -> Result<()> {
                     "protocolVersion": v,
                     "capabilities": {"tools": {"listChanged": false}},
                     "serverInfo": {"name": "bfa", "title": "BlazinglyFastAnything", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "Start with bfa_inspect, then bfa_scan. bfa_go optimizes automatically; or bfa_prepare a workspace, edit it, and bfa_verify. Only bfa_apply and bfa_undo change the user's files. Follow each result's `actions`."
+                    "instructions": "Start with bfa_inspect, then bfa_scan (it runs the project's workloads). bfa_go tries the built-in strategies; for your own change, bfa_prepare a workspace, edit only inside it, then bfa_verify. Only bfa_apply and bfa_undo change the user's files: call them only when the user asked for that. Follow each result's `actions`."
                 }))
             }
             "notifications/initialized" | "notifications/cancelled" => continue,
@@ -225,9 +263,25 @@ pub fn serve(root: &Path, config: Option<&Path>, compact: bool) -> Result<()> {
                 if !tools().iter().any(|t| t.0 == name) {
                     Err((-32602, format!("unknown tool {name}")))
                 } else {
-                    let proj = opt(&args, "project").map(PathBuf::from).unwrap_or_else(|| root.to_path_buf());
-                    let r = Ctx::new(&proj, config, log.clone()).and_then(|cx| dispatch(&cx, &name, &args));
-                    Ok(tool_result(r, compact))
+                    let log = match params.get("_meta").and_then(|m| m.get("progressToken")).cloned() {
+                        Some(token) => {
+                            let out = out.clone();
+                            let n = AtomicU64::new(0);
+                            Arc::new(move |m: &str| {
+                                eprintln!("{m}");
+                                let m = m.trim();
+                                if !m.is_empty() {
+                                    let k = n.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let note = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                                                      "params": {"progressToken": token, "progress": k, "message": m}});
+                                    let _ = send(&out, &note);
+                                }
+                            }) as Arc<dyn Fn(&str) + Send + Sync>
+                        }
+                        None => stderr_log.clone(),
+                    };
+                    let r = Ctx::new(&root, config, log).and_then(|cx| dispatch(&cx, &name, &args));
+                    Ok(tool_result(r, compact || flag(&args, "compact")))
                 }
             }
             m if id.is_none() => {
@@ -240,8 +294,7 @@ pub fn serve(root: &Path, config: Option<&Path>, compact: bool) -> Result<()> {
             Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
             Err((code, message)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
         };
-        writeln!(stdout, "{resp}")?;
-        stdout.flush()?;
+        send(&out, &resp)?;
     }
     Ok(())
 }
