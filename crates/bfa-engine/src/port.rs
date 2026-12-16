@@ -4,21 +4,22 @@
 //! bfa_native/
 //!   __init__.py            runtime: checks the CPU, loads _build/<ext>, binds the original
 //!   build.py               assembles every kernel (python3 bfa_native/build.py)
-//!   kernels.json           manifest: flags, provenance, target (arch + ISA extensions)
+//!   kernels.json           manifest: provenance, target (arch, OS, ISA extensions)
 //!   kernels/<symbol>/
 //!     kernel.s             the kernel: the exact assembly that was verified, and what is built
-//!     bfa_kernel.h         generated from the contract (documents the C ABI kernel.s implements)
-//!     glue.c               generated boundary glue (type checks, guards, fallback)
+//!     glue.s               generated boundary glue, also assembly (type checks, guards, fallback)
 //!     contract.json        the contract the kernel was verified against
 //! <module>.py              + a marked hook block calling bfa_native.install
 //! ```
 //!
-//! Generated files are regenerated during verification and must match, so an
-//! edit can never weaken the glue's guards: only the kernel and its flags
-//! are free. The target is recomputed from the assembly's own instructions
-//! too: a port can never claim to need fewer CPU features than it uses.
+//! There is no C anywhere in a port: both files are assembly, and building
+//! one is two `cc -c` calls and a link. The glue is regenerated during
+//! verification and must match, so an edit can never weaken its guards: only
+//! `kernel.s` is free. The target is recomputed from the assembly's own
+//! instructions too: a port can never claim to need fewer CPU features than
+//! it uses.
 
-use crate::codegen::{kernel_flags, Candidate, SourceLang};
+use crate::codegen::Candidate;
 use crate::lab::{declared_assumptions, Lab};
 use anyhow::{anyhow, bail, Context, Result};
 use bfa_core::{Check, Contract};
@@ -27,6 +28,10 @@ use std::path::Path;
 
 pub const DIR: &str = "bfa_native";
 pub const HOOK_BEGIN: &str = "# --- bfa:native";
+/// Manifest version 2: kernels and glue are both assembly.
+pub const VERSION: u32 = 2;
+/// Files an earlier port layout had and this one must not.
+const NOT_PORT_FILES: [&str; 4] = ["kernel.c", "kernel.ll", "glue.c", "bfa_kernel.h"];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
@@ -51,10 +56,6 @@ pub struct Kernel {
     /// Where the assembly came from.
     #[serde(default)]
     pub provenance: String,
-    /// Optimization flags chosen by the lab.
-    pub flags: Vec<String>,
-    /// Exact kernel compile flags (derived from `flags`; checked at verify).
-    pub cflags: Vec<String>,
     /// The CPUs the kernel may run on; on any other the original runs.
     #[serde(default)]
     pub target: Target,
@@ -98,16 +99,6 @@ fn resolve_file(root: &Path, module: &str) -> String {
     format!("{}/__init__.py", module.replace('.', "/"))
 }
 
-/// The ISA extensions `asm` needs, read from its instructions, and a line
-/// describing them. Unrecognised instructions and families the scan does not
-/// tell apart (AVX-512, SVE) require every such extension of this CPU.
-pub fn requirements(tc: &crate::toolchain::Toolchain, asm: &str) -> (Vec<String>, String) {
-    let used = crate::isa::scan(asm, &tc.arch);
-    let need = used.resolve(&tc.features);
-    let line = used.describe(&need);
-    (need, line)
-}
-
 /// Insert the hook block into a module's source (idempotent).
 pub fn add_hook(text: &str, hook: &str) -> String {
     if text.contains(HOOK_BEGIN) {
@@ -149,7 +140,7 @@ pub fn write(ws: &Path, lab: &mut Lab, kernels: &[(Contract, Candidate)]) -> Res
         std::fs::write(dir.join(name), text)?;
     }
     std::fs::write(dir.join(".gitignore"), "_build/\n")?;
-    let mut manifest = read_manifest(ws).unwrap_or(Manifest { version: 1, kernels: vec![] });
+    let mut manifest = read_manifest(ws).filter(|m| m.version == VERSION).unwrap_or(Manifest { version: VERSION, kernels: vec![] });
     let mut touched = vec![];
     for (contract, cand) in kernels {
         let (module, qualname, _) = module_and_file(contract)?;
@@ -158,10 +149,10 @@ pub fn write(ws: &Path, lab: &mut Lab, kernels: &[(Contract, Candidate)]) -> Res
         let kdir = format!("kernels/{}", contract.symbol);
         let abs = dir.join(&kdir);
         std::fs::create_dir_all(&abs)?;
-        // The kernel is the assembly the lab built and verified, byte for byte.
-        let asm = lab.assembly(contract, cand)?;
-        let (features, _) = requirements(&lab.tc, &asm);
-        let provenance = cand.provenance(&lab.tc);
+        // The kernel is the assembly the lab verified, byte for byte.
+        let asm = &cand.source;
+        let (features, _) = lab.tc.check_isa(asm).map_err(|e| anyhow!("{}: {e}", contract.function))?;
+        let provenance = cand.provenance();
         let c = crate::asm::comment(&lab.tc.arch);
         let mut header = format!(
             "{c} bfa: the kernel for {} on {}/{}, needing {}.\n{c} bfa: This file is what was verified and what bfa_native/build.py assembles.\n{c} bfa: {provenance}.\n",
@@ -170,17 +161,19 @@ pub fn write(ws: &Path, lab: &mut Lab, kernels: &[(Contract, Candidate)]) -> Res
             lab.tc.os,
             if features.is_empty() { "only the baseline instruction set".to_string() } else { features.join(" ") },
         );
-        let declared = declared_assumptions(&asm);
+        for line in contract.abi(&lab.tc.arch, &lab.tc.os).lines() {
+            header.push_str(&format!("{c} {line}\n"));
+        }
+        let declared = declared_assumptions(asm);
         let undeclared: Vec<&String> = cand.assumptions.iter().filter(|a| !declared.contains(a)).collect();
         if !undeclared.is_empty() {
             header.push_str(&format!("{c} bfa:assumes {}\n", undeclared.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
         }
-        std::fs::write(abs.join("kernel.s"), header + &asm)?;
-        for stale in ["kernel.c", "kernel.ll"] {
+        std::fs::write(abs.join("kernel.s"), header + asm)?;
+        for stale in NOT_PORT_FILES {
             let _ = std::fs::remove_file(abs.join(stale));
         }
-        std::fs::write(abs.join("bfa_kernel.h"), contract.header())?;
-        std::fs::write(abs.join("glue.c"), lab.glue(contract, &ext)?.source)?;
+        std::fs::write(abs.join("glue.s"), lab.glue(contract, &ext)?.source)?;
         std::fs::write(abs.join("contract.json"), serde_json::to_string_pretty(contract)? + "\n")?;
         let entry = Kernel {
             function: contract.function.clone(),
@@ -192,8 +185,6 @@ pub fn write(ws: &Path, lab: &mut Lab, kernels: &[(Contract, Candidate)]) -> Res
             dir: kdir,
             source: "kernel.s".into(),
             provenance,
-            flags: cand.flags.clone(),
-            cflags: kernel_flags(cand, contract, &lab.tc),
             target: Target { arch: lab.tc.arch.clone(), os: lab.tc.os.clone(), features },
             contract_sha: contract.hash(),
         };
@@ -222,6 +213,9 @@ pub fn audit(trial: &Path, lab: &mut Lab) -> Result<(Vec<Check>, Vec<Audited>)> 
     let Some(m) = read_manifest(trial) else {
         bail!("{DIR}/kernels.json is missing or invalid");
     };
+    if m.version != VERSION {
+        bail!("{DIR}/kernels.json is version {}; this BFA writes version {VERSION} (assembly kernel and glue): regenerate the port", m.version);
+    }
     let mut checks = vec![];
     let mut out = vec![];
     for k in &m.kernels {
@@ -245,27 +239,19 @@ pub fn audit(trial: &Path, lab: &mut Lab) -> Result<(Vec<Check>, Vec<Audited>)> 
                 problems.push("module/file/qualname do not match the function".into());
             }
         }
-        if read("bfa_kernel.h") != contract.header() {
-            problems.push("bfa_kernel.h differs from the contract header".into());
-        }
         match lab.glue(&contract, &ext) {
-            Ok(g) if read("glue.c") == g.source => {}
-            Ok(_) => problems.push("glue.c differs from the generated boundary glue".into()),
+            Ok(g) if read("glue.s") == g.source => {}
+            Ok(_) => problems.push("glue.s differs from the generated boundary glue".into()),
             Err(e) => problems.push(format!("cannot regenerate glue: {e:#}")),
         }
         let source = read(&k.source);
         if k.source != "kernel.s" || source.is_empty() {
             problems.push(format!("the kernel must be assembly, kernel.s (found {:?}): assembly is what is verified and shipped", k.source));
         }
-        for other in ["kernel.c", "kernel.ll"] {
+        for other in NOT_PORT_FILES {
             if base.join(other).exists() {
-                problems.push(format!("{other} is not part of a port: the kernel is kernel.s, edit it directly"));
+                problems.push(format!("{other} is not part of a port: the kernel and the glue are assembly (kernel.s, glue.s); edit kernel.s directly"));
             }
-        }
-        let cand = Candidate::new(&contract, &lab.tc, "patch", None, SourceLang::Asm, source.clone(), k.flags.clone());
-        if kernel_flags(&cand, &contract, &lab.tc) != k.cflags {
-            problems
-                .push(format!("cflags differ from the flags BFA derives from {:?} (unsafe flags are removed unless a float tolerance is approved)", k.flags));
         }
         if (k.target.arch.as_str(), k.target.os.as_str()) != (lab.tc.arch.as_str(), lab.tc.os.as_str()) {
             problems.push(format!(
@@ -273,11 +259,19 @@ pub fn audit(trial: &Path, lab: &mut Lab) -> Result<(Vec<Check>, Vec<Audited>)> 
                 k.target.arch, k.target.os, lab.tc.arch, lab.tc.os
             ));
         }
-        let (need, uses) = requirements(&lab.tc, &source);
-        let missing: Vec<&String> = need.iter().filter(|f| !k.target.features.contains(f)).collect();
-        if !missing.is_empty() {
-            problems.push(format!("target.features must include {missing:?}: the instructions of kernel.s use {uses}"));
-        }
+        let uses = match lab.tc.check_isa(&source) {
+            Ok((need, uses)) => {
+                let missing: Vec<&String> = need.iter().filter(|f| !k.target.features.contains(f)).collect();
+                if !missing.is_empty() {
+                    problems.push(format!("target.features must include {missing:?}: the instructions of kernel.s use {uses}"));
+                }
+                uses
+            }
+            Err(why) => {
+                problems.push(format!("kernel.s cannot run here: {why}"));
+                String::new()
+            }
+        };
         if problems.is_empty() {
             out.push(Audited { kernel: k.clone(), source });
         }
@@ -285,7 +279,7 @@ pub fn audit(trial: &Path, lab: &mut Lab) -> Result<(Vec<Check>, Vec<Audited>)> 
             Check::pass(
                 name,
                 format!(
-                    "header, glue, names and flags match what BFA generates; the instructions of kernel.s use {uses}; it runs on {}/{} CPUs with {}",
+                    "glue.s and the names match what BFA generates; the instructions of kernel.s use {uses}; it runs on {}/{} CPUs with {}",
                     k.target.arch,
                     k.target.os,
                     if k.target.features.is_empty() { "the baseline ISA".to_string() } else { k.target.features.join(" ") }

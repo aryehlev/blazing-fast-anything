@@ -1,12 +1,12 @@
 """Native kernels for this project, generated and verified by BlazinglyFastAnything.
 
 Each kernel in kernels.json replaces one Python function. The kernel is the
-verified assembly in kernels/<symbol>/kernel.s; the boundary glue checks
-argument types exactly, converts them at C speed and, for any input the
-kernel does not handle, calls the original Python function with the untouched
-arguments. Behaviour is unchanged; only speed differs.
+verified assembly in kernels/<symbol>/kernel.s; the boundary glue (glue.s,
+also assembly) checks argument types exactly, converts them and, for any
+input the kernel does not handle, calls the original Python function with the
+untouched arguments. Behaviour is unchanged; only speed differs.
 
-    python3 bfa_native/build.py      # assemble the kernels (needs clang or gcc)
+    python3 bfa_native/build.py      # assemble and link (clang, cc or gcc as driver)
     BFA_DISABLE=1                    # run the original Python everywhere
 
 A kernel runs only on the platform it was verified for, and only if this CPU

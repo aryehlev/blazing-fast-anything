@@ -1,27 +1,40 @@
-"""Lower a restricted, annotated subset of Python to a BFA C kernel.
+"""Lower a restricted, annotated subset of Python straight to assembly.
 
-The output reproduces Python semantics *exactly* or declines the input:
+The function's AST is translated to BFA's assembly IR (bfa_asm) and written
+out as x86-64 or AArch64 assembly; no other language sits in between. The
+output reproduces Python semantics *exactly* or declines the input:
 
 * ints are int64 with overflow checks; any overflow returns BFA_FALLBACK so the
   original (arbitrary-precision) Python code produces the result;
 * `//` and `%` round toward negative infinity, for ints and floats (the float
-  versions are CPython's own algorithms);
-* floats are evaluated one operation at a time (the build uses
-  -ffp-contract=off), never reassociated;
+  versions are CPython's own algorithms, calling the C library's fmod and
+  floor exactly where CPython does);
+* floats are evaluated one IEEE operation at a time, never fused or
+  reassociated;
 * anything that would raise (IndexError, ZeroDivisionError, ValueError,
   OverflowError, UnboundLocalError, a failing assert) returns BFA_FALLBACK.
 
-The lowering is *not* trusted: its output is just another candidate and goes
-through the same differential, fuzzing and memory gates as AI output.
+Only the baseline instruction set is used (SSE2 on x86-64, ARMv8.0 on
+AArch64). The lowering is *not* trusted: its output is just another
+candidate and goes through the same differential, fuzzing and memory gates as
+AI output.
 """
 
 import ast
 
+import bfa_asm as A
+from bfa_asm import F, I
+
 INT, FLOAT, BOOL = "int", "float", "bool"
-CTYPE = {INT: "int64_t", FLOAT: "double", BOOL: "bool"}
 SCALAR = {"bigint": INT, "f64": FLOAT, "bool": BOOL}
 SEQ = {"bigint": INT, "f64": FLOAT, "u8": INT}
-EXACT53 = "INT64_C(9007199254740992)"
+EXACT53 = 1 << 53
+INT64_MIN, INT64_MAX = -(1 << 63), (1 << 63) - 1
+SIGN = 1 << 63
+MAX_INT_ARGS = {"x86_64": 6, "aarch64": 8}
+
+CMP = {"Eq": "eq", "NotEq": "ne", "Lt": "lt", "LtE": "le", "Gt": "gt", "GtE": "ge"}
+SWAP = {"eq": "eq", "ne": "ne", "lt": "gt", "le": "ge", "gt": "lt", "ge": "le"}
 
 
 class Unsupported(Exception):
@@ -32,113 +45,53 @@ class _Unknown(Exception):
     """Dry run met a variable whose type is not inferred yet."""
 
 
-HELPERS = r"""
-#include <math.h>
-#define BFA_UNUSED __attribute__((unused))
-static inline BFA_UNUSED int bfa_floordiv(int64_t a, int64_t b, int64_t* r) {
-    if (b == 0 || (a == INT64_MIN && b == -1)) return 1;
-    int64_t q = a / b;
-    if ((a % b != 0) && ((a < 0) != (b < 0))) q -= 1;
-    *r = q; return 0;
-}
-static inline BFA_UNUSED int bfa_mod(int64_t a, int64_t b, int64_t* r) {
-    if (b == 0) return 1;
-    if (b == -1) { *r = 0; return 0; }
-    int64_t m = a % b;
-    if (m != 0 && ((m < 0) != (b < 0))) m += b;
-    *r = m; return 0;
-}
-static inline BFA_UNUSED int bfa_truediv(int64_t a, int64_t b, double* r) {
-    const int64_t L = INT64_C(9007199254740992);
-    if (b == 0 || a > L || a < -L || b > L || b < -L) return 1;
-    *r = (double)a / (double)b; return 0;
-}
-static inline BFA_UNUSED int bfa_ipow(int64_t a, int64_t k, int64_t* r) {
-    int64_t acc = 1;
-    for (int64_t i = 0; i < k; i++) if (__builtin_mul_overflow(acc, a, &acc)) return 1;
-    *r = acc; return 0;
-}
-static inline BFA_UNUSED int bfa_lshift(int64_t a, int64_t k, int64_t* r) {
-    if (k < 0) return 1;
-    if (a == 0) { *r = 0; return 0; }
-    if (k >= 63) return 1;
-    int64_t v = (int64_t)((uint64_t)a << k);
-    if ((v >> k) != a) return 1;
-    *r = v; return 0;
-}
-static inline BFA_UNUSED int bfa_rshift(int64_t a, int64_t k, int64_t* r) {
-    if (k < 0) return 1;
-    *r = k >= 64 ? (a < 0 ? -1 : 0) : (a >> k); return 0;
-}
-/* CPython float_rem */
-static inline BFA_UNUSED double bfa_fmod_py(double vx, double wx) {
-    double mod = fmod(vx, wx);
-    if (mod) { if ((wx < 0) != (mod < 0)) mod += wx; }
-    else { mod = copysign(0.0, wx); }
-    return mod;
-}
-/* CPython _float_div_mod (floor division part) */
-static inline BFA_UNUSED double bfa_ffloordiv_py(double vx, double wx) {
-    double mod = fmod(vx, wx);
-    double div = (vx - mod) / wx;
-    if (mod) { if ((wx < 0) != (mod < 0)) { mod += wx; div -= 1.0; } }
-    double fd;
-    if (div) { fd = floor(div); if (div - fd > 0.5) fd += 1.0; }
-    else { fd = copysign(0.0, vx / wx); }
-    return fd;
-}
-static inline BFA_UNUSED int bfa_fpow(double x, int64_t k, double* r) {
-    if (k == 0) { *r = 1.0; return 0; }
-    double v = pow(x, (double)k);
-    if (isinf(v) && isfinite(x)) return 1; /* OverflowError */
-    *r = v; return 0;
-}
-static inline BFA_UNUSED int bfa_f2i(double x, int64_t* r) {
-    if (!(x >= -0x1p63 && x < 0x1p63)) return 1; /* nan, inf or out of int64 range */
-    *r = (int64_t)x; return 0;
-}
-static inline BFA_UNUSED uint64_t bfa_range_len(int64_t lo, int64_t hi, int64_t step) {
-    if (step > 0) {
-        if (lo >= hi) return 0;
-        return (uint64_t)(((unsigned __int128)((__int128)hi - lo) - 1) / (unsigned __int128)step + 1);
-    }
-    if (lo <= hi) return 0;
-    return (uint64_t)(((unsigned __int128)((__int128)lo - hi) - 1) / (unsigned __int128)(-(__int128)step) + 1);
-}
-"""
-
-BIN_SYM = {
-    "Add": "+", "Sub": "-", "Mult": "*", "Div": "/", "BitAnd": "&", "BitOr": "|", "BitXor": "^",
-}
-CHECKED = {"Add": "add", "Sub": "sub", "Mult": "mul"}
-CMP_SYM = {"Eq": "==", "NotEq": "!=", "Lt": "<", "LtE": "<=", "Gt": ">", "GtE": ">="}
+def abi_args(contract):
+    """The kernel's arguments in ABI order: [(class, what)]."""
+    out = []
+    for p in contract["params"]:
+        t = p["type"]
+        if t in SCALAR:
+            out.append((F if t == "f64" else I, p["name"]))
+        else:
+            out += [(I, p["name"]), (I, p["name"] + "_len")]
+    if contract["returns"] != "void":
+        out.append((I, "out"))
+    return out
 
 
-def int_lit(v):
-    if not (-(2 ** 63) <= v < 2 ** 63):
-        raise Unsupported(f"integer literal {v} does not fit in int64")
-    if v == -(2 ** 63):
-        return "INT64_MIN"
-    return f"INT64_C({v})"
+def check_abi(contract, arch):
+    """Kernels take their arguments in registers only."""
+    args = abi_args(contract)
+    ni = sum(1 for c, _ in args if c == I)
+    nf = sum(1 for c, _ in args if c == F)
+    if ni > MAX_INT_ARGS[arch] or nf > 8:
+        raise Unsupported(
+            f"the kernel would take {ni} integer and {nf} float arguments; the kernel ABI passes at most "
+            f"{MAX_INT_ARGS[arch]} integer and 8 float arguments, all in registers")
 
 
-def float_lit(v):
-    if v != v:
-        return "NAN"
-    if v in (float("inf"), float("-inf")):
-        return "INFINITY" if v > 0 else "(-INFINITY)"
-    h = v.hex()
-    return f"({h})" if h.startswith("-") else h
+def _names(node):
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+
+
+def _stores(nodes):
+    out = set()
+    for s in nodes:
+        for n in ast.walk(s):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                out.add(n.id)
+    return out
 
 
 class Lowerer:
-    def __init__(self, contract, fn, consts):
+    def __init__(self, contract, fn, consts, target):
         self.fn = fn
         self.consts = consts
+        self.t = target
         self.params = {}
         for p in contract["params"]:
             t = p["type"]
-            info = {"c": p["c_name"]}
+            info = {"name": p["name"]}
             if t in SCALAR:
                 info.update(seq=False, ty=SCALAR[t])
             elif t.startswith(("slice<", "mut_slice<")):
@@ -153,55 +106,48 @@ class Lowerer:
         if r != "void" and r not in SCALAR:
             raise Unsupported(f"return type {r}")
         self.ret_ty = None if r == "void" else SCALAR[r]
+        check_abi(contract, target.arch)
+        self.args = abi_args(contract)
         self.vars = {n: i["ty"] for n, i in self.params.items() if not i["seq"]}
-        self.local_names = {
-            n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
-        } - set(self.params)
-        self.lines = []
-        self.ind = 1
-        self.ntmp = 0
+        self.local_names = _stores([fn]) - set(self.params)
+        self.reassigned = _stores([fn]) & set(self.params)
         self.dry = False
         self.da = set(self.vars)
+        self.loops = []
+        self.nonneg = set()   # loop counters known to be >= 0
+        self.inbounds = {}    # loop counter -> sequences it indexes in bounds
+        self.symbol = contract["symbol"]
+        self.function = contract["function"]
 
     # ---------------------------------------------------------------- utils
-    def emit(self, line):
-        if not self.dry:
-            self.lines.append("    " * self.ind + line)
-
-    def tmp(self, ty):
-        self.ntmp += 1
-        name = f"t{self.ntmp}"
-        self.emit(f"{CTYPE[ty]} {name};")
-        return name
-
-    def cname(self, name):
-        if name in self.params:
-            return self.params[name]["c"]
-        return "v_" + name
-
     def fail(self, node, msg):
         line = getattr(node, "lineno", "?")
         raise Unsupported(f"line {line}: {msg}")
 
-    def check(self, cond):
-        self.emit(f"if ({cond}) return BFA_FALLBACK;")
-
     def type_only(self, node):
-        saved = (self.dry, self.ntmp)
-        self.dry = True
+        saved = (self.dry, self.f, set(self.da) if self.da is not None else None)
+        self.dry, self.f = True, self.scratch
         try:
             return self.expr(node)[1]
         finally:
-            self.dry, self.ntmp = saved
+            self.dry, self.f, self.da = saved
 
     def seq_param(self, node):
         if isinstance(node, ast.Name) and node.id in self.params and self.params[node.id]["seq"]:
             return self.params[node.id]
         return None
 
+    def as_int(self, v, ty):
+        """bool is an int subclass in Python: widen it (already 0/1)."""
+        return (v, INT) if ty == BOOL else (v, ty)
+
+    def to_float(self, v, ty):
+        return v if ty == FLOAT else self.f.i2f(v)
+
     # -------------------------------------------------------- type inference
     def infer(self):
         self.dry = True
+        self.f = self.scratch
         try:
             for _ in range(len(self.local_names) + 3):
                 progress = False
@@ -226,6 +172,7 @@ class Lowerer:
 
     def _try_type(self, node):
         try:
+            self.da = set(self.vars) | self.local_names
             return self.expr(node)[1]
         except _Unknown:
             return None
@@ -264,8 +211,34 @@ class Lowerer:
                 out.append((node.target.id, INT))
         return out
 
-    # ------------------------------------------------------------ statements
-    def gen(self, prototype):
+    # ------------------------------------------------------------ generation
+    def gen(self):
+        m = A.Module(self.t, title=(
+            f"Kernel for {self.function}, lowered from Python by BFA's assembly writer:\n"
+            "exact semantics, checked int64 arithmetic, status 1 (BFA_FALLBACK) wherever\n"
+            "Python would raise or need a bigint."))
+        self.m = m
+        args = self.args
+        f = m.func(self.symbol, [c for c, _ in args], ret=I, exported=True)
+        self.f = f
+        self.scratch = A.Func(m, "scratch")
+        self.fb = f.label()
+        pv = dict(zip([w for _, w in args], f.params))
+        for n, i in self.params.items():
+            if i["seq"]:
+                i["ptr"], i["len"] = pv[n], pv[n + "_len"]
+            else:
+                v = pv[n]
+                if i["ty"] == BOOL:
+                    v = f.alui("and", v, 0xFF)  # only the low byte of a bool argument is defined
+                if n in self.reassigned:
+                    v = f.copy(v)  # an assigned parameter is an ordinary variable
+                i["v"] = v
+        self.out = pv.get("out")
+        self.locals = {n: f.var(F if self.vars[n] == FLOAT else I, n) for n in sorted(self.local_names)}
+        self.flags = {n: f.var(I, n + "_set") for n in sorted(self.local_names)}
+        for n in sorted(self.local_names):
+            f.li(0, d=self.flags[n])
         body = self.fn.body
         if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
                 and isinstance(body[0].value.value, str):
@@ -273,28 +246,22 @@ class Lowerer:
         self.block(body)
         if self.da is not None:
             if self.ret_ty is None:
-                self.emit("return BFA_OK;")
+                f.ret(f.li(0))
             else:
-                self.emit("return BFA_FALLBACK; /* falls off the end: Python returns None */")
-        decls = []
-        for name in sorted(self.local_names):
-            ty = self.vars[name]
-            decls.append(f"    {CTYPE[ty]} v_{name} = 0; bool v_{name}__set = 0; (void)v_{name}__set;")
-        return (
-            "/* Lowered from Python by the BFA Python adapter: exact semantics, checked int64\n"
-            " * arithmetic, BFA_FALLBACK wherever Python would raise or need a bigint. */\n"
-            '#include "bfa_kernel.h"\n' + HELPERS + "\n" + prototype + " {\n"
-            + "\n".join(decls + self.lines) + "\n}\n"
-        )
+                f.jmp(self.fb)  # falls off the end: Python returns None
+        f.place(self.fb)
+        f.ret(f.li(1))
+        A.optimize(f)
+        return m.emit()
 
     def block(self, stmts):
         for s in stmts:
             if self.da is None:
                 break  # unreachable
-            m = getattr(self, "s_" + type(s).__name__, None)
-            if m is None:
+            meth = getattr(self, "s_" + type(s).__name__, None)
+            if meth is None:
                 self.fail(s, f"statement `{type(s).__name__}` is not supported")
-            m(s)
+            meth(s)
 
     @staticmethod
     def _meet(a, b):
@@ -304,6 +271,7 @@ class Lowerer:
             return a
         return a & b
 
+    # ------------------------------------------------------------ statements
     def s_Expr(self, s):
         if isinstance(s.value, ast.Constant) and isinstance(s.value.value, str):
             return
@@ -313,64 +281,99 @@ class Lowerer:
         pass
 
     def s_Assert(self, s):
-        c = self.truth(s.test)
-        self.emit(f"if (!({c})) return BFA_FALLBACK; /* AssertionError */")
+        self.branch(s.test, False, self.fb)  # AssertionError
 
     def s_Raise(self, s):
-        self.emit("return BFA_FALLBACK; /* raise */")
+        self.f.jmp(self.fb)
         self.da = None
 
     def s_Return(self, s):
+        f = self.f
         if s.value is None or (isinstance(s.value, ast.Constant) and s.value.value is None):
-            self.emit("return BFA_OK;" if self.ret_ty is None else "return BFA_FALLBACK; /* returns None */")
+            if self.ret_ty is None:
+                f.ret(f.li(0))
+            else:
+                f.jmp(self.fb)  # returns None
         else:
             if self.ret_ty is None:
                 self.fail(s, "returns a value but is annotated -> None")
-            code, ty = self.expr(s.value)
+            v, ty = self.expr(s.value)
             if ty != self.ret_ty:
                 self.fail(s, f"returns {ty} but the annotation says {self.ret_ty}; Python does not convert")
-            self.emit(f"*out = {code}; return BFA_OK;")
+            kind = {INT: "i64", FLOAT: "f64", BOOL: "u8"}[ty]
+            f.store(kind, self.out, v)
+            f.ret(f.li(0))
         self.da = None
 
     def s_Break(self, s):
-        self.emit("break;")
+        if not self.loops:
+            self.fail(s, "`break` outside a loop")
+        self.f.jmp(self.loops[-1][1])
         self.da = None
 
     def s_Continue(self, s):
-        self.emit("continue;")
+        if not self.loops:
+            self.fail(s, "`continue` outside a loop")
+        self.f.jmp(self.loops[-1][0])
         self.da = None
 
-    def assign_name(self, name, code, ty, node):
+    def assign_name(self, name, v, ty, node):
         if name in self.params and self.params[name]["seq"]:
             self.fail(node, f"rebinding sequence parameter `{name}`")
         if self.vars[name] != ty:
             self.fail(node, f"`{name}` is {self.vars[name]} but is assigned {ty}")
-        c = self.cname(name)
-        self.emit(f"{c} = {code};")
-        if name in self.local_names:
-            self.emit(f"{c}__set = 1;")
+        if self.dry:
+            return
+        if name in self.params:
+            self.f.mov(self.params[name]["v"], v)
+        else:
+            self.f.mov(self.locals[name], v)
+            self.f.li(1, d=self.flags[name])
         self.da.add(name)
 
     def index(self, p, node):
-        code, ty = self.expr(node)
-        if ty == BOOL:
-            code, ty = f"(int64_t)({code})", INT
+        f = self.f
+        if isinstance(node, ast.Name) and p["name"] in self.inbounds.get(node.id, ()):
+            v, ty = self.expr(node)
+            return v  # loop counter of range(..., len(p)) from a non-negative start
+        v, ty = self.as_int(*self.expr(node))
         if ty != INT:
             self.fail(node, "list indices must be integers")
-        t = self.tmp(INT)
-        c = p["c"]
-        self.emit(f"{t} = {code};")
-        self.emit(f"if ({t} < 0) {t} += (int64_t){c}_len;")
-        self.check(f"{t} < 0 || {t} >= (int64_t){c}_len")
+        if self.dry:
+            return v
+        if isinstance(node, ast.Name) and node.id in self.nonneg:
+            f.br("uge", v, p["len"], self.fb)  # IndexError
+            return v
+        if isinstance(node, ast.Constant) and type(node.value) is int and node.value >= 0:
+            f.br("uge", v, p["len"], self.fb)
+            return v
+        t = f.copy(v)
+        ok = f.label()
+        f.bri("ge", t, 0, ok)
+        f.alu("add", t, p["len"], d=t)
+        f.place(ok)
+        f.br("uge", t, p["len"], self.fb)  # IndexError (negative after wrapping too)
         return t
 
     def load_elem(self, p, idx):
-        c = p["c"]
-        return (f"((int64_t){c}[{idx}])" if p["u8"] else f"{c}[{idx}]"), p["elem"]
+        f = self.f
+        if p["u8"]:
+            return f.load("u8", p["ptr"], idx, 1), INT
+        return f.load("f64" if p["elem"] == FLOAT else "i64", p["ptr"], idx, 8), p["elem"]
 
-    def store(self, target, code, ty, node):
+    def store_elem(self, p, idx, v, ty, node):
+        if ty != p["elem"]:
+            self.fail(node, f"storing {ty} into a list of {p['elem']} changes element types in Python")
+        f = self.f
+        if p["u8"]:
+            f.br("ugt", v, f.li(255), self.fb)  # ValueError: byte must be in range(0, 256)
+            f.store("u8", p["ptr"], v, idx, 1)
+        else:
+            f.store("f64" if ty == FLOAT else "i64", p["ptr"], v, idx, 8)
+
+    def store(self, target, v, ty, node):
         if isinstance(target, ast.Name):
-            self.assign_name(target.id, code, ty, node)
+            self.assign_name(target.id, v, ty, node)
         elif isinstance(target, ast.Subscript):
             p = self.seq_param(target.value)
             if not p or not p["mut"]:
@@ -379,13 +382,9 @@ class Lowerer:
                 self.fail(node, "slice assignment is not supported")
             if ty != p["elem"]:
                 self.fail(node, f"storing {ty} into a list of {p['elem']} changes element types in Python")
-            if p["u8"]:
-                v = self.tmp(INT)
-                self.emit(f"{v} = {code};")
-                self.check(f"{v} < 0 || {v} > 255")
-                code = v
             idx = self.index(p, target.slice)
-            self.emit(f"{p['c']}[{idx}] = {code};")
+            if not self.dry:
+                self.store_elem(p, idx, v, ty, node)
         else:
             self.fail(node, "unsupported assignment target")
 
@@ -396,34 +395,30 @@ class Lowerer:
                 self.fail(s, "tuple assignment needs a tuple of the same length on the right")
             vals = []
             for v in s.value.elts:
-                code, ty = self.expr(v)
-                tv = self.tmp(ty)
-                self.emit(f"{tv} = {code};")
-                vals.append((tv, ty))
-            for tgt, (code, ty) in zip(t.elts, vals):
-                self.store(tgt, code, ty, s)
+                val, ty = self.expr(v)
+                vals.append((self.f.copy(val), ty))
+            for tgt, (val, ty) in zip(t.elts, vals):
+                self.store(tgt, val, ty, s)
             return
-        code, ty = self.expr(s.value)
+        v, ty = self.expr(s.value)
         if len(s.targets) > 1:
-            tv = self.tmp(ty)
-            self.emit(f"{tv} = {code};")
-            code = tv
+            v = self.f.copy(v)
         for tgt in s.targets:
-            self.store(tgt, code, ty, s)
+            self.store(tgt, v, ty, s)
 
     def s_AnnAssign(self, s):
         if s.value is None:
             return
-        code, ty = self.expr(s.value)
-        self.store(s.target, code, ty, s)
+        v, ty = self.expr(s.value)
+        self.store(s.target, v, ty, s)
 
     def s_AugAssign(self, s):
         tgt = s.target
         if isinstance(tgt, ast.Name):
             cur = self.expr(ast.Name(id=tgt.id, ctx=ast.Load(), lineno=s.lineno))
             rhs = self.expr(s.value)
-            code, ty = self.binop(type(s.op).__name__, cur, rhs, s.value, s)
-            self.assign_name(tgt.id, code, ty, s)
+            v, ty = self.binop(type(s.op).__name__, cur, rhs, s.value, s)
+            self.assign_name(tgt.id, v, ty, s)
         elif isinstance(tgt, ast.Subscript):
             p = self.seq_param(tgt.value)
             if not p or not p["mut"]:
@@ -431,45 +426,46 @@ class Lowerer:
             idx = self.index(p, tgt.slice)
             cur = self.load_elem(p, idx)
             rhs = self.expr(s.value)
-            code, ty = self.binop(type(s.op).__name__, cur, rhs, s.value, s)
+            v, ty = self.binop(type(s.op).__name__, cur, rhs, s.value, s)
             if ty != p["elem"]:
                 self.fail(s, f"storing {ty} into a list of {p['elem']}")
-            if p["u8"]:
-                self.check(f"({code}) < 0 || ({code}) > 255")
-            self.emit(f"{p['c']}[{idx}] = {code};")
+            self.store_elem(p, idx, v, ty, s)
         else:
             self.fail(s, "unsupported augmented assignment target")
 
     def s_If(self, s):
-        c = self.truth(s.test)
+        f = self.f
         before = set(self.da)
-        self.emit(f"if ({c}) {{")
-        self.ind += 1
+        else_l, end = f.label(), f.label()
+        self.branch(s.test, False, else_l)
         self.block(s.body)
         after_body = self.da
-        self.ind -= 1
+        if after_body is not None and s.orelse:
+            f.jmp(end)
+        f.place(else_l)
         self.da = set(before)
         if s.orelse:
-            self.emit("} else {")
-            self.ind += 1
             self.block(s.orelse)
-            self.ind -= 1
         after_else = self.da
-        self.emit("}")
-        meet = self._meet(after_body, after_else)
-        self.da = meet if meet is not None else None
+        f.place(end)
+        self.da = self._meet(after_body, after_else)
 
     def s_While(self, s):
         if s.orelse:
             self.fail(s, "`while ... else` is not supported")
+        f = self.f
         before = set(self.da)
-        self.emit("for (;;) {")
-        self.ind += 1
-        c = self.truth(s.test)
-        self.emit(f"if (!({c})) break;")
+        top, cont, end = f.label(), f.label(), f.label()
+        # rotated: the test before the first iteration, then at the bottom
+        self.branch(s.test, False, end)
+        f.place(top)
+        self.loops.append((cont, end))
         self.block(s.body)
-        self.ind -= 1
-        self.emit("}")
+        self.loops.pop()
+        f.place(cont)
+        self.da = set(before)
+        self.branch(s.test, True, top)
+        f.place(end)
         self.da = before
 
     def s_For(self, s):
@@ -477,137 +473,352 @@ class Lowerer:
             self.fail(s, "`for ... else` is not supported")
         if not isinstance(s.target, ast.Name):
             self.fail(s, "loop target must be a simple name")
+        f = self.f
         name = s.target.id
         before = set(self.da)
         sp = self.seq_param(s.iter)
-        self.ntmp += 1
-        k = f"r{self.ntmp}"
+        top, step_l, end = f.label(), f.label(), f.label()
+        assigned_in_body = name in _stores(s.body)
         if sp:
             ty = sp["elem"]
-            self.emit(f"for (size_t {k} = 0; {k} < {sp['c']}_len; {k}++) {{")
-            self.ind += 1
+            k = f.li(0)
+            f.bri("eq", sp["len"], 0, end)
+            f.place(top)
             self.da = set(before)
             self.assign_name(name, self.load_elem(sp, k)[0], ty, s)
+            self._body(s, top, step_l, end)
+            f.place(step_l)
+            f.alui("add", k, 1, d=k)
+            f.br("ult", k, sp["len"], top)
         elif isinstance(s.iter, ast.Call) and isinstance(s.iter.func, ast.Name) and s.iter.func.id == "range":
             args = s.iter.args
             if s.iter.keywords or not 1 <= len(args) <= 3:
                 self.fail(s, "range() takes 1 to 3 positional arguments")
             vals = []
             for a in args:
-                code, ty = self.expr(a)
-                if ty == BOOL:
-                    code, ty = f"(int64_t)({code})", INT
+                v, ty = self.as_int(*self.expr(a))
                 if ty != INT:
                     self.fail(s, "range() arguments must be integers")
-                tv = self.tmp(INT)
-                self.emit(f"{tv} = {code};")
-                vals.append(tv)
-            start, stop, step = ("INT64_C(0)", vals[0], None) if len(vals) == 1 else (vals[0], vals[1], vals[2] if len(vals) == 3 else None)
-            literal_one = len(args) < 3 or (isinstance(args[2], ast.Constant) and args[2].value == 1)
-            if literal_one:
-                self.emit(f"for (int64_t {k} = {start}; {k} < {stop}; {k}++) {{")
-                self.ind += 1
-                self.da = set(before)
-                self.assign_name(name, k, INT, s)
+                vals.append(f.copy(v))
+            if len(vals) == 1:
+                start, stop, step = None, vals[0], None
             else:
-                self.check(f"{step} == 0 /* ValueError */")
-                self.emit(f"for (uint64_t {k} = 0, {k}_n = bfa_range_len({start}, {stop}, {step}); {k} < {k}_n; {k}++) {{")
-                self.ind += 1
+                start, stop, step = vals[0], vals[1], vals[2] if len(vals) == 3 else None
+            literal_one = len(args) < 3 or (isinstance(args[2], ast.Constant) and args[2].value == 1)
+            start_node = None if len(args) == 1 else args[0]
+            nonneg_start = start_node is None or self.nonneg_expr(start_node)
+            if literal_one:
+                k = f.li(0) if start is None else start
+                f.br("ge", k, stop, end)
+                # When nothing in the body assigns the loop variable it can be
+                # the counter itself (stepped back once on a normal exit, where
+                # Python leaves it at the last value); otherwise each iteration
+                # copies the counter into it.
+                direct = not assigned_in_body and name not in self.params
                 self.da = set(before)
-                self.assign_name(name, f"(int64_t)((uint64_t){start} + {k} * (uint64_t){step})", INT, s)
+                if direct:
+                    self.assign_name(name, k, INT, s)
+                    k = self.locals[name]
+                    f.place(top)
+                else:
+                    f.place(top)
+                    self.assign_name(name, k, INT, s)
+                saved = (set(self.nonneg), dict(self.inbounds))
+                if nonneg_start and not assigned_in_body:
+                    self.nonneg.add(name)
+                    stop_node = args[0] if len(args) == 1 else args[1]
+                    if isinstance(stop_node, ast.Call) and isinstance(stop_node.func, ast.Name) \
+                            and stop_node.func.id == "len" and len(stop_node.args) == 1 \
+                            and self.seq_param(stop_node.args[0]):
+                        self.inbounds[name] = {stop_node.args[0].id}
+                    else:
+                        self.inbounds.pop(name, None)
+                else:
+                    self.nonneg.discard(name)
+                    self.inbounds.pop(name, None)
+                self._body(s, top, step_l, end)
+                self.nonneg, self.inbounds = saved
+                f.place(step_l)
+                f.alui("add", k, 1, d=k)  # k < stop <= INT64_MAX: cannot overflow
+                f.br("lt", k, stop, top)
+                if direct:
+                    f.alui("sub", k, 1, d=k)  # k == stop > start: cannot overflow
+            else:
+                f.bri("eq", step, 0, self.fb)  # ValueError: range() arg 3 must not be zero
+                n = self.range_len(start, stop, step)
+                cur = start
+                f.bri("eq", n, 0, end)
+                f.place(top)
+                self.da = set(before)
+                self.assign_name(name, cur, INT, s)
+                saved = (set(self.nonneg), dict(self.inbounds))
+                self.nonneg.discard(name)
+                self.inbounds.pop(name, None)
+                self._body(s, top, step_l, end)
+                self.nonneg, self.inbounds = saved
+                f.place(step_l)
+                f.alu("add", cur, step, d=cur)  # wraps only after the last iteration
+                f.alui("sub", n, 1, d=n)
+                f.bri("ne", n, 0, top)
         else:
             self.fail(s, "only `for x in <sequence parameter>` and `for i in range(...)` are supported")
-        self.block(s.body)
-        self.ind -= 1
-        self.emit("}")
+        f.place(end)
         self.da = before
+
+    def nonneg_expr(self, node):
+        """True when `node`, if it evaluates at all, is a non-negative int:
+        a constant, a loop counter known to be >= 0, len(), or a checked
+        sum or product of those (an overflow falls back before the value is
+        used)."""
+        if isinstance(node, ast.Constant):
+            return type(node.value) is int and node.value >= 0
+        if isinstance(node, ast.Name):
+            return node.id in self.nonneg or (node.id in self.consts and node.id not in self.locals
+                                              and type(self.consts[node.id]) is int and self.consts[node.id] >= 0)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "len":
+            return True
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult)):
+            return self.nonneg_expr(node.left) and self.nonneg_expr(node.right)
+        return False
+
+    def int_const(self, node):
+        """The value of an int literal or module constant, else None."""
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            v = self.int_const(node.operand)
+            return None if v is None else -v
+        if isinstance(node, ast.Name) and node.id in self.consts and node.id not in self.locals \
+                and type(self.consts[node.id]) is int:
+            return self.consts[node.id]
+        return None
+
+    def _body(self, s, top, step_l, end):
+        self.loops.append((step_l, end))
+        self.block(s.body)
+        self.loops.pop()
+
+    def range_len(self, lo, hi, step):
+        """Number of iterations of range(lo, hi, step), step != 0 (unsigned)."""
+        f = self.f
+        n = f.var(I, "n")
+        neg, zero, done = f.label(), f.label(), f.label()
+        f.bri("lt", step, 0, neg)
+        f.br("ge", lo, hi, zero)
+        d = f.alu("sub", hi, lo)
+        d = f.alui("sub", d, 1)
+        q, _ = f.divmod(d, step, signed=False, q=f.var(I))
+        f.alui("add", q, 1, d=n)
+        f.jmp(done)
+        f.place(neg)
+        f.br("le", lo, hi, zero)
+        d = f.alu("sub", lo, hi)
+        d = f.alui("sub", d, 1)
+        ns = f.neg(step)
+        q, _ = f.divmod(d, ns, signed=False, q=f.var(I))
+        f.alui("add", q, 1, d=n)
+        f.jmp(done)
+        f.place(zero)
+        f.li(0, d=n)
+        f.place(done)
+        return n
+
+    # ----------------------------------------------------------- conditions
+    def branch(self, node, when, L):
+        """Jump to L when the truth of `node` equals `when`."""
+        f = self.f
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return self.branch(node.operand, not when, L)
+        if isinstance(node, ast.BoolOp):
+            is_and = isinstance(node.op, ast.And)
+            # `a and b` is false if any operand is false; `a or b` is true if any is true.
+            if is_and != when:
+                for v in node.values:
+                    self.branch(v, when, L)
+            else:
+                skip = f.label()
+                for v in node.values[:-1]:
+                    self.branch(v, not when, skip)
+                self.branch(node.values[-1], when, L)
+                f.place(skip)
+            return
+        if isinstance(node, ast.Compare):
+            left = self.expr(node.left)
+            if len(node.ops) == 1:
+                self.compare_branch(type(node.ops[0]).__name__, left, node.comparators[0], when, L, node)
+                return
+            skip = f.label()
+            for k, (op, comp) in enumerate(zip(node.ops, node.comparators)):
+                right = self.expr(comp)
+                right = (f.copy(right[0]), right[1])
+                last = k == len(node.ops) - 1
+                if last:
+                    self.compare_branch(type(op).__name__, left, right, when, L, node)
+                else:
+                    # chain continues only while true
+                    self.compare_branch(type(op).__name__, left, right, False, L if not when else skip, node)
+                left = right
+            f.place(skip)
+            return
+        if isinstance(node, ast.Constant) and type(node.value) in (bool, int):
+            if bool(node.value) == when:
+                f.jmp(L)
+            return
+        sp = self.seq_param(node)
+        if sp:
+            f.bri("ne" if when else "eq", sp["len"], 0, L)
+            return
+        v, ty = self.expr(node)
+        if ty == FLOAT:
+            f.fbr("ne" if when else "eq", v, f.lf(0.0), L)  # NaN is true
+        else:
+            f.bri("ne" if when else "eq", v, 0, L)
+
+    def compare_branch(self, op, left, right, when, L, node):
+        """right is an AST node or an evaluated (vreg, type) pair."""
+        f = self.f
+        if op not in CMP:
+            self.fail(node, f"comparison `{op}` is not supported")
+        cond = CMP[op]
+        a, ta = left
+        if isinstance(right, ast.AST):
+            if ta in (INT, BOOL) and isinstance(right, ast.Constant) and type(right.value) in (int, bool) \
+                    and INT64_MIN <= int(right.value) <= INT64_MAX:
+                if self.dry:
+                    return
+                f.bri(cond if when else A.NEG_INT[cond], a, int(right.value), L)
+                return
+            right = self.expr(right)
+        b, tb = right
+        a, b, kind = self.compare_operands(a, ta, b, tb)
+        if self.dry:
+            return
+        if kind == FLOAT:
+            f.fbr(cond if when else A.neg_fcond(cond), a, b, L)
+        else:
+            f.br(cond if when else A.NEG_INT[cond], a, b, L)
+
+    def compare_operands(self, a, ta, b, tb):
+        if ta == BOOL and tb == BOOL:
+            return a, b, INT
+        a, ta = self.as_int(a, ta)
+        b, tb = self.as_int(b, tb)
+        if ta == INT and tb == INT:
+            return a, b, INT
+        if ta == INT:
+            a = self.exact_float(a)
+        if tb == INT:
+            b = self.exact_float(b)
+        return a, b, FLOAT
+
+    def exact_float(self, v):
+        """An int compared with a float: exact only when |v| <= 2**53."""
+        f = self.f
+        f.bri("gt", v, EXACT53, self.fb)
+        f.bri("lt", v, -EXACT53, self.fb)
+        return f.i2f(v)
+
+    def truth(self, node):
+        f = self.f
+        t, done = f.var(I), f.label()
+        f.li(0, d=t)
+        self.branch(node, False, done)
+        f.li(1, d=t)
+        f.place(done)
+        return t
 
     # ----------------------------------------------------------- expressions
     def expr(self, e):
-        m = getattr(self, "e_" + type(e).__name__, None)
-        if m is None:
+        meth = getattr(self, "e_" + type(e).__name__, None)
+        if meth is None:
             self.fail(e, f"expression `{type(e).__name__}` is not supported")
-        return m(e)
+        return meth(e)
 
-    def truth(self, node):
-        sp = self.seq_param(node)
-        if sp:
-            return f"({sp['c']}_len != 0)"
-        code, ty = self.expr(node)
-        return self.truth_of(code, ty)
-
-    @staticmethod
-    def truth_of(code, ty):
-        if ty == BOOL:
-            return code
-        if ty == INT:
-            return f"({code} != 0)"
-        return f"({code} != 0.0)"
+    def const(self, v, e):
+        f = self.f
+        if type(v) is bool:
+            return f.li(int(v)), BOOL
+        if type(v) is int:
+            if not INT64_MIN <= v <= INT64_MAX:
+                self.fail(e, f"integer literal {v} does not fit in int64")
+            return f.li(v), INT
+        if type(v) is float:
+            return f.lf(v), FLOAT
+        self.fail(e, f"constant of type {type(v).__name__}")
 
     def e_Constant(self, e):
-        v = e.value
-        if type(v) is bool:
-            return ("true" if v else "false"), BOOL
-        if type(v) is int:
-            return int_lit(v), INT
-        if type(v) is float:
-            return float_lit(v), FLOAT
-        self.fail(e, f"constant of type {type(v).__name__}")
+        return self.const(e.value, e)
 
     def e_Name(self, e):
         n = e.id
+        f = self.f
         if n in self.params:
             p = self.params[n]
             if p["seq"]:
                 self.fail(e, f"sequence `{n}` can only be indexed, iterated, or passed to len/min/max/sum")
-            return p["c"], p["ty"]
+            return (p["v"] if not self.dry else f.var(I if p["ty"] != FLOAT else F)), p["ty"]
         if n in self.local_names:
             if n not in self.vars:
                 raise _Unknown(n)
+            ty = self.vars[n]
+            if self.dry:
+                return f.var(F if ty == FLOAT else I), ty
             if n not in self.da:
-                self.emit(f"if (!v_{n}__set) return BFA_FALLBACK; /* UnboundLocalError */")
-            return "v_" + n, self.vars[n]
+                f.bri("eq", self.flags[n], 0, self.fb)  # UnboundLocalError
+            return self.locals[n], ty
         if n in self.consts:
             v = self.consts[n]
             if isinstance(v, dict) and "float" in v:
-                return float_lit(float.fromhex(v["float"])), FLOAT
-            if type(v) is bool:
-                return ("true" if v else "false"), BOOL
-            return int_lit(v), INT
+                return f.lf(float.fromhex(v["float"])), FLOAT
+            return self.const(v, e)
         self.fail(e, f"unknown name `{n}`")
 
     def e_UnaryOp(self, e):
+        f = self.f
         op = type(e.op).__name__
         if op == "Not":
-            return f"(!{self.truth(e.operand)})", BOOL
-        code, ty = self.expr(e.operand)
-        if ty == BOOL:
-            code, ty = f"(int64_t)({code})", INT
+            return self.truth(e), BOOL
+        v, ty = self.as_int(*self.expr(e.operand))
         if op == "UAdd":
-            return code, ty
+            return v, ty
         if op == "USub":
             if ty == FLOAT:
-                return f"(-({code}))", FLOAT
-            t = self.tmp(INT)
-            self.check(f"__builtin_sub_overflow((int64_t)0, (int64_t)({code}), &{t})")
-            return t, INT
+                return f.fun("neg", v), FLOAT
+            return f.neg_ovf(v, self.fb), INT
         if op == "Invert" and ty == INT:
-            return f"(~({code}))", INT
+            return f.not_(v), INT
         self.fail(e, f"unary {op} on {ty}")
 
     def pow_op(self, left, k, node):
         if not (isinstance(k, ast.Constant) and type(k.value) is int and 0 <= k.value <= 64):
             self.fail(node, "`**` is supported only with a constant integer exponent in [0, 64]")
-        code, ty = left
-        if ty == BOOL:
-            code, ty = f"(int64_t)({code})", INT
+        f = self.f
+        k = k.value
+        v, ty = self.as_int(*left)
         if ty == INT:
-            t = self.tmp(INT)
-            self.check(f"bfa_ipow({code}, {k.value}, &{t})")
-            return t, INT
-        t = self.tmp(FLOAT)
-        self.check(f"bfa_fpow({code}, {k.value}, &{t})")
-        return t, FLOAT
+            # square-and-multiply: every partial product divides a**k, so an
+            # overflow anywhere means a**k itself needs a bigint
+            if k == 0:
+                return f.li(1), INT
+            acc, base = None, v
+            while True:
+                if k & 1:
+                    acc = base if acc is None else f.ovf("mul", acc, base, self.fb)
+                k >>= 1
+                if not k:
+                    return acc, INT
+                base = f.ovf("mul", base, base, self.fb)
+        if k == 0:
+            return f.lf(1.0), FLOAT
+        r = f.call("pow", [v, f.lf(float(k))], ret=F)
+        # OverflowError: an infinite result from a finite base
+        ok = f.label()
+        inf = f.lf(float("inf"))
+        f.fbr("ne", f.fun("abs", r), inf, ok)
+        f.fbr("not_lt", f.fun("abs", v), inf, ok)
+        f.jmp(self.fb)
+        f.place(ok)
+        return r, FLOAT
 
     def e_BinOp(self, e):
         op = type(e.op).__name__
@@ -618,125 +829,204 @@ class Lowerer:
         return self.binop(op, left, right, e.right, e)
 
     def binop(self, op, left, right, right_node, node):
+        f = self.f
         (a, ta), (b, tb) = left, right
         if op in ("BitAnd", "BitOr", "BitXor") and ta == BOOL and tb == BOOL:
-            return f"({a} {BIN_SYM[op]} {b})", BOOL
-        if ta == BOOL:
-            a, ta = f"(int64_t)({a})", INT
-        if tb == BOOL:
-            b, tb = f"(int64_t)({b})", INT
+            return f.alu({"BitAnd": "and", "BitOr": "or", "BitXor": "xor"}[op], a, b), BOOL
+        a, ta = self.as_int(a, ta)
+        b, tb = self.as_int(b, tb)
         if op == "Pow":
             return self.pow_op(left, right_node, node)
         if ta == INT and tb == INT:
-            if op in CHECKED:
-                t = self.tmp(INT)
-                self.check(f"__builtin_{CHECKED[op]}_overflow((int64_t)({a}), (int64_t)({b}), &{t})")
-                return t, INT
-            helper = {"FloorDiv": "bfa_floordiv", "Mod": "bfa_mod", "LShift": "bfa_lshift", "RShift": "bfa_rshift"}
-            if op in helper:
-                t = self.tmp(INT)
-                self.check(f"{helper[op]}({a}, {b}, &{t})")
-                return t, INT
+            if op in ("Add", "Sub", "Mult"):
+                return f.ovf({"Add": "add", "Sub": "sub", "Mult": "mul"}[op], a, b, self.fb), INT
+            if op == "FloorDiv":
+                return self.floordiv(a, b, self.int_const(right_node)), INT
+            if op == "Mod":
+                return self.mod(a, b, self.int_const(right_node)), INT
+            if op == "LShift":
+                return self.lshift(a, b), INT
+            if op == "RShift":
+                return self.rshift(a, b), INT
             if op == "Div":
-                t = self.tmp(FLOAT)
-                self.check(f"bfa_truediv({a}, {b}, &{t})")
-                return t, FLOAT
+                for v in (a, b):
+                    f.bri("gt", v, EXACT53, self.fb)
+                    f.bri("lt", v, -EXACT53, self.fb)
+                f.bri("eq", b, 0, self.fb)  # ZeroDivisionError
+                return f.fop("div", f.i2f(a), f.i2f(b)), FLOAT
             if op in ("BitAnd", "BitOr", "BitXor"):
-                return f"({a} {BIN_SYM[op]} {b})", INT
+                return f.alu({"BitAnd": "and", "BitOr": "or", "BitXor": "xor"}[op], a, b), INT
             self.fail(node, f"operator {op} on ints")
         if ta in (INT, FLOAT) and tb in (INT, FLOAT):
-            a = f"(double)({a})" if ta == INT else a
-            b = f"(double)({b})" if tb == INT else b
+            a, b = self.to_float(a, ta), self.to_float(b, tb)
             if op in ("Add", "Sub", "Mult"):
-                return f"({a} {BIN_SYM[op]} {b})", FLOAT
+                return f.fop({"Add": "add", "Sub": "sub", "Mult": "mul"}[op], a, b), FLOAT
             if op in ("Div", "FloorDiv", "Mod"):
-                d = self.tmp(FLOAT)
-                self.emit(f"{d} = {b};")
-                self.check(f"{d} == 0.0 /* ZeroDivisionError */")
+                f.fbr("eq", b, f.lf(0.0), self.fb)  # ZeroDivisionError
                 if op == "Div":
-                    return f"({a} / {d})", FLOAT
-                fn = "bfa_ffloordiv_py" if op == "FloorDiv" else "bfa_fmod_py"
-                return f"{fn}({a}, {d})", FLOAT
+                    return f.fop("div", a, b), FLOAT
+                return (self.ffloordiv(a, b) if op == "FloorDiv" else self.fmod(a, b)), FLOAT
             self.fail(node, f"operator {op} on floats")
         self.fail(node, f"operator {op} on {ta} and {tb}")
 
+    # Python's integer operators, exactly
+    def floordiv(self, a, b, c=None):
+        """a // b, rounding toward negative infinity; c: b's value when it is a constant."""
+        f = self.f
+        if c is not None and 0 < c < (1 << 62) and c & (c - 1) == 0:
+            return f.shifti("sar", a, c.bit_length() - 1)  # an arithmetic shift floors
+        if c is None or c in (0, -1):
+            f.bri("eq", b, 0, self.fb)  # ZeroDivisionError
+            ok = f.label()
+            f.bri("ne", b, -1, ok)
+            f.bri("eq", a, INT64_MIN, self.fb)  # the quotient needs a bigint
+            f.place(ok)
+        q, r = f.var(I, "q"), f.var(I)
+        f.divmod(a, b, q=q, r=r)
+        done = f.label()
+        f.bri("eq", r, 0, done)
+        f.bri("ge", f.alu("xor", r, b), 0, done)
+        f.alui("sub", q, 1, d=q)
+        f.place(done)
+        return q
+
+    def mod(self, a, b, c=None):
+        """a % b with the sign of b; c: b's value when it is a constant."""
+        f = self.f
+        if c is not None and 0 < c < (1 << 62) and c & (c - 1) == 0:
+            return f.alui("and", a, c - 1)  # two's complement: the non-negative residue
+        r = f.var(I, "r")
+        minus_one, done = f.label(), f.label()
+        if c is None or c in (0, -1):
+            f.bri("eq", b, 0, self.fb)  # ZeroDivisionError
+            f.bri("eq", b, -1, minus_one)
+        f.divmod(a, b, r=r)
+        f.bri("eq", r, 0, done)
+        f.bri("ge", f.alu("xor", r, b), 0, done)
+        f.alu("add", r, b, d=r)
+        f.jmp(done)
+        f.place(minus_one)
+        f.li(0, d=r)
+        f.place(done)
+        return r
+
+    def lshift(self, a, k):
+        f = self.f
+        f.bri("lt", k, 0, self.fb)  # ValueError: negative shift count
+        r = f.var(I, "shl")
+        zero, done = f.label(), f.label()
+        f.bri("eq", a, 0, zero)
+        f.bri("ge", k, 63, self.fb)
+        f.shift("shl", a, k, d=r)
+        f.br("ne", f.shift("sar", r, k), a, self.fb)  # the result needs a bigint
+        f.jmp(done)
+        f.place(zero)
+        f.li(0, d=r)
+        f.place(done)
+        return r
+
+    def rshift(self, a, k):
+        f = self.f
+        f.bri("lt", k, 0, self.fb)  # ValueError: negative shift count
+        kk = f.copy(k)
+        ok = f.label()
+        f.bri("le", kk, 63, ok)
+        f.li(63, d=kk)  # a >> 63 is already -1 or 0
+        f.place(ok)
+        return f.shift("sar", a, kk)
+
+    # CPython's float_rem and _float_div_mod, operation for operation
+    def _sign_differs(self, x, y, L):
+        """Jump to L when (x < 0) != (y < 0)."""
+        f = self.f
+        z = f.lf(0.0)
+        f.br("ne", f.fset("lt", x, z), f.fset("lt", y, z), L)
+
+    def _copysign0(self, s, d):
+        f = self.f
+        bits = f.alui("and", f.fbits(s), A.s64(SIGN))
+        f.ibits(bits, d=d)
+
+    def fmod(self, vx, wx):
+        f = self.f
+        mod = f.var(F, "mod")
+        f.mov(mod, f.call("fmod", [vx, wx], ret=F))
+        zero, done, adjust = f.label(), f.label(), f.label()
+        f.fbr("eq", mod, f.lf(0.0), zero)
+        self._sign_differs(wx, mod, adjust)
+        f.jmp(done)
+        f.place(adjust)
+        f.fop("add", mod, wx, d=mod)
+        f.jmp(done)
+        f.place(zero)
+        self._copysign0(wx, mod)
+        f.place(done)
+        return mod
+
+    def ffloordiv(self, vx, wx):
+        f = self.f
+        mod = f.var(F, "mod")
+        f.mov(mod, f.call("fmod", [vx, wx], ret=F))
+        div = f.var(F, "div")
+        f.fop("div", f.fop("sub", vx, mod), wx, d=div)
+        nz_done, adjust = f.label(), f.label()
+        f.fbr("eq", mod, f.lf(0.0), nz_done)
+        self._sign_differs(wx, mod, adjust)
+        f.jmp(nz_done)
+        f.place(adjust)
+        f.fop("add", mod, wx, d=mod)
+        f.fop("sub", div, f.lf(1.0), d=div)
+        f.place(nz_done)
+        fd = f.var(F, "floordiv")
+        zero, done = f.label(), f.label()
+        f.fbr("eq", div, f.lf(0.0), zero)
+        f.mov(fd, f.call("floor", [div], ret=F))
+        f.fbr("not_gt", f.fop("sub", div, fd), f.lf(0.5), done)
+        f.fop("add", fd, f.lf(1.0), d=fd)
+        f.jmp(done)
+        f.place(zero)
+        self._copysign0(f.fop("div", vx, wx), fd)
+        f.place(done)
+        return fd
+
+    def f2i(self, x):
+        """int(x) for a float: ValueError/OverflowError or a bigint -> fallback."""
+        f = self.f
+        f.fbr("not_ge", x, f.lf(-2.0 ** 63), self.fb)
+        f.fbr("not_lt", x, f.lf(2.0 ** 63), self.fb)
+        return f.f2i(x)
+
     def e_BoolOp(self, e):
+        f = self.f
         is_and = isinstance(e.op, ast.And)
-        t = self.tmp(BOOL)
-        code, ty = self.expr(e.values[0])
-        if ty != BOOL:
-            self.fail(e, "`and`/`or` are supported only on bool operands (Python returns an operand)")
-        self.emit(f"{t} = {code};")
-        for v in e.values[1:]:
-            self.emit(f"if ({t if is_and else '!' + t}) {{")
-            self.ind += 1
-            code, ty = self.expr(v)
+        t = f.var(I, "boolop")
+        done = f.label()
+        for k, v in enumerate(e.values):
+            val, ty = self.expr(v)
             if ty != BOOL:
                 self.fail(e, "`and`/`or` are supported only on bool operands (Python returns an operand)")
-            self.emit(f"{t} = {code};")
-            self.ind -= 1
-            self.emit("}")
+            f.mov(t, val)
+            if k < len(e.values) - 1:
+                f.bri("eq" if is_and else "ne", t, 0, done)
+        f.place(done)
         return t, BOOL
-
-    def compare_pair(self, op, left, right, node):
-        if op not in CMP_SYM:
-            self.fail(node, f"comparison `{op}` is not supported")
-        (a, ta), (b, tb) = left, right
-        if ta == BOOL and tb != BOOL:
-            a, ta = f"(int64_t)({a})", INT
-        if tb == BOOL and ta != BOOL:
-            b, tb = f"(int64_t)({b})", INT
-        if ta == INT and tb == FLOAT:
-            ti = self.tmp(INT)
-            self.emit(f"{ti} = {a};")
-            self.check(f"{ti} > {EXACT53} || {ti} < -{EXACT53} /* exact int/float compare */")
-            a = f"(double){ti}"
-        elif ta == FLOAT and tb == INT:
-            ti = self.tmp(INT)
-            self.emit(f"{ti} = {b};")
-            self.check(f"{ti} > {EXACT53} || {ti} < -{EXACT53} /* exact int/float compare */")
-            b = f"(double){ti}"
-        return f"({a} {CMP_SYM[op]} {b})"
 
     def e_Compare(self, e):
-        left = self.expr(e.left)
-        if len(e.ops) == 1:
-            return self.compare_pair(type(e.ops[0]).__name__, left, self.expr(e.comparators[0]), e), BOOL
-        t = self.tmp(BOOL)
-        self.emit(f"{t} = true;")
-        depth = 0
-        for op, comp in zip(e.ops, e.comparators):
-            right = self.expr(comp)
-            rt = self.tmp(right[1])
-            self.emit(f"{rt} = {right[0]};")
-            right = (rt, right[1])
-            self.emit(f"{t} = {self.compare_pair(type(op).__name__, left, right, e)};")
-            self.emit(f"if ({t}) {{")
-            self.ind += 1
-            depth += 1
-            left = right
-        for _ in range(depth):
-            self.ind -= 1
-            self.emit("}")
-        return t, BOOL
+        return self.truth(e), BOOL
 
     def e_IfExp(self, e):
+        f = self.f
         tb, to = self.type_only(e.body), self.type_only(e.orelse)
         if tb != to:
             self.fail(e, f"conditional expression branches have different types ({tb}, {to})")
-        c = self.truth(e.test)
-        t = self.tmp(tb)
-        self.emit(f"if ({c}) {{")
-        self.ind += 1
-        code, _ = self.expr(e.body)
-        self.emit(f"{t} = {code};")
-        self.ind -= 1
-        self.emit("} else {")
-        self.ind += 1
-        code, _ = self.expr(e.orelse)
-        self.emit(f"{t} = {code};")
-        self.ind -= 1
-        self.emit("}")
+        t = f.var(F if tb == FLOAT else I, "ifexp")
+        other, done = f.label(), f.label()
+        self.branch(e.test, False, other)
+        f.mov(t, self.expr(e.body)[0])
+        f.jmp(done)
+        f.place(other)
+        f.mov(t, self.expr(e.orelse)[0])
+        f.place(done)
         return t, tb
 
     def e_Subscript(self, e):
@@ -746,38 +1036,66 @@ class Lowerer:
         if isinstance(e.slice, ast.Slice):
             self.fail(e, "slicing is not supported")
         idx = self.index(p, e.slice)
+        if self.dry:
+            return self.f.var(F if p["elem"] == FLOAT else I), p["elem"]
         return self.load_elem(p, idx)
 
     def reduce_seq(self, fn, p, e):
-        c = p["c"]
-        t = self.tmp(p["elem"])
+        f = self.f
+        if self.dry:
+            if fn == "sum" and p["elem"] != INT:
+                self.fail(e, "sum() over floats uses compensated summation in CPython; not lowered")
+            return f.var(F if p["elem"] == FLOAT else I), p["elem"]
+        k = f.var(I, "k")
+        top, end = f.label(), f.label()
         if fn == "sum":
             if p["elem"] != INT:
                 self.fail(e, "sum() over floats uses compensated summation in CPython; not lowered")
-            self.emit(f"{t} = 0;")
-            self.ntmp += 1
-            k = f"r{self.ntmp}"
-            self.emit(f"for (size_t {k} = 0; {k} < {c}_len; {k}++) "
-                      f"if (__builtin_add_overflow({t}, {self.load_elem(p, k)[0]}, &{t})) return BFA_FALLBACK;")
+            t = f.var(I, "sum")
+            f.li(0, d=t)
+            f.li(0, d=k)
+            f.place(top)
+            f.br("uge", k, p["len"], end)
+            f.ovf("add", t, self.load_elem(p, k)[0], self.fb, d=t)
+            f.alui("add", k, 1, d=k)
+            f.jmp(top)
+            f.place(end)
             return t, INT
-        self.check(f"{c}_len == 0 /* ValueError: empty sequence */")
-        self.emit(f"{t} = {self.load_elem(p, '0')[0]};")
-        self.ntmp += 1
-        k = f"r{self.ntmp}"
-        cmp = "<" if fn == "min" else ">"
-        self.emit(f"for (size_t {k} = 1; {k} < {c}_len; {k}++) {{ {CTYPE[p['elem']]} e_ = {self.load_elem(p, k)[0]}; "
-                  f"if (e_ {cmp} {t}) {t} = e_; }}")
+        f.bri("eq", p["len"], 0, self.fb)  # ValueError: empty sequence
+        t = f.var(F if p["elem"] == FLOAT else I, fn)
+        f.mov(t, self.load_elem(p, f.li(0))[0])
+        f.li(1, d=k)
+        f.place(top)
+        f.br("uge", k, p["len"], end)
+        x = self.load_elem(p, k)[0]
+        skip = f.label()
+        self._min_max_step(fn, x, t, p["elem"], skip)
+        f.place(skip)
+        f.alui("add", k, 1, d=k)
+        f.jmp(top)
+        f.place(end)
         return t, p["elem"]
+
+    def _min_max_step(self, fn, x, t, ty, skip):
+        """t = x if x < t (min) / x > t (max), as Python compares."""
+        f = self.f
+        cond = "lt" if fn == "min" else "gt"
+        if ty == FLOAT:
+            f.fbr(A.neg_fcond(cond), x, t, skip)
+        else:
+            f.br(A.NEG_INT[cond], x, t, skip)
+        f.mov(t, x)
 
     def e_Call(self, e):
         if e.keywords:
             self.fail(e, "keyword arguments are not supported")
-        f = e.func
+        f = self.f
+        fn = e.func
         args = e.args
-        if isinstance(f, ast.Name):
-            n = f.id
+        if isinstance(fn, ast.Name):
+            n = fn.id
             if n == "len" and len(args) == 1 and self.seq_param(args[0]):
-                return f"((int64_t){self.seq_param(args[0])['c']}_len)", INT
+                return self.seq_param(args[0])["len"], INT
             if n in ("min", "max", "sum") and len(args) == 1 and self.seq_param(args[0]):
                 return self.reduce_seq(n, self.seq_param(args[0]), e)
             if n in ("min", "max") and len(args) >= 2:
@@ -785,68 +1103,71 @@ class Lowerer:
                 ty = vals[0][1]
                 if any(v[1] != ty for v in vals) or ty == BOOL:
                     self.fail(e, f"{n}() of mixed or bool types returns one of the original objects; not lowered")
-                t = self.tmp(ty)
-                self.emit(f"{t} = {vals[0][0]};")
-                cmp = "<" if n == "min" else ">"
-                for code, _ in vals[1:]:
-                    v = self.tmp(ty)
-                    self.emit(f"{v} = {code};")
-                    self.emit(f"if ({v} {cmp} {t}) {t} = {v};")
+                if self.dry:
+                    return f.var(F if ty == FLOAT else I), ty
+                t = f.var(F if ty == FLOAT else I, n)
+                f.mov(t, vals[0][0])
+                for v, _ in vals[1:]:
+                    skip = f.label()
+                    self._min_max_step(n, v, t, ty, skip)
+                    f.place(skip)
                 return t, ty
             if len(args) != 1:
                 self.fail(e, f"{n}() with {len(args)} arguments is not supported")
             if n == "abs":
-                code, ty = self.expr(args[0])
+                v, ty = self.as_int(*self.expr(args[0]))
                 if ty == FLOAT:
-                    return f"fabs({code})", FLOAT
-                if ty == BOOL:
-                    code = f"(int64_t)({code})"
-                t = self.tmp(INT)
-                self.emit(f"{t} = {code};")
-                self.emit(f"if ({t} < 0 && __builtin_sub_overflow((int64_t)0, {t}, &{t})) return BFA_FALLBACK;")
+                    return f.fun("abs", v), FLOAT
+                t = f.copy(v)
+                done = f.label()
+                f.bri("ge", t, 0, done)
+                f.neg_ovf(t, self.fb, d=t)
+                f.place(done)
                 return t, INT
             if n == "int":
-                code, ty = self.expr(args[0])
-                if ty == INT:
-                    return code, INT
-                if ty == BOOL:
-                    return f"(int64_t)({code})", INT
-                t = self.tmp(INT)
-                self.check(f"bfa_f2i({code}, &{t})")
-                return t, INT
+                v, ty = self.as_int(*self.expr(args[0]))
+                return (v if ty == INT else self.f2i(v)), INT
             if n == "float":
-                code, ty = self.expr(args[0])
-                return (code if ty == FLOAT else f"(double)({code})"), FLOAT
+                v, ty = self.as_int(*self.expr(args[0]))
+                return self.to_float(v, ty), FLOAT
             if n == "bool":
                 return self.truth(args[0]), BOOL
             self.fail(e, f"call to `{n}` is not supported")
-        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and len(args) == 1:
-            fn = f.attr
-            code, ty = self.expr(args[0])
-            if ty == BOOL:
-                code, ty = f"(int64_t)({code})", INT
-            x = code if ty == FLOAT else f"(double)({code})"
-            if fn == "sqrt":
-                d = self.tmp(FLOAT)
-                self.emit(f"{d} = {x};")
-                self.check(f"{d} < 0.0 /* ValueError: math domain error */")
-                return f"sqrt({d})", FLOAT
-            if fn == "fabs":
-                return f"fabs({x})", FLOAT
-            if fn in ("isnan", "isinf", "isfinite"):
-                return f"({fn}({x}) != 0)", BOOL
-            if fn in ("floor", "ceil"):
-                if ty == INT:
-                    return code, INT
-                t = self.tmp(INT)
-                self.check(f"bfa_f2i({fn}({x}), &{t})")
-                return t, INT
-        self.fail(e, f"call to `{ast.unparse(f)}` is not supported")
+        if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and len(args) == 1:
+            # the analysis admits only attributes of the math module here
+            name = fn.attr
+            v, ty = self.as_int(*self.expr(args[0]))
+            if name in ("floor", "ceil") and ty == INT:
+                return v, INT
+            x = self.to_float(v, ty)
+            if name == "sqrt":
+                f.fbr("lt", x, f.lf(0.0), self.fb)  # ValueError: math domain error
+                return f.fun("sqrt", x), FLOAT
+            if name == "fabs":
+                return f.fun("abs", x), FLOAT
+            if name == "isnan":
+                return f.fset("uno", x, x), BOOL
+            if name == "isinf":
+                return f.fset("eq", f.fun("abs", x), f.lf(float("inf"))), BOOL
+            if name == "isfinite":
+                return f.fset("lt", f.fun("abs", x), f.lf(float("inf"))), BOOL
+            if name in ("floor", "ceil"):
+                return self.f2i(f.call(name, [x], ret=F)), INT
+        self.fail(e, f"call to `{ast.unparse(fn)}` is not supported")
 
 
-def lower(contract, prototype, fn_src, consts):
+def lower(contract, fn_src, consts, target):
+    """Assembly text of the kernel for `contract` on `target` (a bfa_asm.Target)."""
     tree = ast.parse(fn_src)
     fn = tree.body[0]
-    lw = Lowerer(contract, fn, consts)
+    lw = Lowerer(contract, fn, consts, target)
+    sc = lw.scratch = A.Func(A.Module(target), "scratch")
+    lw.fb = sc.label()
+    for i in lw.params.values():
+        if i["seq"]:
+            i["ptr"], i["len"] = sc.var(I), sc.var(I)
+        else:
+            i["v"] = sc.var(F if i["ty"] == FLOAT else I)
     lw.infer()
-    return lw.gen(prototype)
+    lw.da = set(lw.vars) - lw.local_names
+    return lw.gen()

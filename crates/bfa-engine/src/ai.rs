@@ -1,12 +1,11 @@
 //! AI candidate generators.
 //!
 //! Models are interchangeable and untrusted. A provider only turns a prompt
-//! into text; the engine extracts one code block plus declared assumptions,
-//! and everything after that (compilation, assumption audit, differential
+//! into text; the engine extracts one assembly block plus declared
+//! assumptions, and everything after that (assembly, assumption audit, differential
 //! testing, fuzzing, memory checks, benchmarks) is the same as for any other
 //! candidate. The model never sees the held-out verification seed.
 
-use crate::codegen::SourceLang;
 use crate::config::AiCfg;
 use crate::proc;
 use anyhow::{anyhow, bail, Context, Result};
@@ -204,7 +203,7 @@ impl Provider for CommandProvider {
 /// What a model returned, before any verification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Proposal {
-    pub lang: SourceLang,
+    /// The assembly file.
     pub source: String,
     pub assumptions: Vec<String>,
     pub rationale: String,
@@ -244,7 +243,7 @@ pub fn parse_response(text: &str) -> Result<Proposal> {
             rationale = v["rationale"].as_str().unwrap_or("").to_string();
         }
     }
-    Ok(Proposal { lang: SourceLang::Asm, source: code.1.clone(), assumptions, rationale })
+    Ok(Proposal { source: code.1.clone(), assumptions, rationale })
 }
 
 pub const SYSTEM_PROMPT: &str = "You write candidate native implementations for BlazinglyFastAnything, an \
@@ -254,25 +253,30 @@ the CPU features its instructions use, differential-tested against the original 
 never see, fuzzed, run under guard pages, and benchmarked on real hardware with statistics. Only correct and \
 measurably faster code survives.\n\
 Rules:\n\
-1. Implement exactly the given prototype. Return BFA_OK after writing *out, or BFA_FALLBACK for any input \
+1. Implement exactly the given register-level ABI. Return BFA_OK (0) after storing the result through the out \
+pointer, or BFA_FALLBACK (1) for any input \
 whose result you cannot reproduce exactly (overflow, exceptions, unusual values); the original then runs.\n\
 2. Match the reference bit-for-bit (integer results, float rounding, -0.0, NaN behaviour) unless the contract \
 lists an approved float tolerance. No reassociation of float sums without it.\n\
 3. Pointers may be NULL when the length is 0. Buffers are aligned only to their element size and are \
-immediately followed by unmapped memory: never read past the end. Never write to const inputs.\n\
-4. No global state, I/O, threads, system calls or calls to other functions. You may use any instruction of the \
+immediately followed by unmapped memory: never read past the end. Never write to read-only inputs, and \
+preserve every callee-saved register (a guard harness checks both on every call).\n\
+4. No global state, I/O, threads or system calls; the only calls allowed are to the C math library (libm). \
+You may use any instruction of the \
 listed CPU features; the instructions you use decide which CPUs the kernel runs on. No bytes in code sections \
 (.byte/.inst): they count as needing every feature.\n\
 5. Answer with one ```asm block holding the complete assembly file for the target (GNU assembler syntax, AT&T \
-on x86-64). It must define the global symbol from the header with the platform's C calling convention (the \
-header documents the ABI), and it is assembled as-is: what you write is what is verified and shipped. C and \
-LLVM IR answers are rejected. Then one ```json block: {\"assumptions\": [fact ids you rely on beyond the \
+on x86-64). It must define the global symbol the ABI names, take its arguments in the registers listed, and \
+it is assembled as-is: what you write is what is verified and shipped. C and LLVM IR answers are rejected. Then one ```json block: {\"assumptions\": [fact ids you rely on beyond the \
 language facts], \"rationale\": \"...\"}. Only cite fact ids that appear in the contract; invented \
 preconditions are rejected.";
 
 pub struct PromptContext<'a> {
     pub contract: &'a bfa_core::Contract,
     pub target: String,
+    /// `x86_64` or `aarch64`, and `linux` or `macos`: the ABI's registers and symbol name.
+    pub arch: &'a str,
+    pub os: &'a str,
     pub parent_result: Option<String>,
     /// The parent's assembly (the file that was measured).
     pub parent_asm: Option<String>,
@@ -285,7 +289,7 @@ pub fn build_prompt(cx: &PromptContext) -> String {
     let c = cx.contract;
     let mut p = String::new();
     p.push_str(&format!("# Function\n{}\n\n```python\n{}\n```\n\n", c.summary(), c.source.trim()));
-    p.push_str(&format!("# Kernel ABI (bfa_kernel.h)\n```c\n{}\n```\n\n", c.header()));
+    p.push_str(&format!("# Kernel ABI\n```text\n{}```\n\n", c.abi(cx.arch, cx.os)));
     p.push_str("# Contract facts (id — provenance — statement)\n");
     for f in &c.facts {
         p.push_str(&format!("- `{}` — {:?}{} — {}\n", f.id, f.provenance, if f.guarded { ", runtime-guarded" } else { "" }, f.text));
@@ -326,7 +330,6 @@ mod tests {
     fn parses_assembly_and_assumptions() {
         let r = "Here you go.\n```asm\n\t.globl\tf\nf:\n\txorl\t%eax, %eax\n\tret\n```\n```json\n{\"assumptions\": [\"dev.domain.xs\"], \"rationale\": \"SIMD\"}\n```\n";
         let p = parse_response(r).unwrap();
-        assert_eq!(p.lang, SourceLang::Asm);
         assert!(p.source.contains("xorl"));
         assert_eq!(p.assumptions, vec!["dev.domain.xs".to_string()]);
         assert_eq!(p.rationale, "SIMD");

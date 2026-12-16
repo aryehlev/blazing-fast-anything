@@ -13,7 +13,7 @@
 //! that is not a language/developer fact, or an inferred fact the developer
 //! approved, blocks acceptance.
 
-use crate::types::{c_ident, RetTy, Ty};
+use crate::types::{RetTy, Scalar, Ty};
 use crate::value::ComparePolicy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -48,9 +48,6 @@ pub struct Param {
     pub name: String,
     #[serde(rename = "type")]
     pub ty: Ty,
-    /// C identifier used at the kernel ABI (filled by `Contract::normalize`).
-    #[serde(default)]
-    pub c_name: String,
 }
 
 /// A number in a domain bound: integers stay exact.
@@ -172,18 +169,77 @@ impl AssumptionCheck {
     }
 }
 
+/// Register class of a kernel argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgClass {
+    /// Integers, booleans, addresses and lengths.
+    Int,
+    Float,
+}
+
+impl ArgClass {
+    pub fn of(s: Scalar) -> ArgClass {
+        if s.is_float() {
+            ArgClass::Float
+        } else {
+            ArgClass::Int
+        }
+    }
+}
+
+/// One kernel argument, in ABI order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AbiArg {
+    pub class: ArgClass,
+    pub name: String,
+    pub what: String,
+}
+
+fn scalar_meaning(s: Scalar) -> String {
+    match s {
+        Scalar::Bool => "bool (only the low byte is defined: 0 or 1)".into(),
+        Scalar::F32 => "f32 (the low 32 bits of the register)".into(),
+        Scalar::F64 => "f64".into(),
+        s if s.abi_size() < 8 => format!("{s} (only the low {} bits are defined)", s.abi_size() * 8),
+        s => format!("{s} scalar"),
+    }
+}
+
+/// The registers of the kernel ABI on one architecture.
+pub struct AbiRegs {
+    pub convention: &'static str,
+    pub int: &'static [&'static str],
+    pub float: &'static [&'static str],
+    pub ret: &'static str,
+    pub preserve: &'static str,
+}
+
+impl AbiRegs {
+    pub fn of(arch: &str) -> Option<AbiRegs> {
+        match arch {
+            "x86_64" => Some(AbiRegs {
+                convention: "System V AMD64",
+                int: &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+                float: &["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"],
+                ret: "eax",
+                preserve: "rbx, rbp, r12-r15 and rsp, the MXCSR and x87 control bits, and a clear direction flag",
+            }),
+            "aarch64" => Some(AbiRegs {
+                convention: "AAPCS64",
+                int: &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
+                float: &["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"],
+                ret: "w0",
+                preserve: "x19-x29, sp, the low 64 bits of d8-d15, and FPCR",
+            }),
+            _ => None,
+        }
+    }
+}
+
 impl Contract {
     /// Fill derived fields and synthesize developer facts from the domain and
     /// comparison policy. Idempotent.
     pub fn normalize(&mut self) {
-        let mut used = std::collections::HashSet::new();
-        for p in &mut self.params {
-            let mut c = c_ident(&p.name);
-            while !used.insert(c.clone()) {
-                c.push('_');
-            }
-            p.c_name = c;
-        }
         self.facts.retain(|f| !f.id.starts_with("dev."));
         for (name, d) in &self.domain {
             self.facts.push(Fact {
@@ -264,46 +320,77 @@ impl Contract {
         out
     }
 
-    /// Kernel ABI v1 prototype, without trailing semicolon.
-    pub fn c_prototype(&self) -> String {
-        let mut args: Vec<String> = vec![];
+    /// The kernel's arguments in ABI order: per scalar parameter one value,
+    /// per sequence its address and its length, then the result's address.
+    pub fn abi_args(&self) -> Vec<AbiArg> {
+        let mut v = vec![];
+        let mut push = |class, name: String, what: String| v.push(AbiArg { class, name, what });
         for p in &self.params {
-            let ct = p.ty.elem().c_type();
+            let e = p.ty.elem();
             match p.ty {
-                Ty::Scalar(_) => args.push(format!("{ct} {}", p.c_name)),
-                Ty::Slice(_) => {
-                    args.push(format!("const {ct}* {}", p.c_name));
-                    args.push(format!("size_t {}_len", p.c_name));
-                }
-                Ty::MutSlice(_) => {
-                    args.push(format!("{ct}* {}", p.c_name));
-                    args.push(format!("size_t {}_len", p.c_name));
+                Ty::Scalar(s) => push(ArgClass::of(s), p.name.clone(), scalar_meaning(s)),
+                Ty::Slice(_) | Ty::MutSlice(_) => {
+                    let access = if p.ty.is_mut() { "read and written in place" } else { "read-only" };
+                    push(
+                        ArgClass::Int,
+                        p.name.clone(),
+                        format!("address of the first element ({access}, {e} elements of {} byte(s); may be NULL when empty)", e.abi_size()),
+                    );
+                    push(ArgClass::Int, format!("{}_len", p.name), "number of elements (u64)".into());
                 }
             }
         }
         if let RetTy::Scalar(s) = self.returns {
-            args.push(format!("{}* out", s.c_type()));
+            push(ArgClass::Int, "out".into(), format!("where to store the result ({s}, {} byte(s)) before returning BFA_OK", s.abi_size()));
         }
-        if args.is_empty() {
-            args.push("void".into());
-        }
-        format!("int32_t {}({})", self.symbol, args.join(", "))
+        v
     }
 
-    /// The header every candidate is compiled against. A candidate whose
-    /// definition disagrees with this prototype fails to compile, which is the
-    /// first ABI check.
-    pub fn header(&self) -> String {
-        let mut h = String::new();
-        let _ = writeln!(h, "/* Generated by BlazinglyFastAnything — kernel ABI v1. Do not edit. */");
-        let _ = writeln!(h, "/* Contract: {} ({}) */", self.function, self.language);
-        h.push_str(
-            "#ifndef BFA_KERNEL_H\n#define BFA_KERNEL_H\n#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\
-             #define BFA_OK 0\n#define BFA_FALLBACK 1\n#define BFA_EXPORT __attribute__((visibility(\"default\")))\n",
-        );
-        let _ = writeln!(h, "BFA_EXPORT {};", self.c_prototype());
-        h.push_str("#endif\n");
-        h
+    /// Whether every argument fits in a register on `arch`, as the ABI requires.
+    pub fn abi_fits(&self, arch: &str) -> Result<(), String> {
+        let regs = AbiRegs::of(arch).ok_or_else(|| format!("no kernel ABI for {arch}"))?;
+        let args = self.abi_args();
+        for (class, have, what) in [(ArgClass::Int, regs.int.len(), "integer/pointer"), (ArgClass::Float, regs.float.len(), "floating-point")] {
+            let n = args.iter().filter(|a| a.class == class).count();
+            if n > have {
+                return Err(format!(
+                    "{}: {n} {what} arguments, but the kernel ABI on {arch} passes every argument in a register and has {have}",
+                    self.function
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The kernel ABI on `arch`, register by register: what a kernel written
+    /// by hand or by a model has to implement.
+    pub fn abi(&self, arch: &str, os: &str) -> String {
+        let Some(regs) = AbiRegs::of(arch) else { return format!("no kernel ABI for {arch}") };
+        let mut t = String::new();
+        let mangled = if os == "macos" { format!(" (Mach-O symbol `_{}`)", self.symbol) } else { String::new() };
+        let _ = writeln!(t, "Kernel ABI v1 on {arch} ({}); every argument travels in a register.", regs.convention);
+        let _ = writeln!(t, "symbol  `{}`{mangled}: global, exported", self.symbol);
+        let (mut ni, mut nf) = (0, 0);
+        for a in self.abi_args() {
+            let reg = match a.class {
+                ArgClass::Int => {
+                    ni += 1;
+                    regs.int.get(ni - 1).copied()
+                }
+                ArgClass::Float => {
+                    nf += 1;
+                    regs.float.get(nf - 1).copied()
+                }
+            };
+            let _ = writeln!(t, "{:<7} {}: {}", reg.unwrap_or("(none)"), a.name, a.what);
+        }
+        let _ = writeln!(t, "{:<7} status: 0 = BFA_OK (result stored), 1 = BFA_FALLBACK (the caller runs the original instead)", regs.ret);
+        let _ = writeln!(t, "Preserve {}; the guard harness checks them on every call.", regs.preserve);
+        t.push_str("Touch no byte outside the inputs and the result: inputs end flush against an unmapped page, and read-only inputs are mapped read-only.\n");
+        if let Err(e) = self.abi_fits(arch) {
+            let _ = writeln!(t, "Does not fit: {e}.");
+        }
+        t
     }
 
     /// Stable content hash: anything that changes what "correct" means changes it.
@@ -332,7 +419,7 @@ mod tests {
             function: "k.sum_squares".into(),
             language: "python".into(),
             symbol: "bfa_k_sum_squares".into(),
-            params: vec![Param { name: "xs".into(), ty: Ty::Slice(Scalar::BigInt), c_name: String::new() }],
+            params: vec![Param { name: "xs".into(), ty: Ty::Slice(Scalar::BigInt) }],
             returns: RetTy::Scalar(Scalar::BigInt),
             facts: vec![
                 Fact {
@@ -357,10 +444,21 @@ mod tests {
     }
 
     #[test]
-    fn prototype_and_header() {
+    fn abi_is_described_register_by_register() {
         let c = sample();
-        assert_eq!(c.c_prototype(), "int32_t bfa_k_sum_squares(const int64_t* xs, size_t xs_len, int64_t* out)");
-        assert!(c.header().contains("#define BFA_FALLBACK 1"));
+        let x = c.abi("x86_64", "linux");
+        assert!(x.contains("rdi     xs: address of the first element (read-only, bigint elements of 8 byte(s)"), "{x}");
+        assert!(x.contains("rsi     xs_len: number of elements"));
+        assert!(x.contains("rdx     out: where to store the result"));
+        assert!(x.contains("eax     status: 0 = BFA_OK"));
+        let a = c.abi("aarch64", "macos");
+        assert!(a.contains("x2      out:") && a.contains("_bfa_k_sum_squares") && a.contains("x19-x29"), "{a}");
+        let mut wide = sample();
+        wide.params = (0..4).map(|i| Param { name: format!("s{i}"), ty: Ty::Slice(Scalar::F64) }).collect();
+        assert!(wide.abi_fits("x86_64").unwrap_err().contains("9 integer/pointer arguments"));
+        assert!(wide.abi_fits("aarch64").unwrap_err().contains("has 8"));
+        wide.params.pop();
+        assert!(wide.abi_fits("aarch64").is_ok() && wide.abi_fits("x86_64").is_err());
     }
 
     #[test]

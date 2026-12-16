@@ -12,7 +12,7 @@ candidate id and of the kernel manifest (`bfa_native/kernels.json`).
   "function": "kernels.collatz_steps",
   "language": "python",
   "symbol": "bfa_kernels_collatz_steps",
-  "params": [{"name": "n", "type": "bigint", "c_name": "n"}],
+  "params": [{"name": "n", "type": "bigint"}],
   "returns": "bigint",
   "facts": [
     {"id": "lang.py.int_unbounded", "provenance": "language", "text": "..."},
@@ -52,7 +52,7 @@ min = -1e6                           # element bounds for sequences
 max = 1e6
 max_len = 100000
 allow_nan = false
-[kernel.compare]                     # approve float tolerance (unlocks FMA/reassociation flags)
+[kernel.compare]                     # approve a float tolerance (lets a kernel reassociate sums or use FMA)
 float_ulps = 4
 ```
 
@@ -72,30 +72,31 @@ inconclusive. A float tolerance must be approved in the contract.
 
 These are the native lab's gates: they judge a kernel's assembly against the
 contract. Every candidate is judged as its `kernel.s`, the file a port
-ships (the lowering is generated as assembly by the compiler; hand-written
-and model-written kernels are assembly). `bfa verify` re-runs them on the kernel in the attempt's patch and
+ships. All of them are written as assembly: the lowering writes it straight
+from the Python function, and hand-written and model-written kernels are
+assembly files. Nothing is compiled. `bfa verify` re-runs the gates on the
+kernel in the attempt's patch and
 then judges the whole change (tests, replay of captured calls, planted bugs,
 workloads, timing); see the README.
 
 | Gate | What it does | Run for |
 |---|---|---|
-| Compilation & ABI | generate `kernel.s` (for the lowering), assemble it, link with the glue built against the generated header, check the exported symbol | every candidate |
+| Assembly & ABI | read the instructions: they must exist on this CPU and be allowed by `[native] cpu`; assemble `kernel.s` and the generated `glue.s`, link them, check the exported symbol | every candidate |
 | Assumption audit | declared assumptions ⊆ usable contract facts | every candidate |
-| Guard-page harness | a separate C driver calls the kernel on the corpus with inputs flush against `PROT_NONE` pages and read-only inputs `mprotect`ed; NULL for empty sequences | every candidate (before it is ever loaded in-process) |
+| Guard-page harness | a child process (`bfa __guard`) calls the kernel on the corpus through an assembly trampoline. Inputs sit flush against `PROT_NONE` pages, read-only inputs are `mprotect`ed, empty sequences are NULL, and the result buffer has exactly its size. Canaries in every callee-saved register (rbx, rbp, r12–r15; x19–x29, d8–d15), the stack pointer and the floating-point control state (MXCSR, x87 CW, DF; FPCR) are checked after every call | every candidate (before it is ever loaded in-process) |
 | Differential | randomized + captured + benchmark inputs vs. the reference | every candidate |
 | Edge cases & fuzzing | boundary values, special floats, empty/one-element, beyond-int64, then mutation fuzzing | every candidate |
 | Held-out differential | a fresh seed and longer inputs, never seen by the search | finalists |
-| ASan/UBSan | the lowering the compiler started from, rebuilt with sanitizers (not possible for hand-written or model-written assembly, nor for a port's `kernel.s` in `bfa verify`) | finalists in the search |
 | Formal / exhaustive | every input of a finite developer domain | finalists |
 | Project tests | `[checks] test` in the trial checkout with the port built (must pass on the original first) | `bfa verify` |
 | Replay + workloads | captured calls, generated cases and the workloads' output, original vs trial | `bfa verify` |
 
 | Level | Requires |
 |---|---|
-| V0 Builds | Compilation & ABI |
+| V0 Builds | Assembly & ABI |
 | V1 Differential | + assumption audit, differential |
 | V2 Hardened | + edge cases & fuzzing |
-| V3 Memory-safe | + guard-page harness (and sanitizers if they ran, which must pass) |
+| V3 Memory-safe | + guard-page harness (memory and calling convention) |
 | V4 Integrated | + project tests and/or replay passed in `bfa verify` (at least one ran, none failed) |
 | V5 Proven | + formal/exhaustive equivalence over the declared domain |
 

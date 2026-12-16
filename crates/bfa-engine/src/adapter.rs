@@ -20,6 +20,7 @@ pub const PROTOCOL_VERSION: u64 = 1;
 const PYTHON_ADAPTER: &[(&str, &str)] = &[
     ("bfa_adapter.py", include_str!("../../../adapters/python/bfa_adapter.py")),
     ("bfa_analysis.py", include_str!("../../../adapters/python/bfa_analysis.py")),
+    ("bfa_asm.py", include_str!("../../../adapters/python/bfa_asm.py")),
     ("bfa_glue.py", include_str!("../../../adapters/python/bfa_glue.py")),
     ("bfa_lower.py", include_str!("../../../adapters/python/bfa_lower.py")),
     ("bfa_replay.py", include_str!("../../../adapters/python/bfa_replay.py")),
@@ -297,7 +298,21 @@ pub fn signal_name(sig: i32) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::shell_words;
+    use super::{shell_words, PYTHON_ADAPTER};
+
+    #[test]
+    fn every_adapter_module_is_embedded() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/python");
+        for sub in ["", "port"] {
+            for e in std::fs::read_dir(dir.join(sub)).unwrap().flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.ends_with(".py") {
+                    let rel = if sub.is_empty() { name } else { format!("{sub}/{name}") };
+                    assert!(PYTHON_ADAPTER.iter().any(|(n, _)| *n == rel), "{rel} is not embedded in the bfa binary");
+                }
+            }
+        }
+    }
 
     #[test]
     fn splits_like_a_shell() {

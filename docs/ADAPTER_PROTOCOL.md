@@ -51,17 +51,26 @@ An **outcome** of one call is
 
 Portable parameter types: scalars `bigint i64 i32 u64 u32 u8 f64 f32 bool`,
 `slice<T>` and `mut_slice<T>`; return types are a scalar or `void`.
-Kernel ABI v1:
+Kernel ABI v1 is defined at the level of registers, because kernels are
+assembly. The kernel is a global symbol `bfa_<symbol>` (`_bfa_<symbol>` in
+Mach-O). Its arguments, in order, are:
 
-```c
-int32_t bfa_<symbol>(<params>..., <ret>* out);   // returns BFA_OK (0) or BFA_FALLBACK (1)
-// slice<T>      → const T* p, size_t p_len     (NULL allowed when p_len == 0)
-// mut_slice<T>  → T* p, size_t p_len
-// bigint        → int64_t (the glue falls back when a value does not fit)
-```
+* one value per scalar parameter;
+* for each `slice<T>` / `mut_slice<T>`: the address of the first element
+  (it may be NULL when the length is 0), then the element count;
+* the address to store the result to, unless the return type is `void`.
 
-The engine generates `bfa_kernel.h` from the contract. A candidate whose
-definition disagrees with the prototype does not compile.
+`bigint` crosses as a 64-bit integer, and the glue falls back when a value
+does not fit. A `bool` has only its low byte defined, and narrower integers
+only their low bits. Integers, addresses and lengths go in the integer
+registers in order: `rdi rsi rdx rcx r8 r9` on x86-64, `x0`–`x7` on AArch64.
+Floats go in `xmm0`–`xmm7` or `d0`–`d7` (`f32` in the low 32 bits). Every
+argument travels in a register: a contract that needs more is not ported.
+The status comes back in `eax`/`w0`: 0 is `BFA_OK` (the result is stored),
+1 is `BFA_FALLBACK` (the original runs). The callee-saved registers of the
+platform convention (System V AMD64, AAPCS64) must be preserved, and the
+guard harness checks them. `bfa contract F` prints this for one function,
+register by register, and the same text heads every port's `kernel.s`.
 
 ## Methods
 
@@ -69,7 +78,7 @@ definition disagrees with the prototype does not compile.
 
 | Method | Params | Result |
 |---|---|---|
-| `initialize` | `root`, `state_dir`, `pin_cpu` | `protocol` (=1), `name`, `version`, `language`, `runtime`, `capabilities` [...], `glue` {`cflags`, `ldflags`} |
+| `initialize` | `root`, `state_dir`, `pin_cpu` | `protocol` (=1), `name`, `version`, `language`, `runtime`, `capabilities` [...], `glue` {`ldflags`} |
 | `shutdown` | — | `{}` |
 | `profile` | `script` or `module`, `args` | `{wall_s, profiled_s, functions: [{function, file, name, line, calls, self, total, self_frac, cum_frac, portable, callers}]}`, sorted by self time |
 | `capture` | `functions`, `script` or `module`, `args`, `limit`, `seed`, `general` | `{samples: {function: [[args]...]}, calls, skipped, distinct}`: arguments are encoded before the call so later mutation cannot change them |
@@ -105,8 +114,8 @@ bugs).
 |---|---|---|
 | `discover` | — | `functions`: [{`function`, `file`, `line`, `supported`, `signature`, `lowerable`, `reason`}] |
 | `inspect` | `function` | a contract (see CONTRACTS.md) |
-| `lower` | `contract`, `prototype` | `{language: "c", source, notes}` or `{unsupported: reason}`: the optional deterministic seed |
-| `glue` | `contract`, `ext_name` | `{language: "c", source, cflags, ldflags}`: boundary glue linked with the kernel into one extension |
+| `lower` | `contract`, `target` {`arch`, `os`} | `{language: "asm", source, notes}` or `{unsupported: reason}`: the optional deterministic seed, an assembly file for that target |
+| `glue` | `contract`, `ext_name`, `target` {`arch`, `os`} | `{language: "asm", source, ldflags}`: the boundary glue, as assembly for that target, assembled and linked with the kernel into one extension |
 | `load_corpus` | `id`, `contract`, `cases` | `{cases: n}` |
 | `execute` | `function`, `impl`, `corpus`, `timeout_ms` | `{outcomes}` |
 | `bench` | `function`, `impl`, `corpus`, `inner` | `{ns}` |
@@ -125,7 +134,10 @@ their output.
 
 ## Glue obligations
 
-The glue an adapter generates must:
+Kernels and glue are both assembly: the engine only assembles and links
+(`cc -c file.s`, then `cc -shared`), and compiles nothing. The engine rejects
+a `lower` or `glue` answer in any other language. The glue an adapter
+generates must:
 
 1. accept only argument representations it can convert exactly, and run the
    original for anything else;
@@ -147,7 +159,7 @@ the module is imported, the hook calls
 2. checks the kernel's `target` (arch, OS, and the instruction-set
    extensions BFA read from the kernel's instructions) against this machine;
 3. loads `_build/<ext>`, built by `bfa_native/build.py`, which assembles
-   `kernel.s` and compiles the glue;
+   `kernel.s` and `glue.s` and links them;
 4. binds the original function for fallback;
 5. replaces the global name with the native entry point.
 

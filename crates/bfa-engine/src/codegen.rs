@@ -1,12 +1,13 @@
-//! Candidates and native code generation.
+//! Candidates and native builds.
 //!
-//! Assembly is the artifact. A candidate is written as C, LLVM IR or
-//! assembly; C and IR are compiled to assembly (`kernel.s`) first, and the
-//! kernel object is always assembled from that file. So the instructions the
-//! lab measures and verifies are exactly the instructions a port ships, and
-//! assembly-level search (`crate::asm`) edits the same file. Each candidate
-//! is linked with the adapter's boundary glue into one shared library that
-//! the adapter loads in place of the original.
+//! Assembly is the artifact and the only kernel language. A candidate is an
+//! assembly file (`kernel.s`): BFA's own lowering writes one directly, a
+//! developer or a model writes one by hand, and assembly-level search
+//! (`crate::asm`) edits one. A build assembles it, assembles the adapter's
+//! boundary glue (also assembly) and links the two into one shared library
+//! that the adapter loads in place of the original. The toolchain only
+//! assembles and links: nothing is compiled, and the instructions the lab
+//! measures and verifies are exactly the instructions a port ships.
 
 use crate::proc;
 use crate::toolchain::Toolchain;
@@ -17,102 +18,45 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SourceLang {
-    C,
-    Asm,
-    #[serde(rename = "llvm-ir")]
-    LlvmIr,
-}
-
-impl SourceLang {
-    pub fn ext(self) -> &'static str {
-        match self {
-            SourceLang::C => "c",
-            SourceLang::Asm => "s",
-            SourceLang::LlvmIr => "ll",
-        }
-    }
-
-    pub fn from_path(p: &Path) -> Option<SourceLang> {
-        match p.extension()?.to_str()? {
-            "c" | "h" => Some(SourceLang::C),
-            "s" | "S" | "asm" => Some(SourceLang::Asm),
-            "ll" => Some(SourceLang::LlvmIr),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Candidate {
     pub id: String,
-    /// Which generator produced it: `lowering`, `user:<file>`, `ai:<model>`,
-    /// `flags`, or `<origin>+asm:<edit>` for an assembly-level edit.
+    /// Who wrote it: `lowering`, `stub`, `user:<file>`, `ai:<model>`, `patch`,
+    /// or `<origin>+asm:<edit>` for an assembly-level edit.
     pub origin: String,
     pub parent: Option<String>,
-    pub lang: SourceLang,
+    /// The assembly.
     pub source: String,
-    pub flags: Vec<String>,
     /// Contract fact ids the candidate declares it relies on.
     pub assumptions: Vec<String>,
     pub rationale: String,
-    /// For assembly derived from compiler output: the C/IR it was compiled from.
-    #[serde(default)]
-    pub upstream: Option<Upstream>,
-}
-
-/// The C or LLVM IR an assembly candidate was compiled from, before edits.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Upstream {
-    pub lang: SourceLang,
-    pub source: String,
-    pub flags: Vec<String>,
-    pub origin: String,
 }
 
 impl Candidate {
-    pub fn new(contract: &Contract, tc: &Toolchain, origin: &str, parent: Option<String>, lang: SourceLang, source: String, flags: Vec<String>) -> Candidate {
-        let id = hash_parts([
-            contract.hash().as_bytes(),
-            tc.fingerprint().as_bytes(),
-            format!("{lang:?}").as_bytes(),
-            source.as_bytes(),
-            flags.join(" ").as_bytes(),
-        ]);
-        Candidate { id, origin: origin.into(), parent, lang, source, flags, assumptions: vec![], rationale: String::new(), upstream: None }
+    pub fn new(contract: &Contract, tc: &Toolchain, origin: &str, parent: Option<String>, source: String) -> Candidate {
+        let id = hash_parts([contract.hash().as_bytes(), tc.fingerprint().as_bytes(), source.as_bytes()]);
+        Candidate { id, origin: origin.into(), parent, source, assumptions: vec![], rationale: String::new() }
     }
 
-    /// The C/IR this candidate's assembly is compiled from: itself, or the
-    /// upstream of an assembly edit. `None` for assembly written by hand or
-    /// by a model.
-    pub fn compiled_from(&self) -> Option<Upstream> {
-        match self.lang {
-            SourceLang::Asm => self.upstream.clone(),
-            lang => Some(Upstream { lang, source: self.source.clone(), flags: self.flags.clone(), origin: self.origin.clone() }),
-        }
-    }
-
-    /// One line on where the assembly came from.
-    pub fn provenance(&self, tc: &Toolchain) -> String {
-        let seed = |origin: &str| -> String {
-            match origin.split('+').next().unwrap_or(origin) {
-                "lowering" => "BFA's exact lowering of the Python function".into(),
-                "stub" => "a stub that hands every call back to Python (BFA_FALLBACK)".into(),
-                o => o.strip_prefix("user:").map_or_else(|| o.to_string(), str::to_string),
-            }
+    /// One line on who wrote the assembly.
+    pub fn provenance(&self) -> String {
+        let (seed, edit) = match self.origin.split_once("+asm:") {
+            Some((s, e)) => (s, Some(e)),
+            None => (self.origin.as_str(), None),
         };
-        let compiler = |flags: &[String]| format!("{} with `{}`", tc.cc_version, flags.join(" "));
-        match (self.lang, &self.upstream) {
-            (SourceLang::Asm, Some(up)) => format!(
-                "Generated by {} from {}, then edited at the assembly level ({})",
-                compiler(&up.flags),
-                seed(&up.origin),
-                self.origin.split_once("+asm:").map_or(self.origin.as_str(), |(_, e)| e)
-            ),
-            (SourceLang::Asm, None) => format!("Written as assembly ({})", self.origin),
-            _ => format!("Generated by {} from {}", compiler(&self.flags), seed(&self.origin)),
+        let who = match seed {
+            "lowering" => "Written by BFA's lowering of the Python function, straight to assembly".to_string(),
+            "stub" => "A stub that hands every call back to Python (BFA_FALLBACK)".to_string(),
+            "patch" => "Written as assembly".to_string(),
+            o => match (o.strip_prefix("user:"), o.strip_prefix("ai:")) {
+                (Some(file), _) => format!("Written by hand ({file})"),
+                (_, Some(model)) => format!("Written by {model}"),
+                _ => format!("Written as assembly ({o})"),
+            },
+        };
+        match edit {
+            Some(e) => format!("{who}, then edited at the assembly level ({e})"),
+            None => who,
         }
     }
 
@@ -121,85 +65,56 @@ impl Candidate {
     }
 
     pub fn label(&self) -> String {
-        format!("{} {} [{}]", self.short(), self.origin, self.flags.join(" "))
+        format!("{} {}", self.short(), self.origin)
     }
 }
 
-/// Flags that change floating-point or overflow semantics. They are only
-/// allowed when the developer approved a float tolerance in the contract.
-pub const UNSAFE_FLAGS: &[&str] = &[
-    "-ffast-math",
-    "-Ofast",
-    "-fassociative-math",
-    "-freciprocal-math",
-    "-funsafe-math-optimizations",
-    "-ffinite-math-only",
-    "-fno-signed-zeros",
-    "-ffp-contract=fast",
-    "-ffp-contract=on",
-    "-fwrapv",
-    "-fno-trapping-math",
-];
-
-/// The compiler-optimizer search space, cheapest and safest first. Each entry
-/// replaces the candidate's flags; `{target}` expands to the target-CPU flags.
-pub const FLAG_SPACE: &[&[&str]] = &[
-    &["-O2"],
-    &["-O3"],
-    &["-O2", "{target}"],
-    &["-O3", "{target}"],
-    &["-O3", "{target}", "-funroll-loops"],
-    &["-O3", "{target}", "-fno-math-errno"],
-    &["-O3", "{target}", "-funroll-loops", "-fno-math-errno", "-fomit-frame-pointer"],
-];
-
-/// Extra entries considered only with a developer-approved float tolerance.
-pub const TOLERANT_FLAG_SPACE: &[&[&str]] = &[&["-O3", "{target}", "-ffp-contract=fast", "-fassociative-math", "-fno-signed-zeros", "-fno-trapping-math"]];
-
-pub fn expand_flags(set: &[&str], tc: &Toolchain) -> Vec<String> {
-    let mut out = vec![];
-    for f in set {
-        if *f == "{target}" {
-            out.extend(tc.target_flags());
-        } else {
-            out.push(f.to_string());
-        }
+/// A kernel that hands every call back to the original (BFA_FALLBACK): the
+/// starting point for writing one by hand.
+pub fn stub(contract: &Contract, arch: &str, os: &str) -> Result<String, anyhow::Error> {
+    let macho = os == "macos";
+    let sym = if macho { format!("_{}", contract.symbol) } else { contract.symbol.clone() };
+    let (c, body) = match arch {
+        "x86_64" => ("#", "\tmovl\t$1, %eax\n\tretq\n"),
+        "aarch64" => ("//", "\tmov\tw0, #1\n\tret\n"),
+        other => anyhow::bail!("no kernel ABI for {other}"),
+    };
+    let mut s = format!("{c} Write the kernel for {} here. It returns BFA_FALLBACK (1) for now, so the original always runs.\n", contract.function);
+    s.push_str(&format!("\t.text\n\t.globl\t{sym}\n\t.p2align\t4\n"));
+    if !macho {
+        s.push_str(&format!("\t.type\t{sym},@function\n"));
     }
-    out
+    s.push_str(&format!("{sym}:\n{body}"));
+    if !macho {
+        s.push_str(&format!("\t.size\t{sym}, .-{sym}\n\t.section\t.note.GNU-stack,\"\",@progbits\n"));
+    }
+    Ok(s)
 }
 
-/// Remove semantics-changing flags unless the contract allows tolerance.
-pub fn sanitize_flags(flags: &[String], contract: &Contract) -> Vec<String> {
-    if !contract.compare.is_exact() {
-        return flags.to_vec();
-    }
-    flags.iter().filter(|f| !UNSAFE_FLAGS.contains(&f.as_str())).cloned().collect()
-}
-
-/// Boundary glue supplied by the adapter.
+/// Boundary glue supplied by the adapter: assembly, plus link flags.
 #[derive(Clone, Debug, Default)]
 pub struct Glue {
     pub source: String,
-    pub cflags: Vec<String>,
     pub ldflags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Built {
     pub dir: PathBuf,
+    /// The extension: kernel + glue.
     pub lib: PathBuf,
     pub ext_name: String,
-    pub kernel_src: PathBuf,
-    pub kernel_obj: PathBuf,
-    /// The assembly the object was assembled from.
-    pub asm: Option<PathBuf>,
+    /// The kernel alone, for the guard-page harness.
+    pub kernel_lib: PathBuf,
+    /// The assembly the kernel was assembled from.
+    pub asm: PathBuf,
 }
 
 pub fn ext_name(c: &Candidate) -> String {
     format!("bfa_ext_{}", &c.id[..12])
 }
 
-fn compile(cmd: &[String], cwd: &Path, log: &mut String) -> bool {
+fn step(cmd: &[String], cwd: &Path, log: &mut String) -> bool {
     let (prog, args) = cmd.split_first().unwrap();
     let mut c = Command::new(prog);
     c.args(args).current_dir(cwd);
@@ -216,153 +131,69 @@ fn compile(cmd: &[String], cwd: &Path, log: &mut String) -> bool {
     }
 }
 
-/// Kernel compile flags: candidate flags, then the non-negotiable ones.
-pub fn kernel_flags(c: &Candidate, contract: &Contract, tc: &Toolchain) -> Vec<String> {
-    cflags(&c.flags, contract, tc)
+/// The command that assembles `file` into an object: the driver with no
+/// flags, exactly as `bfa_native/build.py` runs it. A kernel that needs an
+/// extension the assembler does not enable by default says so itself
+/// (`.arch` / `.arch_extension` directives).
+pub fn assemble_command(tc: &Toolchain, file: &str, out: &str) -> Vec<String> {
+    vec![tc.cc.clone(), "-c".into(), file.into(), "-o".into(), out.into()]
 }
 
-/// Exact compile flags for optimization flags `flags`.
-pub fn cflags(flags: &[String], contract: &Contract, tc: &Toolchain) -> Vec<String> {
-    let mut f = vec!["-fPIC".to_string(), "-fvisibility=hidden".into()];
-    f.extend(sanitize_flags(flags, contract));
-    f.extend(tc.extra_cflags.iter().cloned());
-    if contract.compare.is_exact() {
-        f.push("-ffp-contract=off".into());
-    }
-    f
-}
-
-/// The compiler command that turns `file` (C or LLVM IR) into `out` assembly.
-pub fn to_asm_command(tc: &Toolchain, lang: SourceLang, cflags: &[String], file: &str, out: &str) -> Vec<String> {
-    let mut cmd = vec![tc.cc.clone()];
-    if lang == SourceLang::C {
-        cmd.push("-std=gnu11".into());
-    }
-    cmd.extend(cflags.iter().cloned());
-    cmd.extend(["-fno-asynchronous-unwind-tables".into(), "-I.".into(), "-S".into(), file.into(), "-o".into(), out.into()]);
+/// The command that links objects into a shared library.
+pub fn link_command(tc: &Toolchain, objs: &[&str], out: &str, ldflags: &[String]) -> Vec<String> {
+    let mut cmd = vec![tc.cc.clone(), "-shared".into()];
+    cmd.extend(objs.iter().map(|o| o.to_string()));
+    cmd.extend(["-o".into(), out.into(), "-lm".into()]);
+    cmd.extend(ldflags.iter().cloned());
     cmd
-}
-
-/// The flags that matter when assembling: target selection (`-march`,
-/// `-mcpu`, `-mavx2`, `--target`, ...). AArch64 assemblers reject
-/// instructions the selected architecture lacks; the rest are C-only.
-pub fn assembler_flags(cflags: &[String]) -> Vec<String> {
-    cflags.iter().filter(|f| f.starts_with("-m") || f.starts_with("--target")).cloned().collect()
-}
-
-/// The command that assembles `file` into an object. `bfa_native/build.py`
-/// runs the same command.
-pub fn assemble_command(tc: &Toolchain, cflags: &[String], file: &str, out: &str) -> Vec<String> {
-    let mut cmd = vec![tc.cc.clone()];
-    cmd.extend(assembler_flags(cflags));
-    cmd.extend(["-c".into(), file.into(), "-o".into(), out.into()]);
-    cmd
-}
-
-/// Compiler output without the lines naming the compiler's input file and
-/// version (`.file "kernel.c"`, `.ident`): the assembly is the kernel.
-pub fn tidy(asm: &str) -> String {
-    asm.lines()
-        .filter(|l| {
-            let t = l.trim_start();
-            !(t.starts_with(".ident") || (t.starts_with(".file") && t[5..].trim_start().starts_with('"')))
-        })
-        .map(|l| format!("{l}\n"))
-        .collect()
-}
-
-pub fn with_header(lang: SourceLang, src: &str) -> String {
-    if lang == SourceLang::C && !src.contains("bfa_kernel.h") {
-        format!("#include \"bfa_kernel.h\"\n{src}")
-    } else {
-        src.to_string()
-    }
 }
 
 /// Build a candidate into `<store>/<id>/`. Returns the build log on failure.
 pub fn build(c: &Candidate, contract: &Contract, tc: &Toolchain, glue: &Glue, store: &Path) -> Result<Built, String> {
     let dir = store.join(&c.id);
     let name = ext_name(c);
-    let lib = dir.join(format!("{name}.so"));
-    let kernel_src = dir.join(format!("kernel.{}", c.lang.ext()));
-    let kernel_obj = dir.join("kernel.o");
-    let asm = dir.join("kernel.s");
-    let built = Built {
-        dir: dir.clone(),
-        lib: lib.clone(),
-        ext_name: name.clone(),
-        kernel_src: kernel_src.clone(),
-        kernel_obj: kernel_obj.clone(),
-        asm: Some(asm.clone()),
-    };
-    if dir.join("BUILD_OK").exists() && lib.exists() {
-        return Ok(fixup(built));
+    let built =
+        Built { dir: dir.clone(), lib: dir.join(format!("{name}.so")), ext_name: name.clone(), kernel_lib: dir.join("kernel.so"), asm: dir.join("kernel.s") };
+    if dir.join("BUILD_OK").exists() && built.lib.exists() && built.kernel_lib.exists() {
+        return Ok(built);
     }
     let _ = std::fs::create_dir_all(&dir);
     let mut log = String::new();
     let write = |p: &Path, s: &str| std::fs::write(p, s).map_err(|e| format!("writing {}: {e}", p.display()));
-    write(&dir.join("bfa_kernel.h"), &contract.header())?;
-    write(&kernel_src, &with_header(c.lang, &c.source))?;
-    if let Some(up) = c.upstream.as_ref().filter(|_| c.lang == SourceLang::Asm) {
-        // Kept beside the assembly: the sanitizer gate runs on it.
-        write(&dir.join(format!("origin.{}", up.lang.ext())), &with_header(up.lang, &up.source))?;
-    }
-    write(&dir.join("glue.c"), &glue.source)?;
-    let kflags = kernel_flags(c, contract, tc);
-    let kfile = kernel_src.file_name().unwrap().to_string_lossy().to_string();
-
-    // 1. assembly: the artifact (compile errors here include prototype mismatches: ABI check #1)
-    if c.lang != SourceLang::Asm {
-        if c.lang == SourceLang::LlvmIr && !tc.is_clang {
-            return Err("LLVM IR candidates need clang".into());
-        }
-        if !compile(&to_asm_command(tc, c.lang, &kflags, &kfile, "kernel.s"), &dir, &mut log) {
+    write(&built.asm, &c.source)?;
+    write(&dir.join("glue.s"), &glue.source)?;
+    let lib = format!("{name}.so");
+    let steps = [
+        assemble_command(tc, "kernel.s", "kernel.o"),
+        assemble_command(tc, "glue.s", "glue.o"),
+        link_command(tc, &["kernel.o", "glue.o"], &lib, &glue.ldflags),
+        link_command(tc, &["kernel.o"], "kernel.so", &[]),
+    ];
+    for cmd in &steps {
+        if !step(cmd, &dir, &mut log) {
             return Err(log);
         }
-        let generated = std::fs::read_to_string(&asm).map_err(|e| e.to_string())?;
-        write(&asm, &tidy(&generated))?;
     }
-    // 2. kernel object, assembled from kernel.s and nothing else
-    if !compile(&assemble_command(tc, &kflags, "kernel.s", "kernel.o"), &dir, &mut log) {
-        return Err(log);
-    }
-    // 3. glue object
-    let mut cmd = vec![tc.cc.clone(), "-std=gnu11".into(), "-O2".into(), "-fPIC".into(), "-fvisibility=hidden".into(), "-I.".into()];
-    cmd.extend(glue.cflags.iter().cloned());
-    cmd.extend(["-c".into(), "glue.c".into(), "-o".into(), "glue.o".into()]);
-    if !compile(&cmd, &dir, &mut log) {
-        return Err(log);
-    }
-    // 4. link
-    let mut cmd = vec![tc.cc.clone(), "-shared".into(), "kernel.o".into(), "glue.o".into(), "-o".into(), format!("{name}.so"), "-lm".into()];
-    cmd.extend(glue.ldflags.iter().cloned());
-    if !compile(&cmd, &dir, &mut log) {
-        return Err(log);
-    }
-    // 5. ABI check #2: the kernel symbol is exported.
-    match proc::capture("nm", &["-D", "--defined-only", &lib.display().to_string()]) {
-        Some(syms) if !syms.lines().any(|l| l.split_whitespace().last() == Some(contract.symbol.as_str())) => {
-            return Err(format!("{log}\nABI check failed: `{}` is not exported by the library", contract.symbol));
+    // ABI check: the kernel symbol is defined and exported.
+    match proc::capture("nm", &["-D", "--defined-only", &built.kernel_lib.display().to_string()]) {
+        Some(syms)
+            if !syms.lines().any(|l| l.split_whitespace().last().map(|s| s.trim_start_matches('_')) == Some(contract.symbol.trim_start_matches('_'))) =>
+        {
+            return Err(format!("{log}\nABI check failed: kernel.s does not define and export `{}`", contract.symbol));
         }
         _ => {}
     }
     let _ = std::fs::write(dir.join("build.log"), &log);
     let _ = std::fs::write(dir.join("BUILD_OK"), "");
-    Ok(fixup(built))
-}
-
-fn fixup(mut b: Built) -> Built {
-    b.asm = b.asm.filter(|p| p.exists());
-    b
+    Ok(built)
 }
 
 /// Static throughput estimate from llvm-mca. Advisory only: hardware
 /// measurements decide.
 pub fn mca_summary(tc: &Toolchain, asm: &Path) -> Option<String> {
     let mca = tc.llvm_mca.as_ref()?;
-    let cpu = if tc.target_cpu == "native" { "native".to_string() } else { tc.target_cpu.clone() };
     let mut c = Command::new(mca);
-    c.arg(format!("-mcpu={cpu}")).arg("-iterations=100").arg(asm);
+    c.arg("-mcpu=native").arg("-iterations=100").arg(asm);
     let out = proc::run(c, Duration::from_secs(30)).ok()?;
     if !out.ok() {
         return None;
@@ -404,9 +235,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tidy_drops_only_the_input_file_and_compiler_lines() {
-        let a =
-            "\t.text\n\t.file\t\"kernel.c\"\n\t.globl\tf\nf:\n\t.file\t1 \"x.c\"\n\tret\n\t.ident\t\"clang\"\n\t.section\t\".note.GNU-stack\",\"\",@progbits\n";
-        assert_eq!(tidy(a), "\t.text\n\t.globl\tf\nf:\n\t.file\t1 \"x.c\"\n\tret\n\t.section\t\".note.GNU-stack\",\"\",@progbits\n");
+    fn provenance_names_who_wrote_the_assembly() {
+        let c = |origin: &str| Candidate {
+            id: "0".repeat(16),
+            origin: origin.into(),
+            parent: None,
+            source: String::new(),
+            assumptions: vec![],
+            rationale: String::new(),
+        };
+        assert_eq!(c("lowering").provenance(), "Written by BFA's lowering of the Python function, straight to assembly");
+        assert_eq!(c("user:k.x86_64.s").provenance(), "Written by hand (k.x86_64.s)");
+        assert_eq!(
+            c("lowering+asm:align-loops").provenance(),
+            "Written by BFA's lowering of the Python function, straight to assembly, then edited at the assembly level (align-loops)"
+        );
+        assert_eq!(c("ai:claude+asm:a+b").provenance(), "Written by claude, then edited at the assembly level (a+b)");
     }
 }

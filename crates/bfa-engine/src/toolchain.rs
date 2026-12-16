@@ -4,20 +4,23 @@
 //! instruction-set features actually present all matter. They are recorded in
 //! every report and folded into every cache key, so a kernel tuned for one CPU
 //! is never silently reused on another.
+//!
+//! The toolchain is an assembler and linker driver (`cc`/`clang`/`gcc`
+//! invoked on `.s` files and objects only): kernels and glue are written as
+//! assembly, so nothing is compiled.
 
 use crate::config::TargetCfg;
+use crate::isa;
 use crate::proc;
 use anyhow::{bail, Result};
 use serde::Serialize;
 use std::path::Path;
-use std::process::Command;
-use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Toolchain {
+    /// Assembler and linker driver.
     pub cc: String,
     pub cc_version: String,
-    pub is_clang: bool,
     pub triple: String,
     pub arch: String,
     pub os: String,
@@ -25,17 +28,16 @@ pub struct Toolchain {
     pub cpu_count: usize,
     /// ISA features relevant to vectorization (subset of what the CPU reports).
     pub features: Vec<String>,
-    /// Requested target CPU (`native` or a named CPU).
-    pub target_cpu: String,
-    pub extra_cflags: Vec<String>,
-    /// Compiler with a working ASan/UBSan runtime, if any.
-    pub sanitizer_cc: Option<String>,
+    /// Which extensions kernels may use (`[native] cpu`).
+    pub cpu: String,
     pub llvm_mca: Option<String>,
 }
 
-/// Instruction-set extensions: the compiler's macro and the name Linux
-/// reports in `/proc/cpuinfo`. The CPU's features are read against these
-/// names; [`crate::isa`] maps a kernel's instructions onto them.
+/// Instruction-set extensions: the C compiler's predefined macro and the name
+/// Linux reports in `/proc/cpuinfo`. The CPU's features are read against these
+/// names and [`crate::isa`] maps a kernel's instructions onto them; the macro
+/// names only serve the ISA scanner's tests, which use a compiler as an
+/// oracle for which instructions each extension adds.
 pub const X86_ISA: &[(&str, &str)] = &[
     ("__SSE3__", "pni"),
     ("__SSSE3__", "ssse3"),
@@ -134,24 +136,31 @@ fn cpu_info() -> (String, Vec<String>) {
     (model, feats)
 }
 
-fn probe_sanitizers(cc: &str, dir: &Path) -> bool {
-    let src = dir.join("san_probe.c");
-    let exe = dir.join("san_probe");
-    if std::fs::write(&src, "#include <stdlib.h>\nint main(void){int*p=malloc(8);p[0]=1;int r=p[0]-1;free(p);return r;}\n").is_err() {
-        return false;
-    }
-    let mut c = Command::new(cc);
-    c.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-O1"]).arg(&src).arg("-o").arg(&exe);
-    let ok = proc::run(c, Duration::from_secs(60)).is_ok_and(|o| o.ok());
-    ok && proc::run(Command::new(&exe), Duration::from_secs(30)).is_ok_and(|o| o.ok())
+/// The x86-64 micro-architecture levels, as the extensions each adds.
+const X86_V2: &[&str] = &["cx16", "lahf_lm", "pni", "popcnt", "sse4_1", "sse4_2", "ssse3"];
+const X86_V3: &[&str] = &["abm", "avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "movbe"];
+const X86_V4: &[&str] = &["avx512bw", "avx512cd", "avx512dq", "avx512f", "avx512vl"];
+
+/// The extensions `[native] cpu` allows (None: any this CPU has).
+pub fn allowed_features(cpu: &str, arch: &str) -> Result<Option<Vec<String>>> {
+    let level = |n: usize| -> Vec<String> { [X86_V2, X86_V3, X86_V4].iter().take(n).flat_map(|l| l.iter().map(|f| f.to_string())).collect() };
+    Ok(match (cpu, arch) {
+        ("native", _) => None,
+        ("baseline", _) | ("x86-64", "x86_64") => Some(vec![]),
+        ("x86-64-v2", "x86_64") => Some(level(1)),
+        ("x86-64-v3", "x86_64") => Some(level(2)),
+        ("x86-64-v4", "x86_64") => Some(level(3)),
+        (other, _) => bail!("[native] cpu = {other:?}: expected native, baseline or (on x86-64) x86-64-v2, x86-64-v3, x86-64-v4"),
+    })
 }
 
 impl Toolchain {
     pub fn detect(cfg: &TargetCfg, work: &Path) -> Result<Toolchain> {
         std::fs::create_dir_all(work)?;
+        allowed_features(&cfg.cpu, std::env::consts::ARCH)?;
         let mut tried = vec![];
         let mut cc = None;
-        for cand in [cfg.compiler.as_str(), "clang", "gcc", "cc"] {
+        for cand in [cfg.assembler.as_str(), "clang", "gcc", "cc"] {
             if cand.is_empty() || tried.contains(&cand) {
                 continue;
             }
@@ -161,76 +170,62 @@ impl Toolchain {
                 break;
             }
         }
-        let Some((cc, cc_version)) = cc else { bail!("no C compiler found (tried {tried:?}); install clang") };
-        let is_clang = cc_version.contains("clang");
+        let Some((cc, cc_version)) = cc else { bail!("no assembler driver found (tried {tried:?}); install clang or gcc") };
         let triple = proc::capture(&cc, &["-dumpmachine"]).unwrap_or_else(|| "unknown".into());
         let (cpu_model, features) = cpu_info();
-        let sanitizer_cc = [cc.as_str(), "clang", "gcc"].into_iter().find(|c| probe_sanitizers(c, work)).map(str::to_string);
         let llvm_mca = ["llvm-mca", "llvm-mca-18", "llvm-mca-17"].into_iter().find(|m| proc::capture(m, &["--version"]).is_some()).map(str::to_string);
         Ok(Toolchain {
             cc,
             cc_version,
-            is_clang,
             triple,
             arch: std::env::consts::ARCH.to_string(),
             os: std::env::consts::OS.to_string(),
             cpu_model,
             cpu_count: std::thread::available_parallelism().map_or(1, |n| n.get()),
             features,
-            target_cpu: cfg.cpu.clone(),
-            extra_cflags: cfg.extra_cflags.clone(),
-            sanitizer_cc,
+            cpu: cfg.cpu.clone(),
             llvm_mca,
         })
     }
 
-    /// Flags selecting the target CPU.
-    pub fn target_flags(&self) -> Vec<String> {
-        let cpu = &self.target_cpu;
-        if self.arch == "x86_64" {
-            vec![format!("-march={cpu}")]
-        } else {
-            vec![format!("-mcpu={cpu}")]
+    /// The extensions a kernel's instructions need (resolved against this
+    /// CPU), or why it may not run here: this CPU lacks one of them, or
+    /// `[native] cpu` does not allow it.
+    pub fn check_isa(&self, asm: &str) -> Result<(Vec<String>, String), String> {
+        let used = isa::scan(asm, &self.arch);
+        let need = used.resolve(&self.features);
+        let what = used.describe(&need);
+        let missing: Vec<&String> = need.iter().filter(|f| !self.features.contains(f)).collect();
+        if !missing.is_empty() && !self.features.is_empty() {
+            return Err(format!("the instructions use {what}; this CPU lacks {missing:?}"));
         }
-    }
-
-    /// The instruction-set extensions code compiled with `flags` may use,
-    /// beyond the architecture's baseline, as cpuinfo names (sorted). Read
-    /// from the compiler's predefined macros, so it follows `-march`,
-    /// `-mcpu`, `-mavx2`, `-mattr` and friends exactly as the compiler does.
-    pub fn required_features(&self, flags: &[String]) -> Result<Vec<String>> {
-        let macros = |extra: &[String]| -> Result<std::collections::BTreeSet<String>> {
-            let mut c = Command::new(&self.cc);
-            c.args(extra).args(["-dM", "-E", "-x", "c", "-"]);
-            let out = proc::run(c, Duration::from_secs(30))?;
-            if !out.ok() {
-                bail!("{} rejected the flags {:?}: {}", self.cc, extra, out.tail(3));
+        if let Ok(Some(allowed)) = allowed_features(&self.cpu, &self.arch) {
+            let extra: Vec<&String> = need.iter().filter(|f| !allowed.contains(f)).collect();
+            if !extra.is_empty() {
+                return Err(format!("the instructions use {what}; [native] cpu = {:?} does not allow {extra:?}", self.cpu));
             }
-            Ok(out.stdout.lines().filter_map(|l| l.strip_prefix("#define ")).filter_map(|l| l.split_whitespace().next()).map(str::to_string).collect())
-        };
-        let base = macros(&[])?;
-        let with = macros(flags)?;
-        let mut out: Vec<String> = isa_table(&self.arch).iter().filter(|(m, _)| with.contains(*m) && !base.contains(*m)).map(|(_, f)| f.to_string()).collect();
-        out.sort();
-        out.dedup();
-        Ok(out)
+        }
+        Ok((need, what))
     }
 
     pub fn fingerprint(&self) -> String {
-        format!("{}|{}|{}|{}|{}", self.cc_version, self.triple, self.target_cpu, self.cpu_model, self.features.join(","))
+        format!("{}|{}|{}|{}|{}", self.cc_version, self.triple, self.cpu, self.cpu_model, self.features.join(","))
     }
 
     pub fn describe(&self) -> String {
         format!(
-            "{} / {} ({} CPUs, target-cpu={}, features: {})\ncompiler: {} ({}); sanitizers: {}; llvm-mca: {}",
+            "{} / {} ({} CPUs, features: {}; kernels may use: {})\nassembler and linker: {} ({}); llvm-mca: {}",
             self.triple,
             self.cpu_model,
             self.cpu_count,
-            self.target_cpu,
             if self.features.is_empty() { "-".into() } else { self.features.join(" ") },
+            match self.cpu.as_str() {
+                "native" => "any extension of this CPU".to_string(),
+                "baseline" => "the baseline instruction set".to_string(),
+                level => level.to_string(),
+            },
             self.cc,
             self.cc_version,
-            self.sanitizer_cc.as_deref().unwrap_or("unavailable"),
             self.llvm_mca.as_deref().unwrap_or("unavailable"),
         )
     }
@@ -241,24 +236,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn feature_requirements_follow_the_flags() {
-        let dir = std::env::temp_dir().join(format!("bfa-tc-{}", std::process::id()));
-        let Ok(tc) = Toolchain::detect(&TargetCfg::default(), &dir) else {
-            return; // no compiler on this machine
+    fn cpu_levels_are_cumulative() {
+        assert_eq!(allowed_features("native", "x86_64").unwrap(), None);
+        assert_eq!(allowed_features("baseline", "aarch64").unwrap(), Some(vec![]));
+        let v3 = allowed_features("x86-64-v3", "x86_64").unwrap().unwrap();
+        assert!(v3.contains(&"sse4_2".to_string()) && v3.contains(&"avx2".to_string()) && !v3.contains(&"avx512f".to_string()));
+        assert!(allowed_features("x86-64-v3", "aarch64").is_err());
+        assert!(allowed_features("skylake", "x86_64").is_err());
+    }
+
+    #[test]
+    fn kernels_may_only_use_allowed_extensions() {
+        let tc = |cpu: &str, features: &[&str]| Toolchain {
+            cc: "cc".into(),
+            cc_version: String::new(),
+            triple: String::new(),
+            arch: "x86_64".into(),
+            os: "linux".into(),
+            cpu_model: String::new(),
+            cpu_count: 1,
+            features: features.iter().map(|f| f.to_string()).collect(),
+            cpu: cpu.into(),
+            llvm_mca: None,
         };
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(tc.required_features(&["-O3".into()]).unwrap().is_empty(), "plain -O3 targets the baseline");
-        let native = tc.required_features(&["-O2".into(), "-march=native".into()]).unwrap();
-        if tc.arch == "x86_64" && tc.os == "linux" && tc.target_cpu == "native" {
-            // Every extension the compiler may use for this CPU is one Linux reports for it,
-            // so the runtime check accepts a kernel on the machine that verified it.
-            for f in &native {
-                assert!(tc.features.contains(f), "{f} is enabled by -march=native but not reported in /proc/cpuinfo");
-            }
-            if tc.features.iter().any(|f| f == "avx2") {
-                assert!(native.contains(&"avx2".to_string()));
-                assert!(tc.required_features(&["-mavx2".into()]).unwrap().contains(&"avx2".to_string()));
-            }
-        }
+        let avx2 = "\t.text\nf:\n\tvpaddq\t%ymm0, %ymm1, %ymm2\n\tret\n";
+        let sse2 = "\t.text\nf:\n\tpaddq\t%xmm0, %xmm1\n\tret\n";
+        assert_eq!(tc("native", &["avx", "avx2"]).check_isa(avx2).unwrap().0, vec!["avx".to_string(), "avx2".to_string()]);
+        assert!(tc("native", &["avx"]).check_isa(avx2).unwrap_err().contains("this CPU lacks"));
+        assert!(tc("x86-64-v2", &["avx", "avx2"]).check_isa(avx2).unwrap_err().contains("does not allow"));
+        assert!(tc("baseline", &["avx", "avx2"]).check_isa(sse2).unwrap().0.is_empty());
     }
 }

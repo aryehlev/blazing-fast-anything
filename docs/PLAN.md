@@ -4,8 +4,8 @@ This revises the original BlazinglyFastAnything design. The architecture is
 kept (adapters → profiler/behavior extraction → optimization engine → native
 codegen → verifier + benchmark engine → output). What changes is the
 *order* in which it is built and the *spine* it is built around: the trust
-boundary and the evidence each result carries. Phases 1 and 1b of this plan
-are implemented in this repository.
+boundary and the evidence each result carries. Phases 1, 1b, 1c and 1d of
+this plan are implemented in this repository.
 
 ## 1. What changed, and why
 
@@ -16,11 +16,11 @@ are implemented in this repository.
 | Modes A, B, C side by side | **B first, then A, then C-lite, then C** | Mode B (hot functions) captures most of the Amdahl value at the lowest risk. Mode C (transpile) has the largest semantic surface (GC, exceptions, reflection) and the weakest verification story; it comes last and must fail loudly rather than drop semantics. |
 | Behavior extraction | **Contract-first**, every fact with provenance (`language` / `inferred` / `developer`), candidates must declare what they rely on | Prevents "AI invents a convenient precondition". Inferred facts are usable only if runtime-guarded or explicitly approved. |
 | Benchmark the function | **Benchmark through the real boundary** | Measured on CPython 3.13: a Python loop costs ~42 ns/element, but a ctypes shim (array('q') conversion ~22 ns + type scan ~15 ns per element) would erase most of a native speedup. Hence generated extension-module glue, and speedups measured *including* conversion. |
-| Evaluate every candidate fully | **Cheap-first evaluation economy** | Most candidates die in milliseconds (build, assumption audit, guard-page harness, differential). Sanitizers, test suites, replay, proofs and long benchmarks are spent only on finalists. |
+| Evaluate every candidate fully | **Cheap-first evaluation economy** | Most candidates die in milliseconds (build, assumption audit, guard-page harness, differential). Test suites, replay, proofs and long benchmarks are spent only on finalists. |
 | Differential testing | **Plus held-out re-verification** | The search (and the AI) adapt to the corpus they see. Finalists are re-verified on a fresh seed nothing in the search has seen, so a candidate cannot overfit the tests. |
-| Beam search, evolutionary, superoptimizer from the start | **Beam search over compiler flags, constrained assembly mutations and AI-written assembly first; a full superoptimizer later** | The plan's "start with AI-generated assembly and constrained instruction mutations" is the first step. Superoptimizers (STOKE/Souper-class) are expensive and narrow; they pay off on small leaf kernels once the loop around them works. |
-| Native assembly is the output | **Assembly is the artifact at every stage**: compiled, searched, verified and shipped as `kernel.s`, with the target ISA recorded and checked at run time | If C were shipped and rebuilt on the user's machine, the instructions that ran would not be the ones that were verified. A kernel that uses an extension the CPU lacks must never load. |
-| Results | **Content-addressed and reproducible** | Candidate id = hash(contract, toolchain + CPU fingerprint, source, flags). Seeds are recorded. A kernel tuned for one CPU is never silently reused on another. |
+| Beam search, evolutionary, superoptimizer from the start | **Beam search over the directly generated assembly, constrained assembly mutations and AI-written assembly first; a full superoptimizer later** | The plan's "start with AI-generated assembly and constrained instruction mutations" is the first step. Superoptimizers (STOKE/Souper-class) are expensive and narrow; they pay off on small leaf kernels once the loop around them works. |
+| Native assembly is the output | **Assembly is the artifact at every stage**: written directly (no C, no compiler), searched, verified and shipped as `kernel.s`, with the target ISA recorded and checked at run time | If C were shipped and rebuilt on the user's machine, the instructions that ran would not be the ones that were verified; if C were an intermediate step, a compiler would choose the instructions instead of BFA. A kernel that uses an extension the CPU lacks must never load. |
+| Results | **Content-addressed and reproducible** | Candidate id = hash(contract, toolchain + CPU fingerprint, assembly). Seeds are recorded. A kernel tuned for one CPU is never silently reused on another. |
 | Speedup numbers | **Claims with error bars** | Interleaved randomized-order runs, bootstrap CI on the ratio of medians, Mann–Whitney p-value, noise floor, real captured inputs, fallback rate reported. A winner's CI lower bound must clear `min_improvement` and noise. |
 
 ## 2. Trust boundary
@@ -30,9 +30,9 @@ are implemented in this repository.
   ┌────────────────────────────────────┐      ┌───────────────────────────────────┐
   │ language adapters (own process)    │      │ types & ABI v1                    │
   │ exact lowering · hand-written · AI │ ───▶ │ contracts + assumption audit      │
-  │ compilers, assemblers, linkers     │ evid.│ input generators (seeded)         │
+  │ assembly writers, assembler, linker│ evid.│ input generators (seeded)         │
   │ search strategy                    │      │ outcome comparison                │
-  │ harnesses, sanitizers, test suites │      │ statistics · level ladder · Amdahl│
+  │ guard harness, test suites         │      │ statistics · level ladder · Amdahl│
   └────────────────────────────────────┘      └───────────────────────────────────┘
 ```
 
@@ -111,14 +111,52 @@ assembly the artifact throughout:
   including the unsound swaps it must refuse, and the instruction scan
   against clang's output for x86-64 (baseline to `-march=native`) and
   AArch64 (baseline, LSE, FP16, SVE).
-* **Still C, by design:** the boundary glue (`glue.c`, generated; it is the
-  CPython calling convention and must be compiled against the importing
-  Python's headers), and the lowering's route to assembly (BFA lowers to C
-  and the compiler generates the assembly; the C is not kept). A direct
-  Python-to-assembly backend would remove the second.
-* **Not verified:** AArch64 and macOS. The code paths exist (loop alignment,
-  `-mcpu`, `//` comments, the sysctl CPU check), but no run on those
-  platforms has been done.
+* **Still C at the end of 1c:** the boundary glue (`glue.c`) and the
+  lowering's route to assembly (Python → C → `clang -S`). Phase 1d removed
+  both.
+
+### Phase 1d — straight to assembly, no C (done)
+
+Phase 1c shipped assembly but still reached it through C: the lowering
+emitted C and ran `clang -S`, and the CPython glue was a generated C file
+compiled against Python's headers. The original plan's direct assembly
+generation is now the only route:
+
+| Phase 1c | Phase 1d | Why |
+|---|---|---|
+| Python → C → `clang -S` → `kernel.s` | Python AST → a small register-level IR (`bfa_asm.py`: virtual registers, overflow-checked arithmetic, NaN-correct float branches, loads and stores, calls into libm) → linear-scan register allocation → x86-64 (System V) or AArch64 (AAPCS64) assembly, ELF or Mach-O | the plan's direct assembly generation: BFA chooses every instruction, and each one traces back to a Python construct |
+| `glue.c`, compiled against `Python.h` | `glue.s`, written by the same assembly writer. It holds the METH_FASTCALL entry, exact type checks, guards, conversion, fallback, write-back and stats. It uses only exported CPython symbols, and `PyInit` checks the few object layouts it reads against the running interpreter, refusing to import on a mismatch | a port contains no C at all; building it is `cc -c` twice and a link |
+| compiler-flag search (`-O2`, `-O3`, `-march`, ...) | removed: nothing is compiled, so there are no flags. `[native] cpu` (`native`, `baseline`, `x86-64-v2/v3/v4`) is a policy checked against the instructions themselves | the search space is the assembly |
+| a C harness, plus ASan/UBSan on the C the compiler started from | a Rust guard runner (`bfa __guard`, a child process) calls the kernel through a generated assembly trampoline that also checks every callee-saved register, the stack pointer and the floating-point control state | assembly gets the check C never needed: breaking the calling convention is the classic hand-written-assembly bug |
+| `bfa_kernel.h` and a C prototype as the ABI | the ABI described register by register (`bfa contract`, the model's prompt, the comment heading every `kernel.s`); every argument travels in a register | the people and models writing kernels write assembly |
+
+* **Code quality:** the IR rotates loops (one test before the loop, one
+  conditional branch back at the bottom), uses immediates, lowers `//` and
+  `%` by constants to shifts, masks or unchecked divides where Python's
+  semantics allow, proves `range(i + 1, len(xs))` counters in bounds, uses
+  the loop variable as the counter when the body never assigns it, and
+  hoists loop-invariant work (constants, the abs/neg sign mask, loads in
+  loops that neither store nor call, and only loads the first iteration
+  reaches before any branch). The register allocator puts a two-address
+  result in its first operand's register. On the example kernels, timed
+  through ctypes against the Phase 1c route on the same semantics, the
+  direct assembly is within 0.96–1.07x of clang -O2 (and of -O3
+  -march=native) on sum_squares, count_eligible_bids, dot, collatz_steps,
+  fnv1a32, close_pairs and rms. The exception is scale_in_place, 1.8x
+  slower, because clang vectorizes it and the lowering is scalar.
+* **Exit criteria met:** a Python test suite of 37 functions covers every
+  lowered construct, including what loop-invariant code motion may and may
+  not move (both broken variants of the load rule fail it). Each function is lowered for the host and assembled
+  for x86-64 and AArch64 in both ELF and Mach-O. It is then run on random
+  cases and compared with Python, both alone and through the assembly glue
+  imported into CPython 3.11, 3.12 and 3.13. The glue's guards are tested
+  directly: changed constants, shadowed builtins, the domain, aliasing and
+  reference counts. End-to-end tests show a port verified at V4 with no C
+  in it, and a hand-written kernel that clobbers `rbx` rejected by the guard
+  harness.
+* **Not verified on hardware:** AArch64 and macOS output is assembled in the
+  tests, and the AArch64 Linux kernels (not the glue) run under qemu-user
+  where it is installed, but no run on those machines has been done.
 
 ### Phase 2 — breadth and stronger evidence
 * More same-language recipes, each with a precondition check like
@@ -134,16 +172,18 @@ assembly the artifact throughout:
   cgo) to prove the protocol is language-agnostic.
 * Richer types: str, dict/struct-of-arrays, NumPy / buffer-protocol arrays
   (zero-copy), tuples as multi-return.
-* Proof backends beyond enumeration: bounded model checking of the C kernel
-  against the lowered reference (CBMC/ESBMC), Alive2 for IR-level rewrites,
-  SMT for loop-free kernels. Proof results feed V5 with stated assumptions.
+* Proof backends beyond enumeration: bounded model checking of the kernel's
+  assembly (lifted to an SMT model) against the lowering's IR, SMT for
+  loop-free kernels. Proof results feed V5 with stated assumptions.
 * Hardware counters (perf) in reports; noise-aware scheduling (CPU pinning,
   frequency checks).
 * Runtime dispatch / function multiversioning so one port carries per-ISA
   `kernel.s` variants (each verified on a machine that has the ISA), with
   the runtime picking the best one the CPU supports.
 * Translation validation for assembly edits (e.g. symbolic execution of the
-  edited loop against the compiler's output) to go beyond testing.
+  edited loop against the kernel it edits) to go beyond testing.
+* A vectorizing lowering: the direct lowering is scalar today, and SIMD
+  comes from a model or a hand-written kernel.
 
 ### Phase 3 — Mode C-lite: modules
 * Migrate a module with its internal call graph; native-to-native calls
@@ -178,7 +218,7 @@ Continuing the original plan's whole-repo steps, which stopped at
 
 ## 4. Non-goals (for now)
 * Changing floating-point semantics silently: tolerance must be approved in
-  the contract, which also unlocks reassociation/FMA flags.
+  the contract, which also lets a kernel reassociate sums or use FMA.
 * Claiming V5 from tests: V5 needs a proof (or exhaustive enumeration) and
   states its assumptions.
 * Optimizing code with no measurable share of runtime: the Amdahl gate comes first.

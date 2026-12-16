@@ -31,6 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import bfa_analysis  # noqa: E402
+import bfa_asm  # noqa: E402
 import bfa_glue  # noqa: E402
 import bfa_lower  # noqa: E402
 import bfa_replay  # noqa: E402
@@ -176,26 +177,39 @@ class Adapter:
         sig = ", ".join(f"{p['name']}: {p['type']}" for p in c["params"])
         c["signature"] = f"({sig}) -> {c['returns']}"
         # Probe the lowering so callers know whether a deterministic seed exists.
-        probe = dict(c, params=[dict(p, c_name=p["name"] + "_") for p in c["params"]])
         try:
-            bfa_lower.lower(probe, "int32_t probe(void)", c["source"], c["adapter"]["consts"])
+            bfa_lower.lower(dict(c, symbol="probe"), c["source"], c["adapter"]["consts"], self._target(None))
             c["adapter"]["lowerable"] = True
-        except bfa_lower.Unsupported as e:
+        except (bfa_lower.Unsupported, ValueError) as e:
             c["adapter"]["lowerable"] = False
             c["adapter"]["lower_error"] = str(e)
         return c
 
-    def lower(self, contract, prototype, **_):
-        try:
-            src = bfa_lower.lower(contract, prototype, contract["source"], contract["adapter"].get("consts", {}))
-        except bfa_lower.Unsupported as e:
-            return {"unsupported": str(e)}
-        return {"language": "c", "source": src,
-                "notes": "Exact lowering: checked int64 arithmetic, Python floor semantics, fallback on raise."}
+    @staticmethod
+    def _target(target):
+        """bfa_asm.Target for {"arch", "os"} (default: this machine)."""
+        t = target or {}
+        m = os.uname().machine.lower() if hasattr(os, "uname") else ""
+        arch = t.get("arch") or {"amd64": "x86_64", "arm64": "aarch64"}.get(m, m)
+        osname = t.get("os") or {"darwin": "macos"}.get(sys.platform, sys.platform)
+        return bfa_asm.Target(arch, osname)
 
-    def glue(self, contract, ext_name, **_):
-        return {"language": "c", "source": bfa_glue.generate(contract, ext_name), "entry": ext_name,
-                **bfa_glue.build_flags()}
+    def lower(self, contract, target=None, **_):
+        try:
+            asm = bfa_lower.lower(contract, contract["source"], contract["adapter"].get("consts", {}),
+                                  self._target(target))
+        except (bfa_lower.Unsupported, ValueError) as e:
+            return {"unsupported": str(e)}
+        return {"language": "asm", "source": asm,
+                "notes": "Exact lowering, written straight to assembly: checked int64 arithmetic, Python floor "
+                         "semantics, fallback on raise; baseline instruction set only."}
+
+    def glue(self, contract, ext_name, target=None, **_):
+        try:
+            asm = bfa_glue.generate(contract, ext_name, self._target(target))
+        except (bfa_glue.Unsupported, ValueError) as e:
+            raise ValueError(f"no boundary glue for {contract.get('function')}: {e}")
+        return {"language": "asm", "source": asm, "entry": ext_name, **bfa_glue.build_flags()}
 
     # -- implementations
     def _impl(self, function, impl):
@@ -328,9 +342,12 @@ class Adapter:
         total = sum(tt for (_cc, _nc, tt, _ct, _callers) in stats.values()) or 1e-12
         funcs = []
         for (filename, line, name), (cc, nc, tt, ct, callers) in stats.items():
-            if not filename.startswith(self.root + os.sep) or "/.bfa/" in filename or "/bfa_native/" in filename:
+            if not filename.startswith(self.root + os.sep):
                 continue
             rel = os.path.relpath(filename, self.root)
+            # only below the project root: the checkout itself may live in ~/.bfa
+            if {".bfa", "bfa_native"} & set(rel.split(os.sep)[:-1]):
+                continue
             mod = bfa_analysis.module_name_for(filename, self.root)
             base = os.path.basename(filename)
             portable = (os.path.abspath(filename) != entry and not base.startswith("test_")

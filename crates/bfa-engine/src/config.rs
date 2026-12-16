@@ -5,7 +5,7 @@
 //! [[workload]]              # how to run it: timed, output-checked, profiled
 //! [checks]                  # build and test commands (argv arrays)
 //! [proof]                   # what counts as evidence
-//! [native]                  # the native port strategy (C kernels)
+//! [native]                  # the native port strategy (assembly kernels)
 //! [ai]                      # optional model for candidates and edits
 //! [[kernel]]                # per-function contract restrictions for ports
 //! [tune]                    # build-flag tuning (compiled projects)
@@ -217,12 +217,15 @@ impl Default for Proof {
 pub struct Native {
     /// Allow the native port strategy.
     pub enabled: bool,
-    /// `native`, or a CPU name understood by the compiler (e.g. `x86-64-v3`).
+    /// The instruction-set extensions a kernel may use: `native` (any this
+    /// CPU has), `baseline` (none: SSE2 on x86-64, ARMv8.0 on AArch64), or an
+    /// x86-64 level (`x86-64-v2`, `x86-64-v3`, `x86-64-v4`). Read from the
+    /// kernel's instructions, never from flags.
     pub cpu: String,
-    /// Preferred compiler: the code generator for the lowering, the
-    /// assembler driver, and the compiler for the boundary glue.
-    pub compiler: String,
-    pub extra_cflags: Vec<String>,
+    /// Preferred assembler and linker driver (`clang`, `gcc` or `cc`). It
+    /// only assembles and links: nothing is compiled.
+    #[serde(alias = "compiler")]
+    pub assembler: String,
     /// Minimum kernel verification level for a port.
     pub min_level: String,
     /// Minimum per-function gain (lab microbenchmark) before a kernel is
@@ -238,8 +241,7 @@ impl Default for Native {
         Native {
             enabled: true,
             cpu: "native".into(),
-            compiler: "clang".into(),
-            extra_cflags: vec![],
+            assembler: "clang".into(),
             min_level: "V3".into(),
             min_kernel_gain: 0.10,
             search: Search::default(),
@@ -251,15 +253,14 @@ impl Default for Native {
 
 impl Native {
     pub fn target(&self) -> TargetCfg {
-        TargetCfg { cpu: self.cpu.clone(), compiler: self.compiler.clone(), extra_cflags: self.extra_cflags.clone() }
+        TargetCfg { cpu: self.cpu.clone(), assembler: self.assembler.clone() }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct TargetCfg {
     pub cpu: String,
-    pub compiler: String,
-    pub extra_cflags: Vec<String>,
+    pub assembler: String,
 }
 
 impl Default for TargetCfg {
@@ -468,8 +469,8 @@ max_memory_growth = "15%"
 planted_bugs = 3                   # the replay must catch these, or the evidence is thin
 
 [native]
-enabled = true                     # allow porting hot functions to verified C kernels
-cpu = "native"
+enabled = true                     # allow porting hot functions to verified assembly kernels
+cpu = "native"                     # extensions kernels may use: native | baseline | x86-64-v2/v3/v4
 min_level = "V3"
 
 [ai]

@@ -16,10 +16,12 @@ BFA follows the working model of
 Your files change only when you `apply` a verified attempt, and `undo` puts
 them back. On top of that model BFA adds its own strategy, the **native
 port**: it moves a hot function into a native kernel, and the kernel is
-**assembly**. `kernel.s` is what gets searched (compiler flags, then edits
-of the assembly itself), checked against a behavioural contract, shipped in
-`bfa_native/` and verified like any other patch; no C kernel ships. The
-instructions that were measured are the instructions that run. Each kernel
+**assembly**, written straight from the Python function: no C, no Rust and
+no compiler in between. `kernel.s` is what gets searched (edits of the
+assembly itself, and assembly a model writes), checked against a behavioural
+contract, shipped in `bfa_native/` and verified like any other patch. The
+CPython glue around it is generated assembly too. The instructions that were
+measured are the instructions that run. Each kernel
 records its architecture and the instruction-set extensions its instructions
 use, read from the assembly itself, so a CPU without them keeps the original
 code.
@@ -35,27 +37,28 @@ $ bfa -C examples/python-kernels scan
   kernels.close_pairs                      44.9%   70.3%    3.37x  128+32    port (exact lowering)
 
 $ bfa -C examples/python-kernels go
-  gen1 063fdf03 lowering+asm:align32 [-O2]          V3 55.43x [95% CI 54.15x–57.40x, ...]
-  gen1 35389706 lowering+asm:sched1 [-O2]           V3 54.85x [95% CI 52.93x–55.56x, ...]
-  assembly edits: 5 tried, 5 correct, 1 clearly faster than the kernel they edit
-  lab winner f7c3b7d5 lowering+flags [-O3] at V3 Memory-safe
-[verified] attempt a1 verified at V4 Integrated: bids 2.03x
-a1   port:lowering  verified      V4 Integrated bids 2.03x  kernels.close_pairs
-       bids: 2.03x [95% CI 1.93x–2.07x] vs bar 1.04x (noise 3.6%), 7 runs: 0.1674s → 0.0825s
+  gen1 c965628a lowering+asm:align64                V3 52.00x [95% CI 50.56x–53.27x, ...]
+  gen2 1926e45e lowering+asm:align64+sched1         V3 51.73x [95% CI 50.95x–52.72x, ...]
+  assembly edits: 6 tried, 6 correct, 1 clearly faster than the kernel they edit
+  lab winner c965628a lowering+asm:align64 at V3 Memory-safe
+[verified] attempt a1 verified at V4 Integrated: bids 1.95x
+a1   port:lowering  verified      V4 Integrated bids 1.95x  kernels.close_pairs
+       bids: 1.95x [95% CI 1.82x–2.02x] vs bar 1.10x (noise 9.9%), 7 runs: 0.1607s → 0.0833s
 
 $ bfa -C examples/python-dedupe go
-[verified] attempt a1 verified at V4 Integrated: catalog 2.85x
-a1   same:recipe    verified      V4 Integrated catalog 2.85x  catalog.unique_tags
-       catalog: 2.85x [95% CI 2.53x–3.32x] vs bar 1.14x (noise 14.4%), 7 runs: 0.1890s → 0.0654s
+[verified] attempt a1 verified at V4 Integrated: catalog 2.77x
+a1   same:recipe    verified      V4 Integrated catalog 2.77x  catalog.unique_tags
+       catalog: 2.77x [95% CI 2.59x–2.86x] vs bar 1.05x (noise 4.5%), 7 runs: 0.1652s → 0.0595s
 ```
 
-(One run each on a shared 4-core cloud VM with CPython 3.13 and clang 18;
-lab lines abridged. The figures are whole-program times, including
-interpreter start-up. "est. max" is the Amdahl limit derived from the
-profiler's share; deterministic profiling distorts shares, so a rewrite can
-beat it, as the dedupe example does. In the port run, one assembly edit
-beat the kernel it edited, but the compiler's `-O3` assembly was faster in
-the final timing, so that `kernel.s` shipped.)
+(One run each on a shared 4-core cloud VM with CPython 3.13; `scan` before
+the dedupe `go` and lab lines abridged. The lab figures time the kernel
+against the Python function; the verified figures are whole-program times,
+including interpreter start-up. "est. max" is the Amdahl limit derived from
+the profiler's share; deterministic profiling distorts shares, so a rewrite
+can beat it, as both examples do. In the port run, the lowering's assembly
+with every loop head aligned to 64 bytes beat the unedited lowering and
+shipped.)
 
 ## Use it in Claude Code
 
@@ -108,7 +111,7 @@ Without the plugin:
 cargo build --release && export PATH="$PWD/target/release:$PATH"
 cd your-project
 bfa init                 # writes bfa.toml: workloads, tests, proof settings
-bfa doctor               # python, compilers, sanitizers, git
+bfa doctor               # python, the assembler, git
 bfa scan                 # snapshot + baselines + profile + captured calls
 bfa plan                 # strategies per hot function, ranked
 bfa go                   # try them; every attempt is verified
@@ -162,7 +165,7 @@ writer lock serialises commands that change state; reads never wait.
 
 | Strategy | Where the change comes from |
 |---|---|
-| `port:lowering` | exact, deterministic lowering of the Python function (checked int64 arithmetic, Python floor/modulo semantics, CPython float algorithms; anything else returns `BFA_FALLBACK`), generated as assembly by the compiler, then a search over compiler flags and edits of that assembly |
+| `port:lowering` | exact, deterministic lowering of the Python function straight to assembly (checked int64 arithmetic, Python floor/modulo semantics, CPython float algorithms; anything else returns `BFA_FALLBACK`), then a search over edits of that assembly |
 | `port:search` | the native lab: a beam search over the lowering, your hand-written kernels (`[[kernel]] candidates`: `.s`), assembly-level edits of the best kernel, and kernels a model writes in assembly (it sees the parent's assembly), repaired with the counterexamples of rejected ones |
 | `same:recipe` | built-in, behaviour-preserving rewrites (today: ordered de-duplication through a set, with a list fallback once an unhashable item appears) |
 | `same:editor` | the configured model rewrites the function, with verification feedback between rounds |
@@ -177,11 +180,16 @@ kernel on its own.
 ### How the lab searches assembly
 
 Every candidate is a `kernel.s`, and the kernel object is assembled from it
-alone. The lowering reaches assembly through the C compiler: BFA lowers the
-function to C internally and runs `clang -S` on it, so the compiler is the
-code generator. That C is an intermediate step, like LLVM IR inside clang;
-it is not kept, shipped or meant to be edited. Each generation, the best
-kernel's assembly is mutated:
+alone. The lowering writes that assembly itself: it translates the
+function's syntax tree into a small assembly IR (virtual registers,
+linear-scan register allocation) and prints it for x86-64 (System V,
+AT&T syntax) or AArch64 (AAPCS64), as ELF or Mach-O. No C, LLVM IR or
+compiler is involved at any step; `cc` is only the assembler and linker
+driver. The IR rotates loops, uses immediates, turns division and modulo by
+constants into shifts and masks where Python's semantics allow it, and moves
+loop-invariant work (constants, sign masks, loads in loops that store
+nothing) out of loops. Each generation, the best kernel's assembly is
+mutated:
 
 * **loop alignment**: the head of every loop is aligned to 16, 32 or 64
   bytes (x86-64 and AArch64);
@@ -195,9 +203,10 @@ kernel's assembly is mutated:
 
 Edits are untrusted like every other candidate and go through every gate.
 An edit becomes a finalist only if its 95% CI lower bound beats the speedup
-of the kernel it edits; otherwise the compiler's output is preferred. A
-configured model must answer with a complete assembly file (C and LLVM IR
-answers are rejected) and is shown the parent's assembly. `[native.search] asm_mutations` sets the number of edits
+of the kernel it edits; otherwise the kernel it edits is kept. A configured
+model must answer with a complete assembly file (C and LLVM IR answers are
+rejected), and is shown the parent's assembly and the kernel ABI register
+by register. `[native.search] asm_mutations` sets the number of edits
 per generation (default 3; 0 turns them off).
 
 ### What a port looks like
@@ -207,20 +216,21 @@ pre-built:
 
 ```
 bfa_native/__init__.py                      runtime: checks the CPU, loads built kernels, falls back otherwise
-bfa_native/build.py                         assembles every kernel and compiles its glue
-bfa_native/kernels.json                     manifest: function, symbol, flags, provenance, target, contract hash
+bfa_native/build.py                         assembles every kernel and its glue, and links them
+bfa_native/kernels.json                     manifest: function, symbol, provenance, target, contract hash
 bfa_native/kernels/<symbol>/kernel.s        the kernel: the assembly that was verified, byte for byte
-bfa_native/kernels/<symbol>/glue.c          generated CPython boundary glue (see below)
-bfa_native/kernels/<symbol>/bfa_kernel.h    generated ABI header
+bfa_native/kernels/<symbol>/glue.s          generated CPython boundary glue, also assembly (see below)
 bfa_native/kernels/<symbol>/contract.json   the contract the kernel was verified against
 kernels.py                                  + `# --- bfa:native` hook block (delete it to turn ports off)
 ```
 
 `kernel.s` starts with a comment saying what it needs and where it came
-from, for example `Generated by clang 18.1.3 with -O2 from BFA's exact
-lowering of the Python function`, and, for an edited kernel, `then edited at
-the assembly level (align32)`. The manifest's `target` names the
-architecture, the OS and the instruction-set extensions the assembly uses:
+from, for example `Written by BFA's lowering of the Python function,
+straight to assembly`, and, for an edited kernel, `then edited at the
+assembly level (align64)`. Then comes the kernel ABI, register by register:
+which register holds each argument, where the status goes and what must be
+preserved. The manifest's `target` names the architecture, the OS and the
+instruction-set extensions the assembly uses:
 
 ```json
 "target": { "arch": "x86_64", "os": "linux", "features": ["avx", "avx2", "bmi1", "bmi2", "fma"] }
@@ -237,9 +247,10 @@ register, or an EVEX-only mnemonic) counts as needing every AVX-512 or SVE
 extension of the CPU that verified the kernel. An instruction it does not
 know, Intel syntax, or bytes placed in a code section (`.byte`, `.inst`)
 count as needing every extension of that CPU. Its tables are tested against
-the compiler: for kernels compiled at the baseline, `x86-64-v2/v3/v4`,
-`-march=native` and several AArch64 targets, it must find nothing at the
-baseline and never more than the flags enable. At import, the runtime checks
+clang's code generator, used only by those tests: for test programs compiled
+at the baseline, `x86-64-v2/v3/v4`, `-march=native` and several AArch64
+targets, it must find nothing at the baseline and never more than the flags
+enable. At import, the runtime checks
 the target against `/proc/cpuinfo` (sysctl on macOS). On a CPU that lacks a
 listed extension, or on another architecture or OS, the function stays
 Python and `bfa_native.status()` reports `unsupported-cpu`. `build.py` skips
@@ -249,14 +260,16 @@ To change a kernel, edit `kernel.s` and run `bfa verify`. Verification
 audits the port again and reads the instructions: if `target.features` does
 not list an extension they use, the port is rejected with the missing names.
 
-`glue.c` is the one C file in a port, and it is generated, not a kernel. It
-implements the CPython calling convention: it unpacks and type-checks the
-arguments, enforces the contract's guards, calls the assembly and builds the
-Python result, or calls the original function. It has to be compiled
-against the headers of the Python that imports it (struct layouts and
-macros differ between versions), so it ships as source and `build.py`
-compiles it next to the assembled kernel. Verification regenerates it and
-rejects a port whose `glue.c` differs.
+`glue.s` is generated, not a kernel, and it is assembly as well: a small
+extension module that implements the CPython calling convention. It checks
+the arguments' exact types, converts them to the kernel ABI, enforces the
+contract's guards, calls the kernel and builds the Python result, or calls
+the original function. It needs no Python headers: it calls only functions
+every CPython 3.11+ exports and reads three object layouts that have been
+stable for a decade, and its `PyInit` checks those layouts on the running
+interpreter and refuses to load (the function stays Python) if they differ.
+`build.py` assembles it next to the kernel and links the two. Verification
+regenerates it and rejects a port whose `glue.s` differs.
 
 The glue converts only arguments it can represent exactly. Anything else
 (other types, ints beyond int64, inputs outside a developer domain, results
@@ -279,15 +292,16 @@ It then runs these checks:
    `bfa_native/` may change. A module-level change, or an import hook without
    a port, is out of scope.
 2. **Build.** `[checks] build`, then `bfa_native/build.py` for ports.
-3. **Native.** The generated header, glue, names and flags are regenerated
-   and must match. The kernel must be `kernel.s` for this machine's
-   architecture and OS, and its `target.features` must cover what its
-   instructions use (see above). Then every lab gate runs on the assembly
-   of each kernel: assembly and ABI, assumption audit, guard-page harness,
-   differential testing, edge cases and fuzzing, held-out cases, and
-   exhaustive proof when the domain is finite. ASan/UBSan instrument
-   compiler input, so they do not apply to `kernel.s`; the guard-page
-   harness is the memory check for assembly.
+3. **Native.** The generated glue and names are regenerated and must
+   match. The kernel must be `kernel.s` for this machine's architecture and
+   OS, and its `target.features` must cover what its instructions use (see
+   above). Then every lab gate runs on the assembly of each kernel: assembly
+   and ABI, assumption audit, guard-page harness, differential testing, edge
+   cases and fuzzing, held-out cases, and exhaustive proof when the domain
+   is finite. The guard-page harness is the memory and calling-convention
+   check: a separate process calls the kernel through an assembly
+   trampoline that also checks, after every call, the callee-saved
+   registers, the stack pointer and the floating-point control state.
 4. **Tests.** `[checks] test` must pass on the original (otherwise the check
    is *unclear*) and on the trial.
 5. **Replay.** Each focus function is called on several sets of inputs:
@@ -327,10 +341,10 @@ The verdict also reports the level reached:
 
 | Level | Earned by |
 |---|---|
-| V0 Builds | assembles and links against the generated ABI; exported symbol checked |
+| V0 Builds | assembles and links; exported symbol checked; every argument fits the register-level ABI |
 | V1 Differential | identical outcomes on random, captured and benchmark inputs |
 | V2 Hardened | edge cases (boundaries, ±0.0, NaN, ±inf, empty, int64 limits) and fuzzing |
-| V3 Memory-safe | guard-page harness on the assembled kernel (inputs flush against `PROT_NONE`, read-only inputs `mprotect`ed); during the search, ASan+UBSan also run on the lowering the compiler started from |
+| V3 Memory-safe | guard-page harness on the assembled kernel: inputs flush against `PROT_NONE`, read-only inputs `mprotect`ed, and after every call the callee-saved registers, stack pointer and FP control state (MXCSR and x87 control word and the direction flag on x86-64, FPCR on AArch64) must be as they were |
 | V4 Integrated | project tests and/or replay pass in the trial checkout |
 | V5 Proven | equivalent on every input of a finite declared domain (exhaustive enumeration) |
 
@@ -368,7 +382,8 @@ held_out = "20%"
 
 [native]
 enabled = true
-cpu = "native"                      # or e.g. "x86-64-v3" for a portable build
+cpu = "native"                      # extensions a kernel may use: native, baseline, x86-64-v2/v3/v4
+assembler = "clang"                 # assembler and linker driver (clang, gcc or cc); nothing is compiled
 min_level = "V3"
 [native.search]
 generations = 3
@@ -428,10 +443,10 @@ Briefs and prompts never contain the held-out calls.
 **Added or changed by BFA:**
 
 * one Rust binary, MCP server included;
-* the native-port strategy: kernels ship as the verified assembly, found by
-  a search over compiler flags and assembly-level edits, gated by CPU
-  features at run time, with generated files regenerated and compared at
-  verify time;
+* the native-port strategy: kernels ship as the verified assembly, written
+  straight from the Python function by BFA's own lowering (or by hand, or by
+  a model) and searched by assembly-level edits, gated by CPU features at
+  run time, with the assembly glue regenerated and compared at verify time;
 * contract-typed edge and random cases in the replay;
 * survivor probing, so equivalent mutants do not count against a change;
 * peak memory from VmHWM;
@@ -448,24 +463,35 @@ Briefs and prompts never contain the held-out calls.
   bytearray, and int, float or bool scalars.
 * The assembly search is shallow. It covers loop alignment and the swaps of
   adjacent independent instructions in the innermost loop (x86-64 only), plus
-  whatever a configured model writes. It is not a superoptimizer, and on
-  simple loops the compiler's output usually wins.
+  whatever a configured model writes. It is not a superoptimizer.
+* The lowering emits scalar code; it does not vectorize. On the example
+  kernels its assembly runs within a few percent of what clang -O2 makes of
+  the same semantics. A loop that clang vectorizes, such as scaling a list
+  in place, runs about 1.8x slower; a model or a hand-written kernel can
+  supply SIMD.
+* The kernel ABI passes every argument in a register: at most 6
+  integer or pointer registers on x86-64 and 8 on AArch64 (a sequence takes
+  two, the result pointer one), and 8 float registers. A function that needs
+  more is not portable.
 * Assembly is checked by testing, not proven equivalent to the Python
   function. The gates are differential, edge, fuzz, held-out and guard-page
   testing, plus enumeration when the domain is finite. Guard pages catch
   reads and writes past the ends of the buffers, not every memory error
   inside them.
-* The lowering reaches assembly through C: the compiler is BFA's code
-  generator. A direct Python-to-assembly backend would remove that step.
 * The instruction scan knows the common extensions. Anything it does not
   know makes a kernel require every extension of the verifying CPU, which is
   safe but narrows where it runs; AVX-512 and SVE are not told apart by
   sub-extension.
 * A port carries assembly for the architecture and OS it was verified on.
   Other platforms run the original code. One port has no per-ISA variants
-  yet, so a `-march=native` kernel runs only on CPUs with the extensions it
-  uses. Set `[native] cpu = "x86-64-v3"` (or similar) for a portable kernel.
-* The CPU check on macOS (sysctl names) is written but untested.
+  yet, so a kernel that uses an extension (written by a model or by hand)
+  runs only on CPUs that have it. The lowering itself uses only the
+  baseline. `[native] cpu = "x86-64-v3"` (or `baseline`) bounds what any
+  candidate may use.
+* The lowering and the glue emit x86-64 and AArch64, ELF and Mach-O. The
+  tests run them on x86-64 Linux and run the AArch64 Linux kernels under
+  qemu-user; the AArch64 glue and everything for macOS is assembled but not
+  run. The CPU check on macOS (sysctl names) is untested too.
 * There is one built-in same-language recipe. Beyond it, use a model, an
   agent or your own edit.
 * On a noisy machine a real but small gain can come out *inconclusive*.
@@ -488,8 +514,18 @@ skills/             the plugin's skills: profile, optimize, port, verify
 ## Testing
 
 ```sh
-cargo test --workspace     # unit tests + end-to-end (needs python3 with headers and a C compiler)
+cargo test --workspace     # unit tests + end-to-end (needs python3 and clang or cc, used as assembler)
+python3 adapters/python/tests/test_lowering.py   # differential tests of the lowering and the glue
 ```
+
+`test_lowering.py` lowers every function in `adapters/python/tests/samples.py`
+to assembly, then compares the kernel (through ctypes) and the glue (through
+a real import) with Python on random inputs. A kernel may decline an input,
+but when it answers it must agree exactly. Where `qemu-aarch64`, `ld.lld`
+and the AArch64 C runtime are installed, it also runs the AArch64 kernels
+through a freestanding assembly runner. It also checks the glue's guards:
+changed constants, shadowed builtins, domains, aliasing and reference
+counts.
 
 The end-to-end tests run the binary on private copies of the examples, each
 with its own `BFA_HOME`:
@@ -497,17 +533,19 @@ with its own `BFA_HOME`:
 * a port is verified, then applied, and the workload's output is unchanged
   with the kernel running natively. The search tried assembly edits, the
   patch ships `kernel.s` and no C kernel, and the manifest names this
-  machine's architecture. The runtime refuses a kernel whose extensions the
-  CPU lacks or that was built for another architecture. `undo` restores the
-  project byte for byte;
+  machine's architecture. The patch contains no C (`glue.s`, no `glue.c` or
+  header). The runtime refuses a kernel whose extensions the CPU lacks or
+  that was built for another architecture. `undo` restores the project byte
+  for byte;
 * the same-language recipe is verified;
 * a mock agent's first edit (`dict.fromkeys`, which breaks unhashable items)
   is rejected, and its second edit, made after the feedback, is verified;
 * a hand-written x86-64 kernel (AVX instructions, and a loop that reads
   one element past the end) is rejected while the manifest claims only the
   baseline, with `avx` named as missing; once `avx` is declared, the
-  guard-page harness rejects the over-read, and the rejected attempt cannot
-  be applied;
+  guard-page harness rejects the over-read (SIGSEGV), a kernel that counts
+  in `rbx` without saving it is rejected for not preserving `rbx`, and the
+  rejected attempt cannot be applied;
 * the MCP server lists its tools (none takes a project path or an agent),
   answers calls, sends increasing progress notifications on a long call,
   honours `compact`, and prints a client configuration;

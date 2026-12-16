@@ -264,8 +264,8 @@ pub fn doctor(cx: &Ctx) -> Result<Response> {
     let probe = cx.store.dir.join("probe");
     let target = cfg.as_ref().map(|c| c.native.target()).unwrap_or_default();
     match Toolchain::detect(&target, &probe) {
-        Ok(tc) => line(true, "compiler", tc.describe().replace('\n', "; ")),
-        Err(e) => line(false, "compiler", format!("{e:#} (needed for native ports only)")),
+        Ok(tc) => line(true, "assembler", tc.describe().replace('\n', "; ")),
+        Err(e) => line(false, "assembler", format!("{e:#} (needed for native ports only)")),
     }
     let home = crate::store::home();
     let writable = std::fs::create_dir_all(&home).is_ok();
@@ -658,7 +658,11 @@ pub fn plan_items(cfg: &Config, s: &Session, focus: &[String], mode: &str) -> Ve
         };
         if mode != "same" && port_ok {
             if t.lowerable {
-                push("port:lowering", "exact deterministic lowering to C, then compiler/flag search; glue falls back for anything else".into(), "--port");
+                push(
+                    "port:lowering",
+                    "exact lowering straight to assembly, then assembly-level search; the glue falls back for anything else".into(),
+                    "--port",
+                );
             } else {
                 push("port:search", "native kernel from the model-driven lab search".into(), "--port");
             }
@@ -754,7 +758,7 @@ pub fn brief(cx: &Ctx, cfg: &Config, s: &Session, a: &Attempt, feedback: Option<
     if a.port() {
         let _ = writeln!(
             t,
-            "4. Native kernels are assembly: `kernel.s` is the kernel (verified, built and shipped as-is) and the only kernel source; edit it directly. You may change kernels.json `flags`; `glue.c`, `bfa_kernel.h` and `cflags` are regenerated and must match, and `target.features` must list every ISA extension the instructions of kernel.s use (verify reads them and names any that are missing). Return BFA_FALLBACK for any input you do not handle exactly."
+            "4. Native kernels are assembly, written directly: `kernel.s` is the kernel (verified, built and shipped as-is) and the only kernel source; edit it directly. Its register-level ABI is in the comment at the top of each kernel.s (and `bfa contract FUNCTION`). `glue.s` is regenerated and must match, and `target.features` must list every ISA extension the instructions of kernel.s use (verify reads them and names any that are missing). Return BFA_FALLBACK (1) for any input you do not handle exactly, and preserve the callee-saved registers."
         );
     }
     let _ = writeln!(t, "\n## How it is judged\n");
@@ -817,16 +821,15 @@ pub fn prepare(cx: &Ctx, session: Option<&str>, focus: &[String], port_mode: boo
         let mut kernels = vec![];
         for f in &focus {
             let contract = lab.contract(f)?;
-            let lowered = lab.call_raw("lower", json!({"contract": contract, "prototype": contract.c_prototype()}), 60).ok();
-            let lowered = lowered.as_ref().and_then(|l| l["source"].as_str().map(str::to_string));
+            let target = json!({"arch": lab.tc.arch, "os": lab.tc.os});
+            let lowered = lab.call_raw("lower", json!({"contract": contract, "target": target}), 60).ok();
+            let lowered = lowered.as_ref().filter(|l| l["language"].as_str().is_none_or(|x| x == "asm")).and_then(|l| l["source"].as_str().map(str::to_string));
             let origin = if lowered.is_some() { "lowering" } else { "stub" };
-            let src = lowered.unwrap_or_else(|| {
-                format!(
-                    "/* Write the kernel here. Return BFA_FALLBACK for anything not handled exactly. */\n{} {{\n    return BFA_FALLBACK;\n}}\n",
-                    contract.c_prototype().trim_end_matches(';')
-                )
-            });
-            let cand = crate::codegen::Candidate::new(&contract, &lab.tc, origin, None, crate::codegen::SourceLang::C, src, vec!["-O2".into()]);
+            let src = match lowered {
+                Some(s) => s,
+                None => crate::codegen::stub(&contract, &lab.tc.arch, &lab.tc.os)?,
+            };
+            let cand = crate::codegen::Candidate::new(&contract, &lab.tc, origin, None, src);
             kernels.push((contract, cand));
         }
         port::write(&ws, &mut lab, &kernels)?;
@@ -1140,7 +1143,7 @@ pub fn contract(cx: &Ctx, session: Option<&str>, function: &str) -> Result<Respo
     for fact in &c.facts {
         let _ = writeln!(t, "- [{:?}] {}: {}", fact.provenance, fact.id, fact.text);
     }
-    let _ = writeln!(t, "\n{}", c.header());
+    let _ = writeln!(t, "\n{}", c.abi(std::env::consts::ARCH, std::env::consts::OS));
     let mut r = Response::new("contract", "ready", c.summary());
     r.session = Some(s.id.clone());
     r.data = json!({"contract": c});

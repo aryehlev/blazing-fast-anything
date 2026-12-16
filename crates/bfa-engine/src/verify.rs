@@ -281,7 +281,7 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
             checks.extend(audit_checks.into_iter().map(Check::required));
             for k in kernels {
                 let captured = store.load_cases(&sid, &k.kernel.function).map(|c| decode_cases(&c.visible)).unwrap_or_default();
-                let (_contract, ev) = lab.check(&k.kernel.function, &k.source, k.kernel.flags.clone(), captured)?;
+                let (_contract, ev) = lab.check(&k.kernel.function, &k.source, captured)?;
                 for g in &ev.gates {
                     let mut c = Check::from_gate(&format!("kernel {}: ", k.kernel.function), g);
                     c.gate = None; // levels are computed per kernel below

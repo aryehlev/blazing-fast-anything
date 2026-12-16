@@ -1,0 +1,589 @@
+"""Differential tests of the assembly lowering and the assembly glue.
+
+    python3 adapters/python/tests/test_lowering.py [-v] [--cases N] [--no-glue] [--no-qemu] [name ...]
+
+For every function in samples.py: lower it to assembly for this machine,
+assemble and link it, then call the kernel (through ctypes) and the glue
+(through a real import) on random inputs and compare with Python. A kernel
+may decline any input (status 1), but when it answers it must agree with
+Python exactly, and it must decline whenever Python raises. The kernels are
+also assembled for the other supported targets. When this machine is not
+AArch64 but has qemu-aarch64, ld.lld and the AArch64 C runtime
+(/usr/aarch64-linux-gnu, for libm), the AArch64 Linux kernels are run too:
+a freestanding runner, itself assembly, calls the kernel on the same cases
+and dumps the results, which are compared the same way.
+
+Needs a C compiler driver (cc/clang) only as assembler and linker.
+"""
+
+import ctypes
+import importlib
+import math
+import os
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+
+import bfa_analysis  # noqa: E402
+import bfa_asm  # noqa: E402
+import bfa_glue  # noqa: E402
+import bfa_lower  # noqa: E402
+import samples  # noqa: E402
+
+ARCH = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}[os.uname().machine.lower()]
+OS = {"linux": "linux", "darwin": "macos"}[sys.platform]
+HOST = bfa_asm.Target(ARCH, OS)
+CLANG_TARGETS = {("x86_64", "linux"): "x86_64-linux-gnu", ("aarch64", "linux"): "aarch64-linux-gnu",
+                 ("x86_64", "macos"): "x86_64-apple-macos11", ("aarch64", "macos"): "arm64-apple-macos11"}
+
+SPECIAL_F = [0.0, -0.0, 1.0, -1.0, 0.5, -2.5, 3.0, 1e300, -1e300, 1e-310, float("inf"), float("-inf"), float("nan"),
+             2.0 ** 53, 2.0 ** 63, -2.0 ** 63, 7.25, 100.0, 101.0]
+SPECIAL_I = [0, 1, -1, 2, -2, 3, 7, 63, 64, 100, 255, 256, -(1 << 63), (1 << 63) - 1, 1 << 53, -(1 << 53) - 1,
+             1 << 32, 12345, -9999, 1 << 62]
+
+
+def cc():
+    for c in (os.environ.get("CC"), "clang", "cc", "gcc"):
+        if c and shutil.which(c):
+            return c
+    raise SystemExit("no assembler driver (clang, cc or gcc) found")
+
+
+def contract_for(name):
+    c = bfa_analysis.analyze(samples, name, HERE)
+    c["symbol"] = "bfa_t_" + name
+    return c
+
+
+def rand_int(rng):
+    r = rng.random()
+    if r < 0.25:
+        return rng.choice(SPECIAL_I)
+    if r < 0.7:
+        return rng.randint(-20, 20)
+    if r < 0.9:
+        return rng.randint(-10 ** 6, 10 ** 6)
+    return rng.randint(-(1 << 64), 1 << 64)
+
+
+def rand_float(rng):
+    r = rng.random()
+    if r < 0.3:
+        return rng.choice(SPECIAL_F)
+    if r < 0.8:
+        return rng.uniform(-20, 20)
+    return rng.uniform(-1e6, 1e6)
+
+
+def rand_value(ty, rng):
+    if ty == "bigint":
+        return rand_int(rng)
+    if ty == "f64":
+        return rand_float(rng)
+    if ty == "bool":
+        return rng.random() < 0.5
+    n = rng.choice([0, 1, 2, 3, 5, 8, 17, 70])
+    elem = ty[ty.index("<") + 1:-1]
+    if elem == "u8":
+        data = bytes(rng.randrange(256) for _ in range(n))
+        return bytearray(data) if ty.startswith("mut") else data
+    if elem == "bigint":
+        return [rng.randint(-50, 50) if rng.random() < 0.9 else rand_int(rng) for _ in range(n)]
+    return [rand_float(rng) if rng.random() < 0.3 else rng.uniform(-50, 50) for _ in range(n)]
+
+
+def build(asm_files, out, extra=()):
+    with tempfile.TemporaryDirectory() as tmp:
+        objs = []
+        for k, path in enumerate(asm_files):
+            o = os.path.join(tmp, f"{k}.o")
+            subprocess.run([cc(), "-c", path, "-o", o], check=True, capture_output=True, text=True)
+            objs.append(o)
+        ld = ["-undefined", "dynamic_lookup"] if OS == "macos" else []
+        subprocess.run([cc(), "-shared", *objs, "-o", out, "-lm", *ld, *extra], check=True,
+                       capture_output=True, text=True)
+
+
+class Kernel:
+    """Calls a kernel through ctypes with the kernel ABI."""
+
+    CT = {"bigint": ctypes.c_int64, "f64": ctypes.c_double, "bool": ctypes.c_bool}
+    ELEM = {"bigint": ctypes.c_int64, "f64": ctypes.c_double, "u8": ctypes.c_uint8}
+
+    def __init__(self, lib, contract):
+        self.c = contract
+        self.fn = getattr(lib, contract["symbol"])
+        self.fn.restype = ctypes.c_int32
+        argt = []
+        for p in contract["params"]:
+            t = p["type"]
+            if t in self.CT:
+                argt.append(self.CT[t])
+            else:
+                argt += [ctypes.c_void_p, ctypes.c_size_t]
+        if contract["returns"] != "void":
+            argt.append(ctypes.c_void_p)
+        self.fn.argtypes = argt
+
+    def __call__(self, args):
+        """(status, result, mutated sequences) or None when an argument does not fit the ABI."""
+        cargs, keep, bufs = [], [], []
+        for p, v in zip(self.c["params"], args):
+            t = p["type"]
+            if t == "bigint":
+                if not -(1 << 63) <= v < (1 << 63):
+                    return None
+                cargs.append(v)
+            elif t in ("f64", "bool"):
+                cargs.append(v)
+            else:
+                elem = t[t.index("<") + 1:-1]
+                if elem == "bigint" and any(not -(1 << 63) <= x < (1 << 63) for x in v):
+                    return None
+                arr = (self.ELEM[elem] * max(1, len(v)))(*v)
+                keep.append(arr)
+                bufs.append((t, arr, len(v)))
+                cargs += [ctypes.cast(arr, ctypes.c_void_p), len(v)]
+        ret = self.c["returns"]
+        out = None
+        if ret != "void":
+            out = (self.CT[ret])()
+            cargs.append(ctypes.cast(ctypes.byref(out), ctypes.c_void_p))
+        st = self.fn(*cargs)
+        res = out.value if out is not None else None
+        muts = [list(arr[:n]) for t, arr, n in bufs if t.startswith("mut")]
+        return st, res, muts
+
+
+QEMU_ROOT = "/usr/aarch64-linux-gnu"
+
+
+def qemu_ready():
+    return (ARCH != "aarch64" and shutil.which("qemu-aarch64") and shutil.which("ld.lld") and shutil.which("clang")
+            and os.path.exists(os.path.join(QEMU_ROOT, "lib", "libm.so.6")))
+
+
+class QemuKernel:
+    """Runs an AArch64 Linux kernel under qemu-user on a batch of cases.
+
+    The runner is generated assembly with its own _start (no C runtime): a
+    table holds each case's x0-x7 and d0-d7, a loop loads them, calls the
+    kernel and stores the status, and the statuses, results and mutated
+    buffers are written to stdout with one write system call."""
+
+    def __init__(self, contract, asm, tmp):
+        self.c, self.asm, self.tmp = contract, asm, tmp
+
+    def run(self, cases):
+        c = self.c
+        sym = c["symbol"]
+        ret = c["returns"]
+        n = len(cases)
+        data, results = [], []
+        rows = []          # per case: (x values, d values) as assembler expressions
+        layout = []        # per case: (out offset, [(mut offset, elem, len)])
+        size = 4 * n       # statuses first
+        size = (size + 7) & ~7
+        fits = []
+        for k, args in enumerate(cases):
+            xs, ds, muts, ok = [], [], [], True
+            for p, v in zip(c["params"], args):
+                t = p["type"]
+                if t == "bigint":
+                    ok &= -(1 << 63) <= v < (1 << 63)
+                    xs.append(str(v & ((1 << 64) - 1)))
+                elif t == "bool":
+                    xs.append(str(int(v)))
+                elif t == "f64":
+                    ds.append(hex(struct.unpack("<Q", struct.pack("<d", v))[0]))
+                else:
+                    elem = t[t.index("<") + 1:-1]
+                    if elem == "bigint":
+                        ok &= all(-(1 << 63) <= x < (1 << 63) for x in v)
+                        items = [f"\t.quad\t{x & ((1 << 64) - 1)}" for x in v]
+                        width = 8
+                    elif elem == "f64":
+                        items = [f"\t.quad\t{hex(struct.unpack('<Q', struct.pack('<d', x))[0])}" for x in v]
+                        width = 8
+                    else:
+                        items = [f"\t.byte\t{x}" for x in v]
+                        width = 1
+                    if not v:
+                        xs += ["0", "0"]
+                        if t.startswith("mut"):
+                            muts.append((None, elem, 0))
+                        continue
+                    if t.startswith("mut"):
+                        results.append(f"\t.p2align\t3\nM{k}_{len(muts)}:")
+                        results += items
+                        muts.append((size, elem, len(v)))
+                        size += (len(v) * width + 7) & ~7
+                        results.append("\t.p2align\t3")
+                        xs += [f"M{k}_{len(muts) - 1}", str(len(v))]
+                    else:
+                        lab = f"I{k}_{len(data)}"
+                        data += [f"\t.p2align\t3\n{lab}:", *items]
+                        xs += [lab, str(len(v))]
+            out = None
+            if ret != "void":
+                out = size
+                results.append(f"\t.p2align\t3\nO{k}:\n\t.quad\t0")
+                size += 8
+                xs.append(f"O{k}")
+            fits.append(ok)
+            rows.append((xs + ["0"] * (8 - len(xs)), ds + ["0"] * (8 - len(ds))))
+            layout.append((out, muts))
+        if any(len(x) > 8 for x, _ in rows):
+            raise AssertionError("more than 8 integer arguments")
+        a = ["\t.text", "\t.globl\t_start", "_start:",
+             "\tldr\tx19, =cases", f"\tldr\tx20, ={n}", "\tldr\tx21, =results",
+             "1:", "\tcbz\tx20, 2f"]
+        for i in range(4):
+            a.append(f"\tldp\tx{2 * i}, x{2 * i + 1}, [x19, #{16 * i}]")
+        for i in range(4):
+            a.append(f"\tldp\td{2 * i}, d{2 * i + 1}, [x19, #{64 + 16 * i}]")
+        a += [f"\tbl\t{sym}", "\tstr\tw0, [x21], #4", "\tadd\tx19, x19, #128", "\tsub\tx20, x20, #1", "\tb\t1b",
+              "2:", "\tmov\tx0, #1", "\tldr\tx1, =results", f"\tldr\tx2, ={size}", "\tmov\tx8, #64", "\tsvc\t#0",
+              "\tmov\tx0, #0", "\tmov\tx8, #93", "\tsvc\t#0", "\t.ltorg",
+              "\t.data", "\t.p2align\t4", "cases:"]
+        for xs, ds in rows:
+            a += [f"\t.quad\t{v}" for v in xs + ds]
+        a += data
+        a += ["\t.p2align\t3", "results:", f"\t.zero\t{(4 * n + 7) & ~7}"] + results
+        a.append("\t.section\t.note.GNU-stack,\"\",@progbits")
+        rs, ks, exe = (os.path.join(self.tmp, f) for f in ("runner.s", "k_qemu.s", "runner"))
+        with open(rs, "w") as fh:
+            fh.write("\n".join(a) + "\n")
+        with open(ks, "w") as fh:
+            fh.write(self.asm)
+        objs = []
+        for src in (rs, ks):
+            subprocess.run(["clang", "--target=aarch64-linux-gnu", "-c", src, "-o", src + ".o"], check=True,
+                           capture_output=True, text=True)
+            objs.append(src + ".o")
+        lib = os.path.join(QEMU_ROOT, "lib")
+        subprocess.run(["ld.lld", "-o", exe, *objs, "-dynamic-linker", "/lib/ld-linux-aarch64.so.1", "-L", lib,
+                        "-l:libm.so.6"], check=True, capture_output=True, text=True)
+        p = subprocess.run(["qemu-aarch64", "-L", QEMU_ROOT, exe], capture_output=True, timeout=600)
+        if p.returncode != 0 or len(p.stdout) != size:
+            raise AssertionError(f"AArch64 runner failed (exit {p.returncode}, {len(p.stdout)}/{size} bytes): "
+                                 f"{p.stderr.decode(errors='replace')[-400:]}")
+        buf = p.stdout
+        out = []
+        for k in range(n):
+            if not fits[k]:
+                out.append(None)
+                continue
+            st = struct.unpack_from("<i", buf, 4 * k)[0]
+            off, muts = layout[k]
+            res = None
+            if off is not None:
+                raw = buf[off:off + 8]
+                res = {"bigint": lambda b: struct.unpack("<q", b)[0], "f64": lambda b: struct.unpack("<d", b)[0],
+                       "bool": lambda b: b[0]}[ret](raw)
+            mv = []
+            for moff, elem, ln in muts:
+                if moff is None:
+                    mv.append([])
+                elif elem == "bigint":
+                    mv.append(list(struct.unpack_from(f"<{ln}q", buf, moff)))
+                elif elem == "f64":
+                    mv.append(list(struct.unpack_from(f"<{ln}d", buf, moff)))
+                else:
+                    mv.append(list(buf[moff:moff + ln]))
+            out.append((st, res, mv))
+        return out
+
+
+def same(a, b, any_nan=False):
+    """Bit-for-bit equality; with any_nan, every NaN equals every NaN (BFA's
+    comparison policy, needed across architectures: the default NaN an
+    invalid operation makes is negative on x86-64 and positive on AArch64)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, float):
+        if any_nan and math.isnan(a) and math.isnan(b):
+            return True
+        return struct.pack("<d", a) == struct.pack("<d", b)
+    if isinstance(a, (list, bytearray)):
+        return len(a) == len(b) and all(same(x, y, any_nan) for x, y in zip(a, b))
+    return a == b
+
+
+def run_python(fn, args):
+    try:
+        r = fn(*args)
+        return True, r
+    except Exception as e:  # noqa: BLE001
+        return False, e
+
+
+def check(name, cases, rng, verbose, glue_too=True, qemu=False):
+    c = contract_for(name)
+    fn = getattr(samples, name)
+    consts = c["adapter"]["consts"]
+    asm = bfa_lower.lower(c, c["source"], consts, HOST)
+    with tempfile.TemporaryDirectory() as tmp:
+        ks = os.path.join(tmp, "kernel.s")
+        with open(ks, "w") as fh:
+            fh.write(asm)
+        for (arch, osn), triple in CLANG_TARGETS.items():
+            if shutil.which("clang"):
+                other = bfa_lower.lower(c, c["source"], consts, bfa_asm.Target(arch, osn))
+                op = os.path.join(tmp, f"k_{arch}_{osn}.s")
+                with open(op, "w") as fh:
+                    fh.write(other)
+                p = subprocess.run(["clang", f"--target={triple}", "-c", op, "-o", op + ".o"],
+                                   capture_output=True, text=True)
+                if p.returncode:
+                    raise AssertionError(f"{name}: assembling for {arch}/{osn} failed:\n{p.stderr}")
+        lib_path = os.path.join(tmp, "k.so")
+        build([ks], lib_path)
+        lib = ctypes.CDLL(lib_path)
+        kern = Kernel(lib, c)
+        ext = None
+        if glue_too:
+            ext = load_glue(c, name, fn, ks, tmp)
+        answered = declined = 0
+        types = [p["type"] for p in c["params"]]
+        tally = {"answered": 0, "declined": 0}
+
+        def judge(where, args, py_args, ok, want, r):
+            if r is None:
+                return
+            st, res, muts = r
+            if st not in (0, 1):
+                raise AssertionError(f"{name}{tuple(args)}{where}: status {st}")
+            if st == 1:
+                tally["declined"] += 1
+                return
+            tally["answered"] += 1
+            if not ok:
+                raise AssertionError(f"{name}{tuple(args)}{where}: Python raised {want!r}, kernel answered {res!r}")
+            if c["returns"] == "bool":
+                res = bool(res)
+            cross = bool(where)
+            if not same(want, res, cross):
+                raise AssertionError(f"{name}{tuple(args)}{where}: Python {want!r}, kernel {res!r}")
+            pm = [list(a) for a, t in zip(py_args, types) if t.startswith("mut")]
+            if not same([list(x) for x in pm], muts, cross):
+                raise AssertionError(f"{name}{tuple(args)}{where}: Python mutated to {pm}, kernel to {muts}")
+
+        record = []
+        for _ in range(cases):
+            args = [rand_value(t, rng) for t in types]
+            # Python on copies (it may mutate)
+            py_args = [type(a)(a) if isinstance(a, (list, bytearray)) else a for a in args]
+            ok, want = run_python(fn, py_args)
+            record.append((args, py_args, ok, want))
+            k_args = [type(a)(a) if isinstance(a, (list, bytearray)) else a for a in args]
+            judge("", args, py_args, ok, want, kern(k_args))
+            if ext is None:
+                continue
+            # the glue: must behave exactly like Python, including exceptions
+            g_args = [type(a)(a) if isinstance(a, (list, bytearray)) else a for a in args]
+            gok, got = run_python(ext.call, g_args)
+            if gok != ok or (ok and not same(want, got)) or (not ok and type(got) is not type(want)):
+                raise AssertionError(f"{name}{tuple(args)} through the glue: Python {want!r}, glue {got!r}")
+            if not same([a for a in py_args if isinstance(a, (list, bytearray))],
+                        [a for a in g_args if isinstance(a, (list, bytearray))]):
+                raise AssertionError(f"{name}{tuple(args)} through the glue: mutation differs")
+        answered, declined = tally["answered"], tally["declined"]
+        q = ""
+        if qemu:
+            tally["answered"] = tally["declined"] = 0
+            arm = bfa_lower.lower(c, c["source"], consts, bfa_asm.Target("aarch64", "linux"))
+            got = QemuKernel(c, arm, tmp).run([args for args, *_ in record])
+            for (args, py_args, ok, want), r in zip(record, got):
+                judge(" on AArch64", args, py_args, ok, want, r)
+            q = f"; AArch64 (qemu) {tally['answered']} answered, {tally['declined']} declined"
+            if tally["answered"] == 0:
+                raise AssertionError(f"{name}: the AArch64 kernel never answered")
+        if verbose:
+            g = ""
+            if ext is not None:
+                calls, fallbacks = ext.stats()
+                g = f"; glue {calls} calls, {fallbacks} fallbacks"
+            print(f"  {name}: {answered} answered, {declined} declined{g}{q}")
+        if answered == 0:
+            raise AssertionError(f"{name}: the kernel never answered")
+        return answered, declined
+
+
+def load_glue(c, name, fn, ks, tmp, bind=True, tag=""):
+        import importlib.machinery
+        import importlib.util
+        ext_name = "bfa_t_" + name + "_ext" + tag
+        glue = bfa_glue.generate(c, ext_name, HOST)
+        gs = os.path.join(tmp, "glue.s")
+        with open(gs, "w") as fh:
+            fh.write(glue)
+        ext_path = os.path.join(tmp, ext_name + importlib.machinery.EXTENSION_SUFFIXES[0])
+        build([ks, gs], ext_path)
+        loader = importlib.machinery.ExtensionFileLoader(ext_name, ext_path)
+        spec = importlib.util.spec_from_file_location(ext_name, ext_path, loader=loader)
+        ext = importlib.util.module_from_spec(spec)
+        loader.exec_module(ext)
+        if bind:
+            ext.bind(fn, samples.__dict__)
+        return ext
+
+
+BUILT = [0]
+
+
+def built(name, tmp, tweak=None, bind=True):
+    BUILT[0] += 1
+    c = contract_for(name)
+    if tweak:
+        tweak(c)
+    asm = bfa_lower.lower(c, c["source"], c["adapter"]["consts"], HOST)
+    ks = os.path.join(tmp, name + ".s")
+    with open(ks, "w") as fh:
+        fh.write(asm)
+    # a fresh extension name each time: CPython caches loaded extension modules
+    return load_glue(c, name, getattr(samples, name), ks, tmp, bind, tag=str(BUILT[0]))
+
+
+def expect(cond, what):
+    if not cond:
+        raise AssertionError(what)
+
+
+def glue_guards():
+    """The boundary glue's guards, one by one."""
+    with tempfile.TemporaryDirectory() as tmp:
+        # Not bound yet: a clear error, not a crash.
+        ext = built("sum_squares", tmp, bind=False)
+        try:
+            ext.call([1, 2])
+            raise AssertionError("unbound call did not raise")
+        except RuntimeError:
+            pass
+        ext.bind(samples.sum_squares, samples.__dict__)
+        expect(ext.call([1, 2, 3]) == 14, "sum_squares")
+        # keyword arguments and wrong arity go to Python, which decides
+        expect(ext.call(xs=[3]) == 9, "keyword call")
+        for bad in ((), ([1], [2])):
+            try:
+                ext.call(*bad)
+                raise AssertionError("wrong arity accepted")
+            except TypeError:
+                pass
+        # subclasses and bools are not exact ints: Python handles them
+        class MyInt(int):
+            pass
+        expect(ext.call([MyInt(2), True]) == 5, "int subclass / bool element")
+        try:
+            ext.bind(samples.sum_squares, [])
+            raise AssertionError("bind accepted a list as globals")
+        except TypeError:
+            pass
+        # A module constant that changes: the reference runs with the new value.
+        ext = built("int_ops", tmp)
+        before = ext.stats()
+        old = samples.K
+        try:
+            samples.K = 4
+            expect(ext.call(7, 3) == samples.int_ops(7, 3), "constant changed")
+            samples.K = 3.0  # Python now raises TypeError, and so must the glue
+            ok, got = run_python(ext.call, (7, 3))
+            expect(not ok and isinstance(got, TypeError), "constant changed type")
+        finally:
+            samples.K = old
+        expect(ext.stats()[1] == before[1] + 2, "constant guard did not fall back")
+        expect(ext.call(7, 3) == samples.int_ops(7, 3), "constant restored")
+        expect(ext.stats()[1] == before[1] + 2, "fell back with the original constant")
+        # A builtin the kernel relies on, shadowed by a module global.
+        ext = built("reductions", tmp)
+        samples.min = lambda xs: 1000
+        try:
+            want = samples.reductions([1, 2], [0.5])
+            expect(ext.call([1, 2], [0.5]) == want, "shadowed builtin")
+        finally:
+            del samples.min
+        expect(ext.call([1, 2], [0.5]) == samples.reductions([1, 2], [0.5]), "builtin restored")
+        # Domain and equal lengths declared by the developer.
+
+        def tweak(c):
+            c["domain"] = {"xs": {"max_len": 4, "allow_nan": False, "min": -10.0}}
+            c["equal_len"] = [["xs", "ys"]]
+        ext = built("dot", tmp, tweak)
+        cases = [([1.0, 2.0], [3.0, 4.0], 0), ([1.0] * 5, [1.0] * 5, 1), ([float("nan")], [1.0], 1),
+                 ([-11.0], [1.0], 1), ([1.0, 2.0], [1.0, 2.0, 3.0], 1), ([], [], 0)]
+        for xs, ys, fell in cases:
+            n = ext.stats()[1]
+            got, want = ext.call(xs, ys), samples.dot(xs, ys)
+            expect(same(got, want), f"dot{xs, ys}: {got} != {want}")
+            expect(ext.stats()[1] - n == fell, f"dot{xs, ys}: fallback {ext.stats()[1] - n}, expected {fell}")
+        # A list passed twice, once to be mutated: the reference sees aliasing.
+        ext = built("histogram", tmp)
+        a, b = [0, 1, 2, 3], [0, 1, 2, 3]
+        n = ext.stats()[1]
+        ext.call(a, a)
+        samples.histogram(b, b)
+        expect(a == b and ext.stats()[1] == n + 1, f"aliased lists: {a} != {b}")
+        # References: nothing leaks, nothing is released twice.
+        ext = built("scale_inplace", tmp)
+        xs = [float(i) + 0.5 for i in range(100)]
+        r0 = sys.getrefcount(xs)
+        for _ in range(2000):
+            ext.call(xs, 1.0)
+        expect(sys.getrefcount(xs) == r0, "list refcount changed")
+        k = 2.5
+        rk = sys.getrefcount(k)
+        for _ in range(2000):
+            ext.call([1.0], k)
+        expect(sys.getrefcount(k) == rk, "float refcount changed")
+        ext = built("dot", tmp)
+        xs = [1.5] * 70  # beyond the stack buffer
+        for _ in range(2000):
+            ext.call(xs, xs)
+        expect(sys.getrefcount(xs) == r0, "list refcount changed (heap buffer)")
+        calls, fallbacks = ext.stats()
+        expect(calls == 2000 and fallbacks == 0, f"stats {calls, fallbacks}")
+
+
+NAMES = [n for n, v in vars(samples).items() if callable(v) and getattr(v, "__module__", "") == "samples"]
+
+
+def main(argv):
+    verbose = "-v" in argv
+    cases = 3000
+    if "--cases" in argv:
+        cases = int(argv[argv.index("--cases") + 1])
+    names = [a for a in argv if a in NAMES] or NAMES
+    rng = random.Random(1234)
+    qemu = "--no-qemu" not in argv and bool(qemu_ready())
+    if qemu:
+        print("AArch64 kernels also run under qemu-user")
+    elif ARCH != "aarch64":
+        why = "--no-qemu" if "--no-qemu" in argv else "needs qemu-aarch64, ld.lld, clang and " + QEMU_ROOT
+        print(f"AArch64 kernels are assembled only ({why})")
+    failed = []
+    for n in names:
+        try:
+            check(n, cases, rng, verbose, "--no-glue" not in argv, qemu)
+        except Exception as e:  # noqa: BLE001
+            failed.append(n)
+            print(f"FAIL {n}: {e}")
+    print(f"{len(names) - len(failed)}/{len(names)} lowered functions agree with Python")
+    if "--no-glue" not in argv:
+        try:
+            glue_guards()
+            print("glue guards: ok")
+        except Exception as e:  # noqa: BLE001
+            failed.append("glue guards")
+            print(f"FAIL glue guards: {e}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

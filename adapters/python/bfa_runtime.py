@@ -2,10 +2,11 @@
 
 Loads native kernels built by BFA and installs them in place of the original
 Python functions. Each native kernel is a CPython extension module whose
-`call` entry point checks argument types exactly, converts them at C speed,
-runs the kernel and, whenever the kernel declines an input (`BFA_FALLBACK`),
-calls the original Python function with the untouched arguments. Behaviour is
-therefore identical to the original for every input; only speed changes.
+`call` entry point (written in assembly) checks argument types exactly,
+converts them, runs the kernel and, whenever the kernel declines an input
+(`BFA_FALLBACK`), calls the original Python function with the untouched
+arguments. Behaviour is therefore identical to the original for every input;
+only speed changes.
 
 This file is self-contained (stdlib only) so it can be shipped next to the
 generated libraries.

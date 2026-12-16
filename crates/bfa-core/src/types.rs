@@ -43,20 +43,6 @@ impl Scalar {
         }
     }
 
-    /// C type used at the kernel ABI.
-    pub fn c_type(self) -> &'static str {
-        match self {
-            Scalar::BigInt | Scalar::I64 => "int64_t",
-            Scalar::I32 => "int32_t",
-            Scalar::U64 => "uint64_t",
-            Scalar::U32 => "uint32_t",
-            Scalar::U8 => "uint8_t",
-            Scalar::F64 => "double",
-            Scalar::F32 => "float",
-            Scalar::Bool => "bool",
-        }
-    }
-
     /// Size in bytes of one element at the ABI.
     pub fn abi_size(self) -> usize {
         match self {
@@ -211,24 +197,6 @@ impl From<RetTy> for String {
     }
 }
 
-const C_RESERVED: &[&str] = &[
-    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int",
-    "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile",
-    "while", "bool", "true", "false", "out", "main", "NULL", "asm", "typeof",
-];
-
-/// Map a source-level parameter name onto a safe C identifier.
-pub fn c_ident(name: &str) -> String {
-    let mut s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
-    if s.is_empty() || s.as_bytes()[0].is_ascii_digit() {
-        s.insert(0, '_');
-    }
-    if C_RESERVED.contains(&s.as_str()) || s.starts_with("bfa_") || s.starts_with("__") {
-        s.push('_');
-    }
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,13 +209,5 @@ mod tests {
         }
         assert!("slice<nope>".parse::<Ty>().is_err());
         assert_eq!("void".parse::<RetTy>().unwrap(), RetTy::Void);
-    }
-
-    #[test]
-    fn c_identifiers_are_safe() {
-        assert_eq!(c_ident("xs"), "xs");
-        assert_eq!(c_ident("int"), "int_");
-        assert_eq!(c_ident("out"), "out_");
-        assert_eq!(c_ident("bfa_x"), "bfa_x_");
     }
 }

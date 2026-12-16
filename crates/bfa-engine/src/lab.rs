@@ -2,14 +2,15 @@
 //!
 //! ```text
 //! contract (adapter facts + bfa.toml) → corpora (edge, random, fuzz, captured)
-//!   → seeds (exact lowering, hand-written C/asm/IR, model) → evaluate → beam search
-//!       (compiler-flag mutations, assembly-level edits of the best kernel,
-//!        model mutations fed with failures and the parent's assembly)
-//!   → finalists: held-out re-verification, sanitizers, exhaustive proof
+//!   → seeds (the adapter's lowering straight to assembly, hand-written
+//!     assembly, a model's assembly) → evaluate → beam search
+//!       (assembly-level edits of the best kernel, model mutations fed with
+//!        failures and the parent's assembly)
+//!   → finalists: held-out re-verification, exhaustive proof
 //! ```
 //!
-//! Every candidate is evaluated as assembly: C and IR are compiled to
-//! `kernel.s` and the object is assembled from it (see `codegen`).
+//! Every candidate is assembly, written directly: nothing is compiled. The
+//! object the gates check is assembled from the very file a port ships.
 //!
 //! The lab runs inside a checkout of the frozen snapshot, never the user's
 //! project. Its output is a kernel proposal; whether the kernel ships is
@@ -17,7 +18,7 @@
 
 use crate::adapter::{adapter_command, Adapter, RpcError};
 use crate::ai::{self, build_prompt, parse_response, PromptContext, Provider};
-use crate::codegen::{self, build, expand_flags, Built, Candidate, Glue, SourceLang, FLAG_SPACE, TOLERANT_FLAG_SPACE};
+use crate::codegen::{self, build, Built, Candidate, Glue};
 use crate::config::{Config, KernelCfg};
 use crate::harness;
 use crate::model::Target;
@@ -361,10 +362,8 @@ impl Lab {
         vec![rid, fid]
     }
 
-    fn glue_for(&mut self, ks: &KernelSession, cand: &Candidate) -> Result<Glue> {
-        let r = self.call_ok("glue", json!({"contract": ks.contract, "ext_name": codegen::ext_name(cand)}), 60)?;
-        let strs = |k: &str| -> Vec<String> { r[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
-        Ok(Glue { source: r["source"].as_str().unwrap_or_default().to_string(), cflags: strs("cflags"), ldflags: strs("ldflags") })
+    fn target(&self) -> J {
+        json!({"arch": self.tc.arch, "os": self.tc.os})
     }
 
     // ------------------------------------------------------------ evaluate
@@ -382,7 +381,7 @@ impl Lab {
             finalist: false,
         };
         let t = Instant::now();
-        let glue = match self.glue_for(ks, &ev.candidate) {
+        let glue = match self.glue(&ks.contract.clone(), &codegen::ext_name(&ev.candidate)) {
             Ok(g) => g,
             Err(e) => {
                 ev.failure = Some(format!("glue: {e}"));
@@ -390,17 +389,27 @@ impl Lab {
             }
         };
         let store = self.state.join("candidates").join(ks.contract.function.replace('.', "_"));
+        // The instructions must run on this CPU and be allowed by `[native] cpu`.
+        let isa = match self.tc.check_isa(&ev.candidate.source) {
+            Ok((_, what)) => what,
+            Err(why) => {
+                ev.gates.push(gate(Gate::Build, Status::Fail(why.clone()), t));
+                ev.failure = Some(format!("not runnable here: {why}"));
+                ks.failures.push(format!("[{}] {why}", ev.candidate.origin));
+                return self.finish(ev);
+            }
+        };
         match build(&ev.candidate, &ks.contract, &self.tc, &glue, &store) {
             Ok(b) => {
-                ev.gates.push(gate(Gate::Build, Status::Pass(format!("{} {}", self.tc.cc, ev.candidate.flags.join(" "))), t));
+                ev.gates.push(gate(Gate::Build, Status::Pass(format!("assembled and linked by {}; {isa}", self.tc.cc)), t));
                 ev.built = Some(b);
             }
             Err(log) => {
                 let tail: Vec<&str> = log.lines().filter(|l| l.contains("error")).take(6).collect();
                 let msg = if tail.is_empty() { log.lines().rev().take(6).collect::<Vec<_>>().join("\n") } else { tail.join("\n") };
                 ev.gates.push(gate(Gate::Build, Status::Fail(msg.clone()), t));
-                ev.failure = Some(format!("does not compile: {msg}"));
-                ks.failures.push(format!("[{}] compile error: {msg}", ev.candidate.origin));
+                ev.failure = Some(format!("does not assemble: {msg}"));
+                ks.failures.push(format!("[{}] assembler error: {msg}", ev.candidate.origin));
                 return ev;
             }
         }
@@ -432,8 +441,8 @@ impl Lab {
         let st = harness::guard_check(&ks.contract, &built, &self.tc, &hcases);
         let failed = st.failed();
         if failed {
-            ks.failures.push(format!("[{}] memory error: {}", ev.candidate.origin, st.detail().lines().next().unwrap_or("")));
-            ev.failure = Some("memory error in guard-page harness".into());
+            ks.failures.push(format!("[{}] guard harness: {}", ev.candidate.origin, st.detail().lines().next().unwrap_or("")));
+            ev.failure = Some("memory or calling-convention error in the guard harness".into());
         }
         ev.gates.push(gate(Gate::MemoryGuard, st, t));
         if failed {
@@ -477,9 +486,7 @@ impl Lab {
             Ok(s) => ev.speedup = Some(s),
             Err(e) => ev.failure = Some(format!("benchmark failed: {e}")),
         }
-        if let Some(asm) = &built.asm {
-            ev.mca = codegen::mca_summary(&self.tc, asm);
-        }
+        ev.mca = codegen::mca_summary(&self.tc, &built.asm);
         self.finish(ev)
     }
 
@@ -580,10 +587,6 @@ impl Lab {
         };
         ev.gates.push(gate(Gate::Differential, st, t));
         let t = Instant::now();
-        let hcases = self.harness_cases(ks);
-        let st = harness::sanitizer_check(&ks.contract, &ev.candidate, &built, &self.tc, &hcases);
-        ev.gates.push(gate(Gate::Sanitizers, st, t));
-        let t = Instant::now();
         let st = self.formal(ks, &built);
         ev.gates.push(gate(Gate::Formal, st, t));
         ev.level = level_of(&ev.gates);
@@ -602,12 +605,14 @@ impl Lab {
     fn seeds(&mut self, ks: &KernelSession, kc: Option<&KernelCfg>) -> (Vec<Candidate>, Vec<String>) {
         let mut out = vec![];
         let mut notes = vec![];
-        let base_flags = vec!["-O2".to_string()];
         if self.adapter.has("lower") {
-            match self.call_ok("lower", json!({"contract": ks.contract, "prototype": ks.contract.c_prototype()}), 60) {
+            let target = self.target();
+            match self.call_ok("lower", json!({"contract": ks.contract, "target": target}), 60) {
                 Ok(r) => {
-                    if let Some(src) = r["source"].as_str() {
-                        let mut c = Candidate::new(&ks.contract, &self.tc, "lowering", None, SourceLang::C, src.to_string(), base_flags.clone());
+                    if r["language"].as_str().is_some_and(|l| l != "asm") {
+                        notes.push(format!("the adapter's lowering returned {} instead of assembly", r["language"]));
+                    } else if let Some(src) = r["source"].as_str() {
+                        let mut c = Candidate::new(&ks.contract, &self.tc, "lowering", None, src.to_string());
                         c.rationale = r["notes"].as_str().unwrap_or("").to_string();
                         out.push(c);
                     } else if let Some(u) = r["unsupported"].as_str() {
@@ -619,10 +624,10 @@ impl Lab {
         }
         for file in kc.map(|k| k.candidates.clone()).unwrap_or_default() {
             let path = self.root.join(&file);
-            let Some(lang @ SourceLang::Asm) = SourceLang::from_path(&path) else {
+            if !matches!(path.extension().and_then(|e| e.to_str()), Some("s" | "S" | "asm")) {
                 notes.push(format!("{file}: hand-written kernels are assembly files (.s)"));
                 continue;
-            };
+            }
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             if let Some(arch) = ["x86_64", "aarch64"].into_iter().find(|a| name.contains(&format!(".{a}."))).filter(|a| *a != self.tc.arch) {
                 notes.push(format!("{file}: written for {arch}, this machine is {}", self.tc.arch));
@@ -630,7 +635,7 @@ impl Lab {
             }
             match std::fs::read_to_string(&path) {
                 Ok(src) => {
-                    let mut c = Candidate::new(&ks.contract, &self.tc, &format!("user:{file}"), None, lang, src.clone(), base_flags.clone());
+                    let mut c = Candidate::new(&ks.contract, &self.tc, &format!("user:{file}"), None, src.clone());
                     c.assumptions = declared_assumptions(&src);
                     out.push(c);
                 }
@@ -655,8 +660,10 @@ impl Lab {
         let prompt = build_prompt(&PromptContext {
             contract: &ks.contract,
             target: self.tc.describe(),
+            arch: &self.tc.arch,
+            os: &self.tc.os,
             parent_result,
-            parent_asm: parent.and_then(|p| p.built.as_ref()).and_then(|b| b.asm.as_ref()).and_then(|a| codegen::asm_listing(a, 400)),
+            parent_asm: parent.and_then(|p| p.built.as_ref()).and_then(|b| codegen::asm_listing(&b.asm, 400)),
             mca: parent.and_then(|p| p.mca.clone()),
             failures: &ks.failures,
             profile_share: ks.profile_share,
@@ -673,8 +680,7 @@ impl Lab {
         };
         match parse_response(&text) {
             Ok(p) => {
-                let flags = parent.map_or(vec!["-O3".to_string()], |e| e.candidate.flags.clone());
-                let mut c = Candidate::new(&ks.contract, &self.tc, &format!("ai:{name}"), parent.map(|e| e.candidate.id.clone()), p.lang, p.source, flags);
+                let mut c = Candidate::new(&ks.contract, &self.tc, &format!("ai:{name}"), parent.map(|e| e.candidate.id.clone()), p.source);
                 c.assumptions = p.assumptions;
                 c.rationale = p.rationale;
                 Some(c)
@@ -687,68 +693,20 @@ impl Lab {
         }
     }
 
-    fn flag_children(&self, ks: &KernelSession, parent: &Evaluation, tried: &HashSet<(String, String)>, n: usize) -> Vec<Candidate> {
-        if parent.candidate.lang == SourceLang::Asm {
-            return vec![]; // flags do not change assembly
-        }
-        let mut space: Vec<&[&str]> = FLAG_SPACE.to_vec();
-        if !ks.contract.compare.is_exact() {
-            space.extend(TOLERANT_FLAG_SPACE.iter().copied());
-        }
-        let src_key = source_key(&parent.candidate);
-        space
-            .iter()
-            .map(|s| expand_flags(s, &self.tc))
-            .filter(|f| !tried.contains(&(src_key.clone(), f.join(" "))))
-            .take(n)
-            .map(|f| {
-                let mut c = Candidate::new(
-                    &ks.contract,
-                    &self.tc,
-                    &format!("{}+flags", parent.candidate.origin.trim_end_matches("+flags")),
-                    Some(parent.candidate.id.clone()),
-                    parent.candidate.lang,
-                    parent.candidate.source.clone(),
-                    f,
-                );
-                c.assumptions = parent.candidate.assumptions.clone();
-                c.rationale = parent.candidate.rationale.clone();
-                c
-            })
-            .collect()
-    }
-
-    /// Assembly-level edits of a parent's assembly (`crate::asm`). The
-    /// children are assembly candidates that remember the C/IR the parent's
-    /// assembly was compiled from.
+    /// Assembly-level edits of a parent's assembly (`crate::asm`).
     fn asm_children(&self, ks: &KernelSession, parent: &Evaluation, n: usize, generation: usize) -> Vec<Candidate> {
-        let Some(text) = parent.built.as_ref().and_then(|b| b.asm.as_ref()).and_then(|a| std::fs::read_to_string(a).ok()) else {
-            return vec![];
-        };
         let p = &parent.candidate;
         let mut rng = Rng::derive(self.cfg.proof.seed, &format!("asm/{}/{generation}/{}", ks.contract.function, p.id));
-        let upstream = p.compiled_from();
-        crate::asm::mutations(&text, &self.tc.arch, n, &mut rng)
+        crate::asm::mutations(&p.source, &self.tc.arch, n, &mut rng)
             .into_iter()
             .map(|(label, asm)| {
                 let origin = if p.origin.contains("+asm:") { format!("{}+{label}", p.origin) } else { format!("{}+asm:{label}", p.origin) };
-                let mut c = Candidate::new(&ks.contract, &self.tc, &origin, Some(p.id.clone()), SourceLang::Asm, asm, p.flags.clone());
-                c.upstream = upstream.clone();
+                let mut c = Candidate::new(&ks.contract, &self.tc, &origin, Some(p.id.clone()), asm);
                 c.assumptions = p.assumptions.clone();
                 c.rationale = p.rationale.clone();
                 c
             })
             .collect()
-    }
-
-    /// The assembly a candidate builds to (the file a port ships).
-    pub fn assembly(&mut self, contract: &Contract, cand: &Candidate) -> Result<String> {
-        let glue = self.glue(contract, &codegen::ext_name(cand))?;
-        let store = self.state.join("candidates").join(contract.function.replace('.', "_"));
-        let built = build(cand, contract, &self.tc, &glue, &store)
-            .map_err(|log| anyhow!("{} does not build: {}", cand.short(), log.lines().rev().take(6).collect::<Vec<_>>().join(" | ")))?;
-        let asm = built.asm.ok_or_else(|| anyhow!("{} has no assembly", cand.short()))?;
-        Ok(std::fs::read_to_string(asm)?)
     }
 
     fn describe_eval(e: &Evaluation) -> String {
@@ -791,7 +749,7 @@ impl Lab {
         let budget = self.cfg.native.search.clone();
         let deadline = t0 + Duration::from_secs(budget.time_limit.0.as_secs());
         let mut ai_calls = self.cfg.ai.calls_per_function;
-        let mut tried: HashSet<(String, String)> = HashSet::new();
+        let mut tried: HashSet<String> = HashSet::new();
         let mut evals: Vec<Evaluation> = vec![];
 
         let (mut seeds, notes) = self.seeds(&ks, kc.as_ref());
@@ -809,8 +767,8 @@ impl Lab {
             report.seconds = t0.elapsed().as_secs_f64();
             return report;
         }
-        let run = |s: &mut Self, ks: &mut KernelSession, c: Candidate, g: usize, evals: &mut Vec<Evaluation>, tried: &mut HashSet<(String, String)>| {
-            tried.insert((source_key(&c), c.flags.join(" ")));
+        let run = |s: &mut Self, ks: &mut KernelSession, c: Candidate, g: usize, evals: &mut Vec<Evaluation>, tried: &mut HashSet<String>| {
+            tried.insert(source_key(&c));
             let e = s.evaluate(ks, c, g);
             s.log(format!("  gen{g} {:<44} {}", e.candidate.label(), Self::describe_eval(&e)));
             evals.push(e);
@@ -835,9 +793,8 @@ impl Lab {
             }
             let mut children = vec![];
             for (rank, &p) in parents.iter().enumerate() {
-                children.extend(self.flag_children(&ks, &evals[p], &tried, if rank == 0 { 2 } else { 1 }));
+                children.extend(self.asm_children(&ks, &evals[p], if rank == 0 { budget.asm_mutations } else { budget.asm_mutations.min(1) }, g));
                 if rank == 0 {
-                    children.extend(self.asm_children(&ks, &evals[p], budget.asm_mutations, g));
                     let parent = evals[p].clone();
                     if let Some(c) = self.ai_candidate(&mut ks, Some(&parent), &mut ai_calls) {
                         children.push(c);
@@ -851,8 +808,7 @@ impl Lab {
                 if Instant::now() > deadline || evals.len() >= budget.max_candidates {
                     break;
                 }
-                let key = (source_key(&c), c.flags.join(" "));
-                if tried.contains(&key) {
+                if tried.contains(&source_key(&c)) {
                     continue;
                 }
                 run(self, &mut ks, c, g, &mut evals, &mut tried);
@@ -864,7 +820,7 @@ impl Lab {
         let min_level = Level::parse(&self.cfg.native.min_level).unwrap_or(Level::V3).min(Level::V3);
         let min_imp = self.cfg.native.min_kernel_gain;
         // An assembly edit only ships when it is clearly faster than the
-        // kernel it edits: otherwise the compiler's own output is preferred.
+        // kernel it edits: otherwise the simpler, unedited kernel is preferred.
         let edit_wins = |i: usize| -> bool {
             let e = &evals[i];
             let Some(pid) = e.candidate.parent.as_ref().filter(|_| e.candidate.origin.contains("+asm:")) else {
@@ -911,9 +867,9 @@ impl Lab {
 
     /// Run every lab gate on one given assembly kernel (used by `verify`
     /// for the `kernel.s` files inside a port patch).
-    pub fn check(&mut self, function: &str, asm: &str, flags: Vec<String>, captured: Vec<Case>) -> Result<(Contract, Evaluation)> {
+    pub fn check(&mut self, function: &str, asm: &str, captured: Vec<Case>) -> Result<(Contract, Evaluation)> {
         let mut ks = self.start_kernel(function, None, captured)?;
-        let mut c = Candidate::new(&ks.contract, &self.tc, "patch", None, SourceLang::Asm, asm.to_string(), flags);
+        let mut c = Candidate::new(&ks.contract, &self.tc, "patch", None, asm.to_string());
         c.assumptions = declared_assumptions(asm);
         let mut ev = self.evaluate(&mut ks, c, 0);
         if ev.correct() {
@@ -922,10 +878,15 @@ impl Lab {
         Ok((ks.contract, ev))
     }
 
+    /// The adapter's boundary glue for a kernel: assembly for this target.
     pub fn glue(&mut self, contract: &Contract, ext: &str) -> Result<Glue> {
-        let r = self.call_ok("glue", json!({"contract": contract, "ext_name": ext}), 60)?;
-        let strs = |k: &str| -> Vec<String> { r[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
-        Ok(Glue { source: r["source"].as_str().unwrap_or_default().to_string(), cflags: strs("cflags"), ldflags: strs("ldflags") })
+        let target = self.target();
+        let r = self.call_ok("glue", json!({"contract": contract, "ext_name": ext, "target": target}), 60)?;
+        if r["language"].as_str().is_some_and(|l| l != "asm") {
+            bail!("the adapter's glue is {} instead of assembly", r["language"]);
+        }
+        let ldflags = r["ldflags"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        Ok(Glue { source: r["source"].as_str().unwrap_or_default().to_string(), ldflags })
     }
 
     /// Native eligibility of a target (fills `native`, `lowerable`, `signature`).

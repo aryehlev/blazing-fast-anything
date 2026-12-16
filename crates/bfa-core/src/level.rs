@@ -6,10 +6,10 @@
 //!
 //! | Level | Name         | Requires                                                    |
 //! |-------|--------------|-------------------------------------------------------------|
-//! | V0    | Builds       | compiles against the contract header, exports the ABI       |
+//! | V0    | Builds       | assembles, exports the kernel symbol, runs on this CPU      |
 //! | V1    | Differential | matches the reference on held-out randomized inputs         |
 //! | V2    | Hardened     | + edge cases and mutation fuzzing                           |
-//! | V3    | Memory-safe  | + guard-page harness; sanitizers when a toolchain has them  |
+//! | V3    | Memory-safe  | + guard-page harness (bounds, read-only inputs, registers)  |
 //! | V4    | Integrated   | + project test suite and/or application replay              |
 //! | V5    | Proven       | + equivalence proven over the stated domain                 |
 
@@ -65,7 +65,6 @@ pub enum Gate {
     Differential,
     EdgeFuzz,
     MemoryGuard,
-    Sanitizers,
     ProjectTests,
     Replay,
     Formal,
@@ -74,12 +73,11 @@ pub enum Gate {
 impl Gate {
     pub fn title(self) -> &'static str {
         match self {
-            Gate::Build => "Compilation & ABI",
+            Gate::Build => "Assembly & ABI",
             Gate::Assumptions => "Assumption audit",
             Gate::Differential => "Differential testing",
             Gate::EdgeFuzz => "Edge cases & fuzzing",
-            Gate::MemoryGuard => "Guard-page memory harness",
-            Gate::Sanitizers => "ASan/UBSan",
+            Gate::MemoryGuard => "Guard-page harness",
             Gate::ProjectTests => "Project test suite",
             Gate::Replay => "Application replay",
             Gate::Formal => "Formal / exhaustive proof",
@@ -152,7 +150,7 @@ pub fn level_of(gates: &[GateResult]) -> Option<Level> {
         return Some(lvl);
     }
     lvl = Level::V2;
-    if !passed(gates, Gate::MemoryGuard) || !not_failed(gates, Gate::Sanitizers) {
+    if !passed(gates, Gate::MemoryGuard) {
         return Some(lvl);
     }
     lvl = Level::V3;
@@ -192,7 +190,6 @@ mod tests {
         v.push(pass(Gate::EdgeFuzz));
         assert_eq!(level_of(&v), Some(Level::V2));
         v.push(pass(Gate::MemoryGuard));
-        v.push(g(Gate::Sanitizers, Status::Skipped("no runtime".into())));
         assert_eq!(level_of(&v), Some(Level::V3));
         v.push(g(Gate::ProjectTests, Status::Skipped("not configured".into())));
         assert_eq!(level_of(&v), Some(Level::V3));
@@ -200,7 +197,7 @@ mod tests {
         assert_eq!(level_of(&v), Some(Level::V4));
         v.push(pass(Gate::Formal));
         assert_eq!(level_of(&v), Some(Level::V5));
-        v.push(g(Gate::Sanitizers, Status::Fail("heap overflow".into())));
+        v.push(g(Gate::MemoryGuard, Status::Fail("SIGSEGV".into())));
         assert_eq!(level_of(&v), Some(Level::V2));
     }
 

@@ -1,8 +1,8 @@
 //! `bfa go`: the automatic loop.
 //!
 //! * **port**: for each eligible hot function the native lab searches for a
-//!   verified kernel (exact lowering, hand-written candidates, the model,
-//!   compiler flags). Winners are packaged into one bundled attempt (or one
+//!   verified assembly kernel (the exact lowering straight to assembly,
+//!   hand-written assembly, the model, assembly-level edits). Winners are packaged into one bundled attempt (or one
 //!   per function with `--separate`) and verified at patch level. A bundle
 //!   that does not verify is retried one kernel at a time.
 //! * **same**: built-in recipes first, then the configured model, then an

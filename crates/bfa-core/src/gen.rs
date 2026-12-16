@@ -640,7 +640,7 @@ mod tests {
             function: "m.f".into(),
             language: "python".into(),
             symbol: "bfa_m_f".into(),
-            params: params.into_iter().map(|(n, t)| Param { name: n.into(), ty: t, c_name: String::new() }).collect(),
+            params: params.into_iter().map(|(n, t)| Param { name: n.into(), ty: t }).collect(),
             returns: RetTy::Scalar(Scalar::BigInt),
             facts: vec![],
             domain: BTreeMap::new(),

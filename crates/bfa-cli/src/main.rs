@@ -83,7 +83,7 @@ impl Mode {
 enum Cmd {
     /// Describe the project, configuration and sessions.
     Inspect,
-    /// Check git, Python, compilers, state directory, config and AI credentials.
+    /// Check git, Python, the assembler, state directory, config and AI credentials.
     Doctor,
     /// Supported languages and strategies.
     Languages,
@@ -226,6 +226,11 @@ enum Cmd {
 }
 
 fn main() {
+    // Internal: the guard harness runs each kernel in a child process of its own.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.len() == 3 && args[1] == "__guard" {
+        std::process::exit(bfa_engine::harness::guard_main(std::path::Path::new(&args[2])));
+    }
     let cli = Cli::parse();
     match run(&cli) {
         Ok(r) => {
