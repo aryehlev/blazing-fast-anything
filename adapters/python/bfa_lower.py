@@ -14,13 +14,15 @@ output reproduces Python semantics *exactly* or declines the input:
 * anything that would raise (IndexError, ZeroDivisionError, ValueError,
   OverflowError, UnboundLocalError, a failing assert) returns BFA_FALLBACK.
 
-Only the baseline instruction set is used (SSE2 on x86-64, ARMv8.0 with
-Advanced SIMD on AArch64). Loops that count the elements of a float list
-meeting a condition, or that rewrite each element of a float list from
-itself and loop-invariant values, run two lanes per instruction: each lane
-is the same IEEE operation the scalar code would do on that element, and the
-count is exact integer arithmetic, so the result is identical. Leftover
-elements run through the scalar loop. `if test: n += c` adds the truth of
+By default only the baseline instruction set is used (SSE2 on x86-64,
+ARMv8.0 with Advanced SIMD on AArch64). Loops that count the elements of a
+float list meeting a condition, or that rewrite each element of a float list
+from itself and loop-invariant values, run two lanes per instruction (four
+for an AVX2 target): each lane is the same IEEE operation the scalar code
+would do on that element, and the count is exact integer arithmetic, so the
+result is identical. Leftover elements run through the scalar loop. An AVX2
+lowering is only made for a function with such a loop: anywhere else it
+would be the baseline code needing a newer CPU. `if test: n += c` adds the truth of
 the test instead of branching on it. The lowering is *not* trusted: its output is just another
 candidate and goes through the same differential, fuzzing and memory gates as
 AI output.
@@ -38,7 +40,7 @@ EXACT53 = 1 << 53
 INT64_MIN, INT64_MAX = -(1 << 63), (1 << 63) - 1
 SIGN = 1 << 63
 MAX_INT_ARGS = {"x86_64": 6, "aarch64": 8}
-VEC_STEP = 4  # elements per vector iteration: two registers of two f64 lanes
+UNROLL = 2  # vector registers per iteration: elements per iteration = UNROLL * lanes
 WRAP = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.BitAnd: "and", ast.BitOr: "or", ast.BitXor: "xor"}
 
 CMP = {"Eq": "eq", "NotEq": "ne", "Lt": "lt", "LtE": "le", "Gt": "gt", "GtE": "ge"}
@@ -154,6 +156,7 @@ class Lowerer:
         self.reassigned = _stores([fn]) & set(self.params)
         self.dry = False
         self.vectors = True
+        self.vectorized = False
         self.da = set(self.vars)
         self.loops = []
         self.nonneg = set()   # loop counters known to be >= 0
@@ -710,7 +713,7 @@ class Lowerer:
 
     # ------------------------------------------------------------- vectors
     def vector_shape(self, s, sp, counter):
-        """A _VLoop when loop `s` can run two f64 lanes at a time, else None."""
+        """A _VLoop when loop `s` can run several f64 lanes at a time, else None."""
         if not self.vectors or self.dry or len(s.body) != 1:
             return None
         name = s.target.id
@@ -850,7 +853,7 @@ class Lowerer:
         if self.is_elem(node, L):
             p = L.sp if L.var is not None else self.seq_param(node.value)
             if p["name"] not in loads:
-                loads[p["name"]] = f.vld(p["ptr"], k, 16 * lane)
+                loads[p["name"]] = f.vld(p["ptr"], k, 8 * self.t.lanes * lane)
             return loads[p["name"]]
         if isinstance(node, ast.BinOp):
             op = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.Div: "div"}[type(node.op)]
@@ -879,17 +882,19 @@ class Lowerer:
         return f.vcmp("ne", self.vexpr(node, L, k, lane, loads), f.vzero())
 
     def vector_loop(self, s, k, hi, sp, counter):
-        """Run the loop's first elements, four at a time, in vector registers,
+        """Run the loop's first elements, UNROLL vector registers at a time,
         advancing the counter k; the scalar loop that follows does the rest.
         False (and nothing emitted) when the loop is not of a supported form."""
         L = self.vector_shape(s, sp, counter)
         if L is None:
             return False
         f = self.f
+        width = self.t.lanes
+        step = UNROLL * width
         skip = f.label()
         if sp is None:
             f.bri("lt", hi, 0, skip)  # k >= 0: the loop does not run
-        f.bri("lt", f.alu("sub", hi, k), VEC_STEP, skip)
+        f.bri("lt", f.alu("sub", hi, k), step, skip)
         for p in L.seqs.values():
             if p is not sp:
                 f.br("ult", p["len"], hi, self.fb)  # IndexError before the end
@@ -899,22 +904,26 @@ class Lowerer:
             self.vinvariants(body.test, L)
         else:
             self.vinvariants(L.target, L)
-        lim = f.alui("sub", hi, VEC_STEP)
-        acc = [f.vzero(), f.vzero()] if L.count else None
+        lim = f.alui("sub", hi, step)
+        acc = [f.vzero() for _ in range(UNROLL)] if L.count else None
         top = f.label()
         f.place(top)
-        for lane in (0, 1):
+        for lane in range(UNROLL):  # one vector register of `width` elements each
             loads = {}
             if L.count:
                 f.vint("sub", acc[lane], self.vpred(body.test, L, k, lane, loads), d=acc[lane])
             else:
                 v = self.vexpr(L.target, L, k, lane, loads)
-                f.vst(self.params[L.written]["ptr"], k, v, 16 * lane)
-        f.alui("add", k, VEC_STEP, d=k)
+                f.vst(self.params[L.written]["ptr"], k, v, 8 * width * lane)
+        f.alui("add", k, step, d=k)
         f.br("le", k, lim, top)
+        self.vectorized = True
         if L.count:
             n = L.count[0]
-            c = f.vhsum(f.vint("add", acc[0], acc[1]))
+            total = acc[0]
+            for a in acc[1:]:
+                total = f.vint("add", total, a)
+            c = f.vhsum(total)
             cur, _ = self.expr(ast.Name(id=n, ctx=ast.Load(), lineno=s.lineno))
             self.assign_name(n, f.ovf("add", cur, c, self.fb), INT, s)
         f.place(skip)
@@ -1589,9 +1598,14 @@ def lower(contract, fn_src, consts, target):
     lw.infer()
     lw.da = set(lw.vars) - lw.local_names
     try:
-        return lw.gen()
+        asm = lw.gen()
     except A.VectorSpill:
+        if target.avx2:
+            raise Unsupported("the vector loop needs more registers than there are: no AVX2 version")
         return lower_scalar(contract, fn_src, consts, target)
+    if target.avx2 and not lw.vectorized:
+        raise Unsupported("no vector loop here, so nothing for AVX2 to add")
+    return asm
 
 
 def lower_scalar(contract, fn_src, consts, target):

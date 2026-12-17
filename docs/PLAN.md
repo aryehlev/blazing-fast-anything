@@ -170,6 +170,42 @@ generation is now the only route:
   tests, and the AArch64 Linux kernels (not the glue) run under qemu-user
   where it is installed, but no run on those machines has been done.
 
+### Phase 1e — AVX2 as a measured option, and a lanes gate (done)
+
+* **AVX2 lowering.** On an x86-64 target with `simd = "avx2"`, the assembly
+  writer makes vectors four lanes wide (`ymm`, `vbroadcastsd`, `vcmppd`,
+  `vpsubq`, a horizontal sum through `vextracti128`), writes every other SSE
+  instruction in its VEX form (checked: an SSE instruction without a VEX
+  form is an error, not silently mixed in) and puts `vzeroupper` before
+  every call and return. The lowering makes it only for a function with a
+  vector loop; anywhere else it would be the baseline code needing a newer
+  CPU.
+* **Measured, not assumed.** Where the CPU has AVX2 and `[native] cpu`
+  allows it, the lab seeds `lowering:avx2` next to `lowering`. Both go
+  through every gate. A kernel that needs extensions another correct kernel
+  does without ships only if its 95% CI lower bound beats the best of
+  those. In the example project the close_pairs kernel goes from about 125x
+  (SSE2) to about 165x (AVX2) the Python function, and the AVX2 kernel
+  ships, with `target.features = ["avx", "avx2"]`.
+* **Vector lanes and tails gate** (part of V2, in the lab and in `bfa verify`):
+  every sequence length 0–33, then each lane-sensitive special value (NaN,
+  ±0.0, ±inf, ±max, a subnormal; for ints 0, -1, the int64 limits and one
+  past them) at each of 19 positions of an otherwise ordinary sequence.
+  Random cases hit those combinations by chance; this gate hits all of
+  them, for any kernel (SSE2, AVX2, a model's or a hand-written one). The
+  cases also run in the guard-page harness, so every tail length meets the
+  guard page.
+* **Tested:** all 46 sample functions are written with the AVX2 writer
+  (every SSE form translated). The 8 with vector loops get an AVX2 kernel,
+  which is assembled for Linux and macOS and run on this machine against
+  Python on random and lane cases. Planted bugs in the AVX2 code are each
+  caught: a horizontal sum that drops the upper half, the second register
+  loaded from the wrong offset, `!=` made false on NaN, `abs` done with
+  `or`. In `bfa verify`, an AVX2 port with a broken horizontal sum, or with
+  `<` made true on NaN, is rejected, and the unmodified AVX2 port is
+  verified at V4. In both of those, the random differential cases caught
+  the bug before the lanes gate ran.
+
 ### Phase 2 — breadth and stronger evidence
 * More same-language recipes, each with a precondition check like
   ordered-dedupe's (the list may only grow through the matched append).
@@ -194,9 +230,10 @@ generation is now the only route:
   the runtime picking the best one the CPU supports.
 * Translation validation for assembly edits (e.g. symbolic execution of the
   edited loop against the kernel it edits) to go beyond testing.
-* Wider and broader vectors: AVX2/AVX-512 and SVE variants of a kernel,
-  chosen at import by CPU (one port carries one target today); int lists;
-  reductions whose order Python does not fix (min, max, int sums).
+* Wider and broader vectors: ship the baseline kernel next to an AVX2 one,
+  chosen at import by CPU (today an AVX2 port runs the original Python on
+  CPUs without AVX2); AVX-512 and SVE lowerings; int lists; reductions whose
+  order Python does not fix (min, max, int sums).
 
 ### Phase 3 — Mode C-lite: modules
 * Migrate a module with its internal call graph; native-to-native calls

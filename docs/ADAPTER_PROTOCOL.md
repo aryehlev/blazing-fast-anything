@@ -114,7 +114,7 @@ bugs).
 |---|---|---|
 | `discover` | — | `functions`: [{`function`, `file`, `line`, `supported`, `signature`, `lowerable`, `reason`}] |
 | `inspect` | `function` | a contract (see CONTRACTS.md) |
-| `lower` | `contract`, `target` {`arch`, `os`} | `{language: "asm", source, notes}` or `{unsupported: reason}`: the optional deterministic seed, an assembly file for that target |
+| `lower` | `contract`, `target` {`arch`, `os`, optional `simd`} | `{language: "asm", source, notes}` or `{unsupported: reason}`: the optional deterministic seed, an assembly file for that target. The lab asks a second time with `simd: "avx2"` where this CPU and `[native] cpu` allow AVX2; an adapter declines when it has nothing wider to offer |
 | `glue` | `contract`, `ext_name`, `target` {`arch`, `os`} | `{language: "asm", source, ldflags}`: the boundary glue, as assembly for that target, assembled and linked with the kernel into one extension |
 | `load_corpus` | `id`, `contract`, `cases` | `{cases: n}` |
 | `execute` | `function`, `impl`, `corpus`, `timeout_ms` | `{outcomes}` |

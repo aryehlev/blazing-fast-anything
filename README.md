@@ -34,16 +34,18 @@ a terminal.
 ```
 $ bfa -C examples/python-kernels scan
   function                                  self   total est. max    replay  native
-  kernels.close_pairs                      43.9%   68.5%    3.17x  128+32    port (exact lowering)
+  kernels.close_pairs                      44.6%   70.4%    3.37x  128+32    port (exact lowering)
 
 $ bfa -C examples/python-kernels go
-  gen0 2128956e lowering                            V3 103.89x [95% CI 79.41x–138.41x, ...]
-  gen1 ca4bc4e1 lowering+asm:align64                V3 116.36x [95% CI 103.78x–129.76x, ...]
-  assembly edits: 5 tried, 5 correct, 0 clearly faster than the kernel they edit
-  lab winner 2128956e lowering at V3 Memory-safe
-[verified] attempt a1 verified at V4 Integrated: bids 1.93x
-a1   port:lowering  verified      V4 Integrated bids 1.93x  kernels.close_pairs
-       bids: 1.93x [95% CI 1.46x–2.28x] vs bar 1.33x (noise 33.3%), 7 runs: 0.2274s → 0.1196s
+  gen0 39083f5b lowering                            V3 124.50x [95% CI 117.48x–126.93x, ...]
+  gen0 5e604130 lowering:avx2                       V3 164.20x [95% CI 154.06x–174.27x, ...]
+  gen1 35cc7f4e lowering:avx2+asm:align64           V3 172.92x [95% CI 98.23x–288.53x, ...]
+  assembly edits: 4 tried, 4 correct, 0 clearly faster than the kernel they edit
+  kernels needing avx avx2: 4 correct, 3 clearly faster than the best kernel that needs less
+  lab winner 5e604130 lowering:avx2 at V3 Memory-safe
+[verified] attempt a1 verified at V4 Integrated: bids 1.96x
+a1   port:lowering  verified      V4 Integrated bids 1.96x  kernels.close_pairs
+       bids: 1.96x [95% CI 1.91x–2.04x] vs bar 1.04x (noise 3.9%), 7 runs: 0.1453s → 0.0743s
 
 $ bfa -C examples/python-dedupe go
 [verified] attempt a1 verified at V4 Integrated: catalog 2.77x
@@ -57,9 +59,11 @@ against the Python function; the verified figures are whole-program times,
 including interpreter start-up. "est. max" is the Amdahl limit derived from
 the profiler's share; deterministic profiling distorts shares, so a rewrite
 can beat it, as the dedupe example does. In the port run, the lowering's
-vectorized inner loop is about 110x the Python function; no assembly edit
-was clearly faster, so the unedited lowering shipped. The whole program
-gains less because the rest of it is still Python.)
+vectorized inner loop is about 125x the Python function with two lanes
+(SSE2) and about 165x with four (AVX2). The AVX2 kernel was clearly faster,
+so it shipped, needing `avx avx2`; no assembly edit was clearly faster than
+the kernel it edits. The whole program gains less because the rest of it is
+still Python.)
 
 ## Use it in Claude Code
 
@@ -203,6 +207,15 @@ the C:
   scalar code would, comparisons keep Python's NaN rules, and the count is
   kept per lane and added once with an overflow check, so the result is
   identical. The leftover elements run through the scalar loop.
+* **AVX2 when it earns its place.** Where this CPU has AVX2 and `[native]
+  cpu` allows it, the lab also seeds an AVX2 lowering of the same function
+  (`lowering:avx2`): four lanes per instruction in `ymm` registers, every
+  other SSE instruction written in its VEX form, and `vzeroupper` before
+  each call and return, so the code never mixes legacy SSE with dirty upper
+  halves. It is only made for a function with a vector loop. It goes through
+  every gate, and because it narrows the CPUs a port runs on, it ships only
+  if its 95% CI lower bound beats the best correct kernel that needs fewer
+  extensions.
 * **No branch on data.** `if test: n += c` adds the test's 0 or 1 instead of
   branching, so random data costs no mispredictions.
 * **Masked arithmetic.** In `E & M` (a constant `0 <= M < 2**63`) or
@@ -320,8 +333,16 @@ It then runs these checks:
    OS, and its `target.features` must cover what its instructions use (see
    above). Then every lab gate runs on the assembly of each kernel: assembly
    and ABI, assumption audit, guard-page harness, differential testing, edge
-   cases and fuzzing, held-out cases, and exhaustive proof when the domain
-   is finite. The guard-page harness is the memory and calling-convention
+   cases and fuzzing, vector lanes and tails, held-out cases, and exhaustive
+   proof when the domain is finite. The vector lanes and tails gate is
+   systematic where random cases are not: every sequence length from 0 to
+   33, then NaN, ±0.0, ±inf, the largest finite values and a subnormal (for
+   ints: 0, -1 and the int64 limits) at each of the 19 positions of an
+   otherwise ordinary sequence. A vector loop of up to 16 lanes, unrolled
+   twice, then meets every tail length, and every position falls in a
+   different lane, so a lane or a tail that mishandles a value cannot pass
+   by chance. The same cases also run in the guard-page harness, so every
+   tail length is checked against an over-read. The guard-page harness is the memory and calling-convention
    check: a separate process calls the kernel through an assembly
    trampoline that also checks, after every call, the callee-saved
    registers, the stack pointer and the floating-point control state.
@@ -366,7 +387,7 @@ The verdict also reports the level reached:
 |---|---|
 | V0 Builds | assembles and links; exported symbol checked; every argument fits the register-level ABI |
 | V1 Differential | identical outcomes on random, captured and benchmark inputs |
-| V2 Hardened | edge cases (boundaries, ±0.0, NaN, ±inf, empty, int64 limits) and fuzzing |
+| V2 Hardened | edge cases (boundaries, ±0.0, NaN, ±inf, empty, int64 limits), fuzzing, and vector lanes and tails (every sequence length 0–33, each special value at each of 19 positions) |
 | V3 Memory-safe | guard-page harness on the assembled kernel: inputs flush against `PROT_NONE`, read-only inputs `mprotect`ed, and after every call the callee-saved registers, stack pointer and FP control state (MXCSR and x87 control word and the direction flag on x86-64, FPCR on AArch64) must be as they were |
 | V4 Integrated | project tests and/or replay pass in the trial checkout |
 | V5 Proven | equivalent on every input of a finite declared domain (exhaustive enumeration) |
@@ -405,7 +426,7 @@ held_out = "20%"
 
 [native]
 enabled = true
-cpu = "native"                      # extensions a kernel may use: native, baseline, x86-64-v2/v3/v4
+cpu = "native"                      # extensions a kernel may use: native, baseline, x86-64-v2/v3/v4 (v3+ and native allow AVX2)
 assembler = "clang"                 # assembler and linker driver (clang, gcc or cc); nothing is compiled
 min_level = "V3"
 [native.search]
@@ -495,11 +516,13 @@ Briefs and prompts never contain the held-out calls.
   `dot` and `rms` cannot be reassociated into lanes, and a hash or Collatz
   step waits for the previous one. Measured with ctypes on a shared VM,
   where runs vary by up to 30%.
-* The vector code is 2 lanes wide (SSE2, Advanced SIMD), so it runs on every
-  CPU of the architecture. AVX2 or AVX-512 would be wider but would tie the
-  port to CPUs that have them; that is left to a model or a hand-written
-  kernel, gated by `target.features`. Lists of ints are not vectorized
-  (SSE2 has no 64-bit multiply or compare).
+* The vector code is 2 lanes wide (SSE2, Advanced SIMD), or 4 (AVX2) where
+  the lab measures AVX2 as clearly faster on a CPU and `[native] cpu` that
+  allow it. AVX-512 and SVE are left to a model or a hand-written kernel,
+  gated by `target.features`. AArch64 has no wider vectors than Advanced
+  SIMD without SVE. Lists of ints are not vectorized (SSE2 has no 64-bit
+  multiply or compare). On macOS the lab does not read the CPU's features,
+  so it does not try AVX2 there.
 * The kernel ABI passes every argument in a register: at most 6
   integer or pointer registers on x86-64 and 8 on AArch64 (a sequence takes
   two, the result pointer one), and 8 float registers. A function that needs
@@ -515,10 +538,11 @@ Briefs and prompts never contain the held-out calls.
   sub-extension.
 * A port carries assembly for the architecture and OS it was verified on.
   Other platforms run the original code. One port has no per-ISA variants
-  yet, so a kernel that uses an extension (written by a model or by hand)
-  runs only on CPUs that have it. The lowering itself uses only the
-  baseline. `[native] cpu = "x86-64-v3"` (or `baseline`) bounds what any
-  candidate may use.
+  yet, so a kernel that uses an extension (the AVX2 lowering, or one written
+  by a model or by hand) runs only on CPUs that have it; other CPUs run the
+  original Python, not the baseline kernel. `[native] cpu = "baseline"` (or
+  `x86-64-v2`) keeps ports on every x86-64 CPU: the AVX2 lowering is then
+  not tried, and no candidate may use AVX.
 * The lowering and the glue emit x86-64 and AArch64, ELF and Mach-O. The
   tests run them on x86-64 Linux and run the AArch64 Linux kernels under
   qemu-user; the AArch64 glue and everything for macOS is assembled but not
@@ -552,7 +576,11 @@ python3 adapters/python/tests/test_lowering.py   # differential tests of the low
 `test_lowering.py` lowers every function in `adapters/python/tests/samples.py`
 to assembly, then compares the kernel (through ctypes) and the glue (through
 a real import) with Python on random inputs. A kernel may decline an input,
-but when it answers it must agree exactly. Where `qemu-aarch64`, `ld.lld`
+but when it answers it must agree exactly. Every function also gets the lane
+cases: every sequence length 0–33, and special values at every position of
+a 19-element sequence. On x86-64 it also writes the AVX2 lowering of every
+function with a vector loop, assembles it for Linux and macOS, and runs it
+on the same cases when the CPU has AVX2. Where `qemu-aarch64`, `ld.lld`
 and the AArch64 C runtime are installed, it also runs the AArch64 kernels
 through a freestanding assembly runner. It also checks the glue's guards:
 changed constants, shadowed builtins, domains, aliasing and reference
@@ -562,9 +590,11 @@ The end-to-end tests run the binary on private copies of the examples, each
 with its own `BFA_HOME`:
 
 * a port is verified, then applied, and the workload's output is unchanged
-  with the kernel running natively. The search tried assembly edits, the
-  patch ships `kernel.s` and no C kernel, and the manifest names this
-  machine's architecture. The patch contains no C (`glue.s`, no `glue.c` or
+  with the kernel running natively. The search tried assembly edits (and,
+  on an AVX2 CPU, the AVX2 lowering), the evidence includes the vector
+  lanes and tails gate, the patch ships `kernel.s` and no C kernel, and the
+  manifest names this machine's architecture and, for an AVX2 kernel,
+  `avx avx2`. The patch contains no C (`glue.s`, no `glue.c` or
   header). The runtime refuses a kernel whose extensions the CPU lacks or
   that was built for another architecture. `undo` restores the project byte
   for byte;

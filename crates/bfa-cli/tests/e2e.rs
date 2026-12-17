@@ -159,11 +159,27 @@ fn native_port_is_verified_applied_and_undone() {
     assert!(go["summary"].as_str().unwrap().contains("verified at V4"), "{}", go["summary"]);
     // The search edits the lowered kernel at the assembly level too.
     assert!(err.contains("+asm:") && err.contains("assembly edits:"), "no assembly-level search in the log:\n{err}");
+    // Where kernels may use AVX2, its four-lane lowering is a candidate too.
+    let avx2 = std::env::consts::ARCH == "x86_64" && std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|c| c.split_whitespace().any(|f| f == "avx2"));
+    if avx2 {
+        assert!(err.contains("lowering:avx2"), "no AVX2 lowering in the search:\n{err}");
+    }
 
     // The evidence names every layer that ran.
     let ctx = p.expect(&["context", "--attempt", &attempt], "ready");
     let t = text(&ctx);
-    for needle in ["scope", "native build", "generated files", "Guard-page harness", "tests", "replay", "planted bugs", "workload"] {
+    for needle in [
+        "scope",
+        "native build",
+        "generated files",
+        "Guard-page harness",
+        "Vector lanes & tails",
+        "every sequence length 0–33",
+        "tests",
+        "replay",
+        "planted bugs",
+        "workload",
+    ] {
         assert!(t.contains(needle), "context lacks {needle:?}:\n{t}");
     }
 
@@ -192,7 +208,11 @@ fn native_port_is_verified_applied_and_undone() {
     assert_eq!(k["source"], "kernel.s", "{k}");
     assert!(k.get("origin").is_none(), "{k}");
     assert_eq!(k["target"]["arch"], std::env::consts::ARCH, "{k}");
-    assert!(k["provenance"].as_str().unwrap().starts_with("Written by BFA's lowering of the Python function, straight to assembly"), "{k}");
+    assert!(k["provenance"].as_str().unwrap().starts_with("Written by BFA's lowering of the Python function, straight to"), "{k}");
+    // An AVX2 kernel ships only where it was clearly faster, and says what it needs.
+    let features: Vec<&str> = k["target"]["features"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+    assert!(features.is_empty() || features == ["avx", "avx2"], "{k}");
+    assert_eq!(features.contains(&"avx2"), k["provenance"].as_str().unwrap().contains("AVX2"), "{k}");
     assert!(k.get("flags").is_none() && k.get("cflags").is_none(), "nothing is compiled, so there are no flags: {k}");
     assert_eq!(manifest["version"], 2, "{manifest}");
     // A CPU without a required extension keeps the original Python.

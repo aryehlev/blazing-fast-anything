@@ -11,7 +11,13 @@ also assembled for the other supported targets. When this machine is not
 AArch64 but has qemu-aarch64, ld.lld and the AArch64 C runtime
 (/usr/aarch64-linux-gnu, for libm), the AArch64 Linux kernels are run too:
 a freestanding runner, itself assembly, calls the kernel on the same cases
-and dumps the results, which are compared the same way.
+and dumps the results, which are compared the same way. On x86-64 the AVX2
+lowering (four lanes per vector) is made too wherever there is a vector loop,
+assembled for Linux and macOS, and run on the same cases when this CPU has
+AVX2. Besides random inputs, every function gets the lane cases: every
+sequence length from 0 to 33 and special values (NaN, -0.0, inf, extremes) at
+every position of a 19-element sequence, which is where vector loops and
+their scalar tails go wrong.
 
 Needs a C compiler driver (cc/clang) only as assembler and linker.
 """
@@ -47,6 +53,25 @@ SPECIAL_F = [0.0, -0.0, 1.0, -1.0, 0.5, -2.5, 3.0, 1e300, -1e300, 1e-310, float(
              2.0 ** 53, 2.0 ** 63, -2.0 ** 63, 7.25, 100.0, 101.0]
 SPECIAL_I = [0, 1, -1, 2, -2, 3, 7, 63, 64, 100, 255, 256, -(1 << 63), (1 << 63) - 1, 1 << 53, -(1 << 53) - 1,
              1 << 32, 12345, -9999, 1 << 62]
+
+
+LANE_F = [float("nan"), -0.0, 0.0, float("inf"), float("-inf"), 1e300, -1e300, 5e-324, 2.0 ** 53]
+LANE_I = [0, -1, 1, (1 << 63) - 1, -(1 << 63), 1 << 62]
+
+
+def host_has(feature):
+    try:
+        with open("/proc/cpuinfo") as fh:
+            for line in fh:
+                if line.startswith("flags"):
+                    return feature in line.split()
+    except OSError:
+        pass
+    return False
+
+
+AVX2 = bfa_asm.Target(ARCH, OS, "avx2") if ARCH == "x86_64" else None
+RUN_AVX2 = AVX2 is not None and host_has("avx2")
 
 
 def cc():
@@ -97,6 +122,42 @@ def rand_value(ty, rng):
     if elem == "bigint":
         return [rng.randint(-50, 50) if rng.random() < 0.9 else rand_int(rng) for _ in range(n)]
     return [rand_float(rng) if rng.random() < 0.3 else rng.uniform(-50, 50) for _ in range(n)]
+
+
+def lane_cases(types, rng):
+    """Every sequence length 0..33, and each special value at every position
+    of a 19-element sequence (two iterations of eight lanes, and a tail)."""
+    seqs = [i for i, t in enumerate(types) if "<" in t]
+    if not seqs:
+        return []
+
+    def base(n):
+        args = [rand_value(t, rng) for t in types]
+        for i in seqs:
+            t = types[i]
+            elem = t[t.index("<") + 1:-1]
+            if elem == "u8":
+                data = bytes(rng.randrange(256) for _ in range(n))
+                args[i] = bytearray(data) if t.startswith("mut") else data
+            elif elem == "bigint":
+                args[i] = [rng.randint(-50, 50) for _ in range(n)]
+            else:
+                args[i] = [rng.uniform(-50, 50) for _ in range(n)]
+        return args
+
+    out = [base(n) for n in range(34)]
+    for i in seqs:
+        t = types[i]
+        elem = t[t.index("<") + 1:-1]
+        specials = LANE_F if elem == "f64" else [0, 255] if elem == "u8" else LANE_I
+        for v in specials:
+            for pos in range(19):
+                args = base(19)
+                seq = list(args[i])
+                seq[pos] = v
+                args[i] = type(args[i])(seq) if elem == "u8" else seq
+                out.append(args)
+    return out
 
 
 def build(asm_files, out, extra=()):
@@ -344,6 +405,25 @@ def check(name, cases, rng, verbose, glue_too=True, qemu=False):
                                    capture_output=True, text=True)
                 if p.returncode:
                     raise AssertionError(f"{name}: assembling for {arch}/{osn} failed:\n{p.stderr}")
+        avx2 = None
+        if AVX2 is not None:
+            try:
+                avx2 = bfa_lower.lower(c, c["source"], consts, AVX2)
+            except bfa_lower.Unsupported:
+                pass
+        if avx2 is not None:
+            for osn in ("linux", "macos"):
+                text = avx2 if osn == OS else bfa_lower.lower(c, c["source"], consts, bfa_asm.Target(ARCH, osn, "avx2"))
+                if "ymm" not in text or "vzeroupper" not in text:
+                    raise AssertionError(f"{name}: the AVX2 lowering has no 256-bit code")
+                if shutil.which("clang"):
+                    op = os.path.join(tmp, f"k_avx2_{osn}.s")
+                    with open(op, "w") as fh:
+                        fh.write(text)
+                    p = subprocess.run(["clang", f"--target={CLANG_TARGETS[(ARCH, osn)]}", "-c", op, "-o", op + ".o"],
+                                       capture_output=True, text=True)
+                    if p.returncode:
+                        raise AssertionError(f"{name}: assembling the AVX2 kernel for {osn} failed:\n{p.stderr}")
         lib_path = os.path.join(tmp, "k.so")
         build([ks], lib_path)
         lib = ctypes.CDLL(lib_path)
@@ -355,7 +435,7 @@ def check(name, cases, rng, verbose, glue_too=True, qemu=False):
         types = [p["type"] for p in c["params"]]
         tally = {"answered": 0, "declined": 0}
 
-        def judge(where, args, py_args, ok, want, r):
+        def judge(where, args, py_args, ok, want, r, cross=False):
             if r is None:
                 return
             st, res, muts = r
@@ -369,7 +449,6 @@ def check(name, cases, rng, verbose, glue_too=True, qemu=False):
                 raise AssertionError(f"{name}{tuple(args)}{where}: Python raised {want!r}, kernel answered {res!r}")
             if c["returns"] == "bool":
                 res = bool(res)
-            cross = bool(where)
             if not same(want, res, cross):
                 raise AssertionError(f"{name}{tuple(args)}{where}: Python {want!r}, kernel {res!r}")
             pm = [list(a) for a, t in zip(py_args, types) if t.startswith("mut")]
@@ -377,8 +456,8 @@ def check(name, cases, rng, verbose, glue_too=True, qemu=False):
                 raise AssertionError(f"{name}{tuple(args)}{where}: Python mutated to {pm}, kernel to {muts}")
 
         record = []
-        for _ in range(cases):
-            args = [rand_value(t, rng) for t in types]
+        inputs = [[rand_value(t, rng) for t in types] for _ in range(cases)] + lane_cases(types, rng)
+        for args in inputs:
             # Python on copies (it may mutate)
             py_args = [type(a)(a) if isinstance(a, (list, bytearray)) else a for a in args]
             ok, want = run_python(fn, py_args)
@@ -397,13 +476,28 @@ def check(name, cases, rng, verbose, glue_too=True, qemu=False):
                 raise AssertionError(f"{name}{tuple(args)} through the glue: mutation differs")
         answered, declined = tally["answered"], tally["declined"]
         q = ""
+        if avx2 is not None and RUN_AVX2:
+            tally["answered"] = tally["declined"] = 0
+            ka = os.path.join(tmp, "kernel_avx2.s")
+            with open(ka, "w") as fh:
+                fh.write(avx2)
+            build([ka], os.path.join(tmp, "k_avx2.so"))
+            kavx = Kernel(ctypes.CDLL(os.path.join(tmp, "k_avx2.so")), c)
+            for args, py_args, ok, want in record:
+                k_args = [type(a)(a) if isinstance(a, (list, bytearray)) else a for a in args]
+                judge(" with AVX2", args, py_args, ok, want, kavx(k_args))
+            q += f"; AVX2 {tally['answered']} answered, {tally['declined']} declined"
+            if tally["answered"] == 0:
+                raise AssertionError(f"{name}: the AVX2 kernel never answered")
+        elif avx2 is not None:
+            q += "; AVX2 assembled only (this CPU has no AVX2)"
         if qemu:
             tally["answered"] = tally["declined"] = 0
             arm = bfa_lower.lower(c, c["source"], consts, bfa_asm.Target("aarch64", "linux"))
             got = QemuKernel(c, arm, tmp).run([args for args, *_ in record])
             for (args, py_args, ok, want), r in zip(record, got):
-                judge(" on AArch64", args, py_args, ok, want, r)
-            q = f"; AArch64 (qemu) {tally['answered']} answered, {tally['declined']} declined"
+                judge(" on AArch64", args, py_args, ok, want, r, cross=True)
+            q += f"; AArch64 (qemu) {tally['answered']} answered, {tally['declined']} declined"
             if tally["answered"] == 0:
                 raise AssertionError(f"{name}: the AArch64 kernel never answered")
         if verbose:
@@ -414,7 +508,7 @@ def check(name, cases, rng, verbose, glue_too=True, qemu=False):
             print(f"  {name}: {answered} answered, {declined} declined{g}{q}")
         if answered == 0:
             raise AssertionError(f"{name}: the kernel never answered")
-        return answered, declined
+        return answered, declined, avx2 is not None
 
 
 def load_glue(c, name, fn, ks, tmp, bind=True, tag=""):
@@ -567,14 +661,19 @@ def main(argv):
     elif ARCH != "aarch64":
         why = "--no-qemu" if "--no-qemu" in argv else "needs qemu-aarch64, ld.lld, clang and " + QEMU_ROOT
         print(f"AArch64 kernels are assembled only ({why})")
-    failed = []
+    if AVX2 is not None:
+        print("AVX2 kernels " + ("also run" if RUN_AVX2 else "are assembled only (this CPU has no AVX2)"))
+    failed, vector = [], []
     for n in names:
         try:
-            check(n, cases, rng, verbose, "--no-glue" not in argv, qemu)
+            if check(n, cases, rng, verbose, "--no-glue" not in argv, qemu)[2]:
+                vector.append(n)
         except Exception as e:  # noqa: BLE001
             failed.append(n)
             print(f"FAIL {n}: {e}")
     print(f"{len(names) - len(failed)}/{len(names)} lowered functions agree with Python")
+    if AVX2 is not None:
+        print(f"{len(vector)} have an AVX2 version: {', '.join(vector)}")
     if "--no-glue" not in argv:
         try:
             glue_guards()

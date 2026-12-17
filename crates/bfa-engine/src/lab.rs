@@ -1,7 +1,7 @@
 //! The native lab: contract → candidates → gates → search, for one function.
 //!
 //! ```text
-//! contract (adapter facts + bfa.toml) → corpora (edge, random, fuzz, captured)
+//! contract (adapter facts + bfa.toml) → corpora (edge, lanes, random, fuzz, captured)
 //!   → seeds (the adapter's lowering straight to assembly, hand-written
 //!     assembly, a model's assembly) → evaluate → beam search
 //!       (assembly-level edits of the best kernel, model mutations fed with
@@ -24,7 +24,7 @@ use crate::harness;
 use crate::model::Target;
 use crate::toolchain::Toolchain;
 use anyhow::{anyhow, bail, Context, Result};
-use bfa_core::gen::{exhaustive_corpus, Case, Generator, Mode};
+use bfa_core::gen::{exhaustive_corpus, Case, Generator, Mode, LANE_LEN, LANE_MAX_LEN};
 use bfa_core::level::{any_failed, level_of};
 use bfa_core::rng::Rng;
 use bfa_core::stats::{compare_samples, SpeedupEstimate};
@@ -295,6 +295,10 @@ impl Lab {
 
     fn harness_cases(&self, ks: &KernelSession) -> Vec<Case> {
         let mut cases: Vec<Case> = ks.corpora.get("edge").cloned().unwrap_or_default();
+        // every tail length against the guard page: a vector loop's over-read
+        if let Some(l) = ks.corpora.get("lanes") {
+            cases.extend(l.iter().cloned());
+        }
         if let Some(r) = ks.corpora.get("rand-0") {
             cases.extend(r.iter().take(self.v().harness_cases).cloned());
         }
@@ -321,6 +325,10 @@ impl Lab {
         let c = ks.contract.clone();
         let edge = Generator::new(&c, v.seed ^ 0xED6E).edge_corpus(v.edge_cases);
         self.add_corpus(&mut ks, "edge", edge);
+        let lanes = Generator::new(&c, v.seed ^ 0x1A7E).lane_corpus(v.edge_cases);
+        if !lanes.is_empty() {
+            self.add_corpus(&mut ks, "lanes", lanes);
+        }
         ks.captured = captured.into_iter().filter(|c| case_fits(&c_for_fit, c)).collect();
         let bench: Vec<Case> = if self.cfg.native.bench.use_captured && ks.captured.len() >= 4 {
             ks.captured.clone()
@@ -481,6 +489,29 @@ impl Lab {
             return self.finish(ev);
         }
 
+        // Vector lanes and tails: every length, a special value in every lane.
+        let t = Instant::now();
+        let st = if ks.corpora.contains_key("lanes") {
+            match self.differential(ks, &built, &["lanes".to_string()]).0 {
+                Status::Pass(d) => {
+                    Status::Pass(format!("every sequence length 0–{LANE_MAX_LEN} and NaN, ±0.0, ±inf and extremes at each of {LANE_LEN} positions: {d}"))
+                }
+                Status::Fail(why) => {
+                    ks.failures.push(format!("[{}] wrong result for one length or lane: {why}", ev.candidate.origin));
+                    ev.failure = Some("fails a sequence length or lane position".into());
+                    Status::Fail(why)
+                }
+                other => other,
+            }
+        } else {
+            Status::Skipped("no sequence arguments".into())
+        };
+        let failed = st.failed();
+        ev.gates.push(gate(Gate::Lanes, st, t));
+        if failed {
+            return self.finish(ev);
+        }
+
         // Short benchmark against the reference.
         match self.benchmark(ks, &built, self.cfg.native.bench.rounds) {
             Ok(s) => ev.speedup = Some(s),
@@ -606,20 +637,31 @@ impl Lab {
         let mut out = vec![];
         let mut notes = vec![];
         if self.adapter.has("lower") {
-            let target = self.target();
-            match self.call_ok("lower", json!({"contract": ks.contract, "target": target}), 60) {
-                Ok(r) => {
-                    if r["language"].as_str().is_some_and(|l| l != "asm") {
-                        notes.push(format!("the adapter's lowering returned {} instead of assembly", r["language"]));
-                    } else if let Some(src) = r["source"].as_str() {
-                        let mut c = Candidate::new(&ks.contract, &self.tc, "lowering", None, src.to_string());
-                        c.rationale = r["notes"].as_str().unwrap_or("").to_string();
-                        out.push(c);
-                    } else if let Some(u) = r["unsupported"].as_str() {
-                        notes.push(format!("deterministic lowering declined: {u}"));
+            // The baseline lowering, and an AVX2 one where kernels may use
+            // AVX2: both go through every gate, and the AVX2 kernel ships
+            // only if it is clearly faster (see `search`).
+            let mut variants = vec![("lowering", self.target())];
+            if self.tc.arch == "x86_64" && self.tc.may_use(&["avx", "avx2"]) {
+                let mut t = self.target();
+                t["simd"] = json!("avx2");
+                variants.push(("lowering:avx2", t));
+            }
+            for (origin, target) in variants {
+                let what = if origin == "lowering" { "deterministic lowering" } else { "AVX2 lowering" };
+                match self.call_ok("lower", json!({"contract": ks.contract, "target": target}), 60) {
+                    Ok(r) => {
+                        if r["language"].as_str().is_some_and(|l| l != "asm") {
+                            notes.push(format!("the adapter's lowering returned {} instead of assembly", r["language"]));
+                        } else if let Some(src) = r["source"].as_str() {
+                            let mut c = Candidate::new(&ks.contract, &self.tc, origin, None, src.to_string());
+                            c.rationale = r["notes"].as_str().unwrap_or("").to_string();
+                            out.push(c);
+                        } else if let Some(u) = r["unsupported"].as_str() {
+                            notes.push(format!("{what} declined: {u}"));
+                        }
                     }
+                    Err(e) => notes.push(format!("{what} failed: {e}")),
                 }
-                Err(e) => notes.push(format!("lowering failed: {e}")),
             }
         }
         for file in kc.map(|k| k.candidates.clone()).unwrap_or_default() {
@@ -835,8 +877,34 @@ impl Lab {
             let wins = edits.iter().filter(|&&i| evals[i].correct() && edit_wins(i)).count();
             self.log(format!("  assembly edits: {} tried, {correct} correct, {wins} clearly faster than the kernel they edit", edits.len()));
         }
-        let mut order: Vec<usize> =
-            (0..evals.len()).filter(|&i| evals[i].correct() && evals[i].speedup.as_ref().is_some_and(|s| s.speedup > 1.0 + min_imp) && edit_wins(i)).collect();
+        // A kernel needing CPU extensions that another correct kernel does
+        // without (AVX2 over SSE2) runs on fewer machines: it only ships when
+        // clearly faster than the best of those.
+        let needs: Vec<Vec<String>> = evals.iter().map(|e| self.tc.check_isa(&e.candidate.source).map(|(n, _)| n).unwrap_or_default()).collect();
+        let broader_best = |i: usize| -> Option<f64> {
+            (0..evals.len())
+                .filter(|&j| evals[j].correct() && needs[j].len() < needs[i].len() && needs[j].iter().all(|f| needs[i].contains(f)))
+                .filter_map(|j| evals[j].speedup.as_ref().map(|s| s.speedup))
+                .max_by(f64::total_cmp)
+        };
+        let narrow_wins = |i: usize| -> bool {
+            match (evals[i].speedup.as_ref(), broader_best(i)) {
+                (_, None) => true,
+                (Some(s), Some(b)) => s.ci_low > b,
+                (None, Some(_)) => false,
+            }
+        };
+        let narrow: Vec<usize> = (0..evals.len()).filter(|&i| evals[i].correct() && broader_best(i).is_some()).collect();
+        if !narrow.is_empty() {
+            let mut extra: Vec<String> = narrow.iter().flat_map(|&i| needs[i].iter().cloned()).collect();
+            extra.sort();
+            extra.dedup();
+            let wins = narrow.iter().filter(|&&i| narrow_wins(i)).count();
+            self.log(format!("  kernels needing {}: {} correct, {wins} clearly faster than the best kernel that needs less", extra.join(" "), narrow.len()));
+        }
+        let mut order: Vec<usize> = (0..evals.len())
+            .filter(|&i| evals[i].correct() && evals[i].speedup.as_ref().is_some_and(|s| s.speedup > 1.0 + min_imp) && edit_wins(i) && narrow_wins(i))
+            .collect();
         order.sort_by(|&a, &b| evals[b].score().total_cmp(&evals[a].score()));
         for &i in order.iter().take(budget.finalists) {
             let mut ev = evals[i].clone();

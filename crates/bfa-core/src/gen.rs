@@ -21,6 +21,11 @@ pub enum Mode {
     Bench { len: usize },
 }
 
+/// The lane corpus: every length up to this, and planted values at every
+/// position of a sequence this long (two iterations of 8 lanes and a tail).
+pub const LANE_MAX_LEN: usize = 33;
+pub const LANE_LEN: usize = 19;
+
 const SPECIAL_FLOATS: [f64; 12] = [0.0, -0.0, 1.0, -1.0, 0.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::MIN_POSITIVE, 5e-324, f64::MAX, -f64::MAX];
 
 pub struct Generator<'a> {
@@ -361,6 +366,94 @@ impl<'a> Generator<'a> {
         out
     }
 
+    /// Vector lanes and tails: every sequence length `0..=LANE_MAX_LEN`, then
+    /// each lane-sensitive special value (NaN, ±0.0, ±inf, extremes) at every
+    /// position of a `LANE_LEN`-element sequence of ordinary values. A vector
+    /// loop of up to 16 lanes, unrolled twice, meets every tail length and
+    /// puts each position in a different lane; a value that one lane mishandles
+    /// shows up in exactly the positions of that lane. Empty when the kernel
+    /// takes no sequence.
+    pub fn lane_corpus(&mut self, limit: usize) -> Vec<Case> {
+        let c = self.c;
+        let seqs: Vec<usize> = (0..c.params.len()).filter(|&i| c.params[i].ty.is_seq()).collect();
+        if seqs.is_empty() {
+            return vec![];
+        }
+        let mut groups: Vec<Vec<usize>> = vec![];
+        for &i in &seqs {
+            let g = self.len_partners(i);
+            if !groups.contains(&g) {
+                groups.push(g);
+            }
+        }
+        // `group` at length n; Bench values are ordinary, so only the planted value is special
+        let at = |gen: &mut Self, case: &mut Case, group: &[usize], n: usize, mode: Mode| -> bool {
+            for &j in group {
+                let d = gen.domain(&c.params[j].name);
+                if d.and_then(|d| d.min_len).is_some_and(|m| n < m) || d.and_then(|d| d.max_len).is_some_and(|m| n > m) {
+                    return false;
+                }
+                case[j] = gen.seq(c.params[j].ty.elem(), d, n, mode);
+            }
+            true
+        };
+        let mut lengths = vec![];
+        for g in &groups {
+            for n in 0..=LANE_MAX_LEN {
+                let mut case = self.case(Mode::Random { max_len: 8 });
+                if at(self, &mut case, g, n, Mode::Random { max_len: n }) {
+                    lengths.push(case);
+                }
+            }
+        }
+        let mut planted = vec![];
+        for &i in &seqs {
+            let p = &c.params[i];
+            let specials = self.lane_specials(p.ty.elem(), self.domain(&p.name));
+            let group = self.len_partners(i);
+            for v in specials {
+                for pos in 0..LANE_LEN {
+                    let mut case = self.case(Mode::Bench { len: LANE_LEN });
+                    if !at(self, &mut case, &group, LANE_LEN, Mode::Bench { len: LANE_LEN }) {
+                        break;
+                    }
+                    match &mut case[i] {
+                        Value::List(items) => items[pos] = v.clone(),
+                        Value::Bytes(b) => b[pos] = v.as_i128().unwrap_or(0) as u8,
+                        _ => continue,
+                    }
+                    planted.push(case);
+                }
+            }
+        }
+        // Every length first; spread the planted values over what is left.
+        let room = limit.saturating_sub(lengths.len());
+        if planted.len() > room {
+            let step = planted.len() as f64 / room.max(1) as f64;
+            planted = (0..room).map(|k| planted[(k as f64 * step) as usize].clone()).collect();
+        }
+        lengths.truncate(limit);
+        lengths.extend(planted);
+        lengths
+    }
+
+    /// The edge values a vector lane can mishandle on its own: NaN (unordered
+    /// in every comparison), signed zeros, infinities, extremes, a subnormal;
+    /// for integers zero, -1 and the int64 limits (and one past them).
+    fn lane_specials(&self, s: Scalar, d: Option<&ParamDomain>) -> Vec<Value> {
+        let edges = self.edge_scalars(s, d);
+        let keep = |v: &Value| match v {
+            Value::Float(f) => f.is_nan() || f.is_infinite() || *f == 0.0 || f.abs() == f64::MAX || *f == 5e-324,
+            _ => v.as_i128().is_some_and(|x| [0, -1, 255, i64::MAX as i128, i64::MIN as i128, 1i128 << 63].contains(&x)),
+        };
+        let picked: Vec<Value> = edges.iter().filter(|v| keep(v)).cloned().collect();
+        if picked.is_empty() {
+            edges.into_iter().take(4).collect()
+        } else {
+            picked
+        }
+    }
+
     /// Parameters whose lengths must move together with parameter `i`.
     fn len_partners(&self, i: usize) -> Vec<usize> {
         let c = self.c;
@@ -633,7 +726,7 @@ mod tests {
     use crate::contract::{Contract, Num, Param};
     use crate::types::RetTy;
     use crate::value::ComparePolicy;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn contract(params: Vec<(&str, Ty)>) -> Contract {
         let mut c = Contract {
@@ -717,6 +810,46 @@ mod tests {
         }
         let case = vec![Value::Dict(vec![(Value::Str("k".into()), Value::int(5))])];
         assert!(matches!(mutate_case(&case, &mut r)[0], Value::Dict(_)));
+    }
+
+    #[test]
+    fn lane_corpus_covers_every_length_and_position() {
+        let mut c = contract(vec![("xs", Ty::Slice(Scalar::F64)), ("ys", Ty::Slice(Scalar::F64)), ("k", Ty::Scalar(Scalar::F64))]);
+        c.equal_len = vec![vec!["xs".into(), "ys".into()]];
+        c.normalize();
+        let cases = Generator::new(&c, 7).lane_corpus(10_000);
+        let len = |v: &Value| match v {
+            Value::List(x) => x.len(),
+            _ => panic!(),
+        };
+        assert!(cases.iter().all(|k| len(&k[0]) == len(&k[1])));
+        let lens: BTreeSet<usize> = cases.iter().map(|k| len(&k[0])).collect();
+        assert_eq!(lens, (0..=LANE_MAX_LEN).collect());
+        // NaN at every position of xs, and of ys, against ordinary values
+        for i in 0..2 {
+            let nan_at: BTreeSet<usize> = cases
+                .iter()
+                .filter_map(|k| match &k[i] {
+                    Value::List(x) if x.len() == LANE_LEN && x.iter().filter(|v| matches!(v, Value::Float(f) if f.is_nan())).count() == 1 => {
+                        x.iter().position(|v| matches!(v, Value::Float(f) if f.is_nan()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(nan_at, (0..LANE_LEN).collect(), "param {i}");
+        }
+        // every length is kept when the limit bites; planted values are spread
+        let few = Generator::new(&c, 7).lane_corpus(40);
+        assert_eq!(few.len(), 40);
+        assert_eq!(few.iter().map(|k| len(&k[0])).collect::<BTreeSet<_>>().len(), LANE_MAX_LEN + 1);
+        // domains hold: no length above max_len, no value outside [min, max]
+        let mut d = contract(vec![("xs", Ty::Slice(Scalar::BigInt))]);
+        d.domain.insert("xs".into(), ParamDomain { min: Some(Num::Int(-1)), max: Some(Num::Int(9)), max_len: Some(20), ..Default::default() });
+        for k in Generator::new(&d, 3).lane_corpus(10_000) {
+            let Value::List(xs) = &k[0] else { panic!() };
+            assert!(xs.len() <= 20 && xs.iter().all(|v| (-1..=9).contains(&v.as_i128().unwrap())));
+        }
+        assert!(Generator::new(&contract(vec![("n", Ty::Scalar(Scalar::BigInt))]), 1).lane_corpus(100).is_empty());
     }
 
     #[test]

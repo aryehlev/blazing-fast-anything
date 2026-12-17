@@ -8,7 +8,7 @@
 //! |-------|--------------|-------------------------------------------------------------|
 //! | V0    | Builds       | assembles, exports the kernel symbol, runs on this CPU      |
 //! | V1    | Differential | matches the reference on held-out randomized inputs         |
-//! | V2    | Hardened     | + edge cases and mutation fuzzing                           |
+//! | V2    | Hardened     | + edge cases, every lane and tail length, mutation fuzzing  |
 //! | V3    | Memory-safe  | + guard-page harness (bounds, read-only inputs, registers)  |
 //! | V4    | Integrated   | + project test suite and/or application replay              |
 //! | V5    | Proven       | + equivalence proven over the stated domain                 |
@@ -64,6 +64,10 @@ pub enum Gate {
     Assumptions,
     Differential,
     EdgeFuzz,
+    /// Every sequence length 0..=33 and special values at every element
+    /// position: where vector lanes and the scalar tail after a vector loop
+    /// go wrong. Skipped for kernels without sequence arguments.
+    Lanes,
     MemoryGuard,
     ProjectTests,
     Replay,
@@ -77,6 +81,7 @@ impl Gate {
             Gate::Assumptions => "Assumption audit",
             Gate::Differential => "Differential testing",
             Gate::EdgeFuzz => "Edge cases & fuzzing",
+            Gate::Lanes => "Vector lanes & tails",
             Gate::MemoryGuard => "Guard-page harness",
             Gate::ProjectTests => "Project test suite",
             Gate::Replay => "Application replay",
@@ -146,7 +151,7 @@ pub fn level_of(gates: &[GateResult]) -> Option<Level> {
         return Some(lvl);
     }
     lvl = Level::V1;
-    if !passed(gates, Gate::EdgeFuzz) {
+    if !passed(gates, Gate::EdgeFuzz) || !not_failed(gates, Gate::Lanes) {
         return Some(lvl);
     }
     lvl = Level::V2;
@@ -189,6 +194,9 @@ mod tests {
         v.push(pass(Gate::Differential));
         v.push(pass(Gate::EdgeFuzz));
         assert_eq!(level_of(&v), Some(Level::V2));
+        v.push(g(Gate::Lanes, Status::Fail("length 7".into())));
+        assert_eq!(level_of(&v), Some(Level::V1));
+        v.push(pass(Gate::Lanes));
         v.push(pass(Gate::MemoryGuard));
         assert_eq!(level_of(&v), Some(Level::V3));
         v.push(g(Gate::ProjectTests, Status::Skipped("not configured".into())));

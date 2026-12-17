@@ -187,12 +187,12 @@ class Adapter:
 
     @staticmethod
     def _target(target):
-        """bfa_asm.Target for {"arch", "os"} (default: this machine)."""
+        """bfa_asm.Target for {"arch", "os", "simd"} (default: this machine, baseline)."""
         t = target or {}
         m = os.uname().machine.lower() if hasattr(os, "uname") else ""
         arch = t.get("arch") or {"amd64": "x86_64", "arm64": "aarch64"}.get(m, m)
         osname = t.get("os") or {"darwin": "macos"}.get(sys.platform, sys.platform)
-        return bfa_asm.Target(arch, osname)
+        return bfa_asm.Target(arch, osname, t.get("simd"))
 
     def lower(self, contract, target=None, **_):
         try:
@@ -200,9 +200,11 @@ class Adapter:
                                   self._target(target))
         except (bfa_lower.Unsupported, ValueError) as e:
             return {"unsupported": str(e)}
+        isa = ("AVX2: four f64 lanes per vector instruction, every SSE instruction in its VEX form"
+               if (target or {}).get("simd") == "avx2" else "baseline instruction set only")
         return {"language": "asm", "source": asm,
                 "notes": "Exact lowering, written straight to assembly: checked int64 arithmetic, Python floor "
-                         "semantics, fallback on raise; baseline instruction set only."}
+                         f"semantics, fallback on raise; {isa}."}
 
     def glue(self, contract, ext_name, target=None, **_):
         try:

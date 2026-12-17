@@ -10,8 +10,12 @@ GNU-syntax assembly for:
 There is no C compiler anywhere: this module allocates registers (linear
 scan over live intervals, extended across loops), lays out the stack frame,
 resolves parallel moves for parameters and calls, and prints instructions.
-Only the baseline instruction set of each architecture is used (SSE2 on
-x86-64, ARMv8.0 on AArch64).
+By default only the baseline instruction set of each architecture is used
+(SSE2 on x86-64, ARMv8.0 on AArch64): vectors are 128 bits, two f64 or int64
+lanes. An x86-64 target with ``simd="avx2"`` makes vectors 256 bits (four
+lanes, ymm registers) and writes every SSE instruction in its VEX form, so
+the code never mixes legacy SSE with dirty upper halves; ``vzeroupper``
+precedes every call and return.
 
 Values are 64-bit integers or pointers (class ``I``) or IEEE doubles
 (class ``F``). Comparisons and branches are fused; floating-point
@@ -73,12 +77,24 @@ class Label:
 
 
 class Target:
-    def __init__(self, arch, os):
+    def __init__(self, arch, os, simd=None):
         if arch not in ("x86_64", "aarch64"):
             raise ValueError(f"no assembly writer for {arch}")
         if os not in ("linux", "macos"):
             raise ValueError(f"no assembly writer for {os}")
+        if simd not in (None, "baseline", "avx2") or (simd == "avx2" and arch != "x86_64"):
+            raise ValueError(f"no {simd} vectors on {arch}")
         self.arch, self.os = arch, os
+        self.simd = simd if simd != "baseline" else None
+
+    @property
+    def avx2(self):
+        return self.simd == "avx2"
+
+    @property
+    def lanes(self):
+        """f64 or int64 lanes per vector register."""
+        return 4 if self.avx2 else 2
 
     @property
     def macho(self):
@@ -92,7 +108,7 @@ class Target:
         return "#" if self.arch == "x86_64" else "//"
 
     def __repr__(self):
-        return f"{self.arch}-{self.os}"
+        return f"{self.arch}-{self.os}" + (f"-{self.simd}" if self.simd else "")
 
 
 # --------------------------------------------------------------------- IR
@@ -293,14 +309,15 @@ class Func:
         self.emit("fun", kind, d, a)
         return d
 
-    # -- vectors (SSE2 / Advanced SIMD: both are the architecture's baseline)
+    # -- vectors: SSE2 / Advanced SIMD (both the architecture's baseline), or
+    # AVX2 on an x86-64 target that asks for it; `Target.lanes` per register
     def vvar(self, hint=""):
         v = self.var(F, hint)
         v.wide = True
         return v
 
     def vld(self, base, index, disp=0, d=None):
-        """Two f64 at base + 8*index + disp (no alignment needed)."""
+        """`lanes` f64 at base + 8*index + disp (no alignment needed)."""
         d = d or self.vvar()
         self.emit("vld", d, base, index, disp)
         return d
@@ -522,7 +539,7 @@ def optimize(f):
             prev = out[-1]
             pd = _defs_uses(prev)[0]
             if (len(pd) == 1 and pd[0] is s and defs.get(s.n) == 1 and uses.get(s.n) == 1
-                    and prev[0] != "divmod" and s.cls == d.cls):
+                    and prev[0] != "divmod" and s.cls == d.cls and s.wide == d.wide):
                 out[-1] = _redirect(prev, s, d)
                 continue
         out.append(ins)
@@ -851,6 +868,36 @@ class _Writer:
         return [f"\t.size\t{sym}, .-{sym}"]
 
 
+# Every SSE instruction the x86-64 writer uses, for AVX targets: True if its
+# legacy form reads and writes its last operand, which the VEX form takes
+# twice (as first source and destination). Register-only, all of them.
+SSE_VEX = {"addsd": True, "subsd": True, "mulsd": True, "divsd": True, "sqrtsd": True, "andpd": True,
+           "orpd": True, "xorpd": True, "xorps": True, "unpcklpd": True, "pcmpeqd": True, "psllq": True,
+           "psrlq": True, "paddq": True, "psubq": True, "cmppd": True, "cvtsi2sdq": True,
+           "movsd": False, "movapd": False, "movupd": False, "movq": False, "ucomisd": False,
+           "cvttsd2siq": False, "pshufd": False}
+
+
+def _vex(line):
+    """The VEX form of one SSE instruction (other instructions unchanged)."""
+    mn, _, rest = line.partition("\t")
+    if mn not in SSE_VEX or (mn == "movq" and "%xmm" not in rest):
+        if "%xmm" in rest and not mn.startswith("v"):
+            raise AssertionError(f"no VEX form for {line!r}")
+        return line
+    if SSE_VEX[mn]:
+        ops = rest.split(", ")
+        assert all(o.startswith(("%", "$")) for o in ops), line
+        rest = ", ".join(ops + [ops[-1]])
+    elif mn == "movsd":
+        assert "(" in rest, line  # register-to-register moves are movapd
+    return f"v{mn}\t{rest}"
+
+
+def _y(r):
+    return "ymm" + r[3:]
+
+
 class _X86(_Writer):
     INT = {"caller": ["rsi", "rdi", "r8", "r9", "rdx", "rcx"], "callee": ["rbx", "r12", "r13", "r14", "r15", "rbp"]}
     # divide uses rdx:rax, variable shifts take their count in cl
@@ -858,10 +905,17 @@ class _X86(_Writer):
     FLT = {"caller": [f"xmm{k}" for k in range(13)], "callee": []}
     ARGS = {I: ["rdi", "rsi", "rdx", "rcx", "r8", "r9"], F: [f"xmm{k}" for k in range(8)]}
 
+    def w(self, s):
+        s = s.replace(",\t", ", ")  # an immediate written as part of the mnemonic
+        self.out.append("\t" + (_vex(s) if self.t.avx2 else s))
+
     def emit(self):
         f = self.f
         a = _Alloc(f, {I: self.INT, F: self.FLT}, self.ARGS, self.CLOBBERS)
         self.a = a
+        # 256-bit code leaves the upper halves dirty: clean them before any
+        # code that may use legacy SSE (a callee, or the caller on return)
+        self.vzu = self.t.avx2 and any(ins[0] in VECTOR for ins in f.code)
         # frame: [rsp+0 .. spills*8) spill slots, then local slots
         off = a.spills * 8
         self.slot_off = {}
@@ -895,6 +949,8 @@ class _X86(_Writer):
         for ins in f.code:
             getattr(self, "op_" + ins[0])(*ins[1:])
         self.out.append(f"{self.epi}:")
+        if self.vzu:
+            self.w("vzeroupper")
         if frame:
             self.w(f"addq\t${frame}, %rsp")
         for r in reversed(pushes):
@@ -970,7 +1026,10 @@ class _X86(_Writer):
 
     def op_mov(self, d, s):
         ld, ls = self.a.loc[d.n], self.a.loc[s.n]
-        if isinstance(ld, tuple) and isinstance(ls, tuple):
+        if d.wide and self.t.avx2:  # vectors never spill
+            if ld != ls:
+                self.w(f"vmovapd\t%{_y(ls)}, %{_y(ld)}")
+        elif isinstance(ld, tuple) and isinstance(ls, tuple):
             t = "xmm13" if d.cls == F else "rax"
             self.move_loc(t, ls)
             self.move_loc(ld, t)
@@ -983,7 +1042,9 @@ class _X86(_Writer):
         ra = self.src(a, "xmm14" if fl else "r10")
         rb = self.src(b, "xmm15" if fl else "r11")
         rd = self.dst(d, "xmm14" if fl else "rax")
-        if rd != rb:
+        if fl and self.t.avx2 and SSE_VEX.get(op):  # VEX has a separate destination
+            self.out.append(f"\tv{op}\t%{rb}, %{ra}, %{rd}")
+        elif rd != rb:
             if rd != ra:
                 self.w(f"{mv}\t%{ra}, %{rd}")
             self.w(f"{op}\t%{rb}, %{rd}")
@@ -1133,11 +1194,16 @@ class _X86(_Writer):
 
     def op_fmask(self, kind, d):
         r = self.dst(d, "xmm13")
-        self.sign_mask(kind, r)
+        self.sign_mask(kind, r, d.wide)
         self.done(d, r)
 
-    def sign_mask(self, kind, r):
+    def sign_mask(self, kind, r, wide=False):
         # the sign bit (neg) or every other bit (abs), made without memory
+        if wide and self.t.avx2:
+            y = _y(r)
+            self.w(f"vpcmpeqd\t%{y}, %{y}, %{y}")
+            self.w(f"vpsllq\t$63, %{y}, %{y}" if kind == "neg" else f"vpsrlq\t$1, %{y}, %{y}")
+            return
         self.w(f"pcmpeqd\t%{r}, %{r}")
         self.w(f"psllq\t$63, %{r}" if kind == "neg" else f"psrlq\t$1, %{r}")
 
@@ -1161,63 +1227,107 @@ class _X86(_Writer):
                 self.w(f"{op}\t%{rm}, %{rd}")
         self.done(d, rd)
 
-    # -- vectors: SSE2, two f64 or int64 lanes per xmm register
+    # -- vectors: SSE2, two f64 or int64 lanes per xmm register; with AVX2,
+    # four per ymm register, in three-operand form
     VFOP = {"add": ("addpd", True), "sub": ("subpd", False), "mul": ("mulpd", True), "div": ("divpd", False)}
     # cmppd predicates; gt/ge swap the operands. NEQ is true on NaN, as `!=` is.
     VCMP = {"lt": (1, False), "le": (2, False), "gt": (1, True), "ge": (2, True), "eq": (0, False), "ne": (4, False)}
 
+    def three(self, op, d, a, b):
+        """AVX2: d = a op b on ymm registers (`op b, a, d`)."""
+        rd, ra, rb = (_y(self.a.loc[v.n]) for v in (d, a, b))
+        self.w(f"{op}\t%{rb}, %{ra}, %{rd}")
+
     def op_vld(self, d, base, index, disp):
         rd = self.dst(d, None)
+        if self.t.avx2:
+            self.w(f"vmovupd\t{self.mem(base, index, 8, disp)}, %{_y(rd)}")
+            return
         self.w(f"movupd\t{self.mem(base, index, 8, disp)}, %{rd}")
 
     def op_vst(self, base, index, src, disp):
         rs = self.src(src, None)
+        if self.t.avx2:
+            self.w(f"vmovupd\t%{_y(rs)}, {self.mem(base, index, 8, disp)}")
+            return
         self.w(f"movupd\t%{rs}, {self.mem(base, index, 8, disp)}")
 
     def op_vsplat(self, d, a):
         ra = self.src(a, "xmm14")
         rd = self.dst(d, None)
+        if self.t.avx2:
+            self.w(f"vbroadcastsd\t%{ra}, %{_y(rd)}")
+            return
         if rd != ra:
             self.w(f"movapd\t%{ra}, %{rd}")
         self.w(f"unpcklpd\t%{rd}, %{rd}")
 
     def op_vzero(self, d):
         rd = self.dst(d, None)
+        if self.t.avx2:
+            self.w(f"vxorpd\t%{_y(rd)}, %{_y(rd)}, %{_y(rd)}")
+            return
         self.w(f"xorpd\t%{rd}, %{rd}")
 
     def op_vfop(self, kind, d, a, b):
         op, comm = self.VFOP[kind]
+        if self.t.avx2:
+            return self.three("v" + op, d, a, b)
         self.two(op, d, a, b, comm, fl=True)
 
     def op_vfun(self, kind, d, a, m=None):
+        if self.t.avx2:
+            if m is None:
+                self.sign_mask(kind, "xmm13", True)
+                rm = "ymm13"
+            else:
+                rm = _y(self.a.loc[m.n])
+            ra, rd = _y(self.a.loc[a.n]), _y(self.a.loc[d.n])
+            self.w(f"{'vxorpd' if kind == 'neg' else 'vandpd'}\t%{rm}, %{ra}, %{rd}")
+            return
         self.op_fun(kind, d, a, m)  # and/xor with the sign mask works on every lane
 
     def op_vcmp(self, cond, d, a, b):
         imm, swap = self.VCMP[cond]
         if swap:
             a, b = b, a
+        if self.t.avx2:
+            return self.three(f"vcmppd\t${imm},", d, a, b)
         self.two(f"cmppd\t${imm},", d, a, b, cond in ("eq", "ne"), fl=True)
 
     def op_vbit(self, kind, d, a, b):
+        if self.t.avx2:
+            return self.three({"and": "vandpd", "or": "vorpd"}[kind], d, a, b)
         self.two({"and": "andpd", "or": "orpd"}[kind], d, a, b, True, fl=True)
 
     def op_vnot(self, d, a):
         ra = self.src(a, None)
         rd = self.dst(d, None)
+        if self.t.avx2:
+            self.w("vpcmpeqd\t%ymm13, %ymm13, %ymm13")
+            self.w(f"vxorpd\t%ymm13, %{_y(ra)}, %{_y(rd)}")
+            return
         self.w("pcmpeqd\t%xmm13, %xmm13")
         if rd != ra:
             self.w(f"movapd\t%{ra}, %{rd}")
         self.w(f"xorpd\t%xmm13, %{rd}")
 
     def op_vint(self, kind, d, a, b):
+        if self.t.avx2:
+            return self.three({"add": "vpaddq", "sub": "vpsubq"}[kind], d, a, b)
         self.two({"add": "paddq", "sub": "psubq"}[kind], d, a, b, kind == "add", fl=True)
 
     def op_vhsum(self, d, a):
         ra = self.src(a, None)
         rd = self.dst(d, "rax")
-        self.w(f"pshufd\t$0x4e, %{ra}, %xmm13")
+        if self.t.avx2:
+            # fold the upper 128 bits onto the lower, then the two lanes left
+            self.w(f"vextracti128\t$1, %{_y(ra)}, %xmm13")
+            self.w(f"vpaddq\t%{ra}, %xmm13, %xmm13")
+            ra = "xmm13"
+        self.w(f"pshufd\t$0x4e, %{ra}, %xmm14")
         self.w(f"movq\t%{ra}, %{rd}")
-        self.w("movq\t%xmm13, %r11")
+        self.w("movq\t%xmm14, %r11")
         self.w(f"addq\t%r11, %{rd}")
         self.done(d, rd)
 
@@ -1397,6 +1507,8 @@ class _X86(_Writer):
         name = self.m.func_sym(sym) if local else self.t.sym(sym)
         if not local and not self.t.macho:
             name += "@PLT"
+        if self.vzu:
+            self.w("vzeroupper")  # no vector is live across a call
         self.w(f"call\t{name}")
         if d is not None:
             self.move_loc(self.a.loc[d.n], "xmm0" if d.cls == F else "rax")

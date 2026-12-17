@@ -969,6 +969,13 @@ mod tests {
         assert_eq!(scan("\tvaddpd\t%zmm1, %zmm2, %zmm3\n", "x86_64").resolve(&cpu), ["avx", "avx512bw", "avx512f"]);
     }
 
+    /// Every instruction form the adapter's AVX2 lowering writes.
+    #[test]
+    fn the_avx2_lowering_needs_avx_and_avx2() {
+        let k = "\tvmovupd\t(%rdi,%r9,8), %ymm7\n\tvmovupd\t%ymm6, 32(%rdi,%r9,8)\n\tvbroadcastsd\t%xmm0, %ymm2\n\tvcmppd\t$1, %ymm7, %ymm2, %ymm8\n\tvandpd\t%ymm9, %ymm8, %ymm8\n\tvorpd\t%ymm9, %ymm8, %ymm8\n\tvxorpd\t%ymm13, %ymm7, %ymm7\n\tvpcmpeqd\t%ymm13, %ymm13, %ymm13\n\tvpsrlq\t$1, %ymm4, %ymm4\n\tvpsllq\t$63, %ymm0, %ymm0\n\tvpsubq\t%ymm8, %ymm5, %ymm5\n\tvpaddq\t%ymm6, %ymm5, %ymm5\n\tvaddpd\t%ymm3, %ymm2, %ymm2\n\tvsubpd\t%ymm3, %ymm6, %ymm6\n\tvmulpd\t%ymm2, %ymm6, %ymm6\n\tvdivpd\t%ymm0, %ymm2, %ymm2\n\tvextracti128\t$1, %ymm5, %xmm13\n\tvpaddq\t%xmm5, %xmm13, %xmm13\n\tvpshufd\t$0x4e, %xmm13, %xmm14\n\tvmovq\t%xmm13, %rcx\n\tvmovq\t%rax, %xmm4\n\tvmovsd\t(%rdi,%r9,8), %xmm3\n\tvmovsd\t%xmm4, (%rdi,%r9,8)\n\tvmovapd\t%xmm3, %xmm4\n\tvucomisd\t%xmm0, %xmm4\n\tvaddsd\t%xmm2, %xmm1, %xmm1\n\tvsubsd\t%xmm3, %xmm4, %xmm4\n\tvmulsd\t%xmm0, %xmm4, %xmm4\n\tvdivsd\t%xmm1, %xmm2, %xmm2\n\tvsqrtsd\t%xmm0, %xmm0, %xmm0\n\tvxorps\t%xmm1, %xmm1, %xmm1\n\tvcvtsi2sdq\t%rax, %xmm1, %xmm1\n\tvcvttsd2siq\t%xmm0, %rax\n\tvzeroupper\n\tret\n";
+        assert_eq!(feats(k, "x86_64"), (vec!["avx".to_string(), "avx2".to_string()], vec![], vec![]));
+    }
+
     #[test]
     fn the_hand_written_example_kernel_is_baseline_x86_64() {
         let k = include_str!("../../../examples/python-kernels/candidates/sum_squares_wide.x86_64.s");

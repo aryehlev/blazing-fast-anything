@@ -46,6 +46,7 @@ impl Candidate {
         };
         let who = match seed {
             "lowering" => "Written by BFA's lowering of the Python function, straight to assembly".to_string(),
+            "lowering:avx2" => "Written by BFA's lowering of the Python function, straight to AVX2 assembly".to_string(),
             "stub" => "A stub that hands every call back to Python (BFA_FALLBACK)".to_string(),
             "patch" => "Written as assembly".to_string(),
             o => match (o.strip_prefix("user:"), o.strip_prefix("ai:")) {

@@ -16,6 +16,10 @@ description: Move a measured numeric or byte-processing hot function into a veri
    and packages the winner into `bfa_native/`, then verifies the whole
    patch. The search covers:
    * the exact lowering, written by BFA directly as assembly;
+   * on a CPU with AVX2 that `[native] cpu` allows, the same lowering with
+     four-lane AVX2 vectors (`lowering:avx2`), for functions with a vector
+     loop. It ships only if clearly faster than the best kernel needing
+     fewer extensions: the log's `kernels needing avx avx2:` line says so;
    * assembly-level edits (loop alignment, and swaps of independent
      instructions);
    * the user's hand-written `.s` kernels;
@@ -23,8 +27,8 @@ description: Move a measured numeric or byte-processing hot function into a veri
 
    Report the verdict, the level (a port needs at least `[native]
    min_level`, V3 by default) and the workload speedup. Also say whether an
-   assembly edit won, or the unedited lowering shipped: the stderr log has
-   an `assembly edits:` line.
+   assembly edit won, or the unedited lowering shipped (the stderr log has
+   an `assembly edits:` line), and whether the AVX2 kernel shipped.
 4. To write or tune a kernel yourself, call `bfa_prepare` with `port: true`
    and the `focus`. In `data.workspace`, the kernel is
    `bfa_native/kernels/<symbol>/kernel.s`: the assembly that is verified and
@@ -51,7 +55,10 @@ description: Move a measured numeric or byte-processing hot function into a veri
    The guard-page harness names any register the kernel failed to
    preserve.
 5. Read the native checks: the guard-page harness, differential and
-   edge-case gates, and exhaustive proof for finite domains. Also check
+   edge-case gates, the vector lanes and tails gate (every sequence length
+   0–33 and special values at every position: where hand-written vector
+   loops and their tails usually break), and exhaustive proof for finite
+   domains. Also check
    the replay's native call count, which shows the kernel actually ran.
    Compare with a same-language attempt (`bfa:optimize`) when a simpler fix
    might do as well.
@@ -62,6 +69,8 @@ description: Move a measured numeric or byte-processing hot function into a veri
    * A kernel runs only on the architecture and OS it was verified on, and
      only on CPUs that have its `target.features`. Everywhere else the
      Python stays, and `bfa_native.status()` says `unsupported-cpu`.
-     Mention this when the kernel uses extensions beyond the baseline.
+     Mention this when the kernel uses extensions beyond the baseline (an
+     AVX2 kernel runs the original Python on CPUs without AVX2; `[native]
+     cpu = "baseline"` keeps ports on every CPU of the architecture).
    * `BFA_DISABLE=1` turns every port off.
    * `bfa_native.status()` shows the calls and fallbacks of each kernel.

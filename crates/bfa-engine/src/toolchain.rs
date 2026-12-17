@@ -208,6 +208,13 @@ impl Toolchain {
         Ok((need, what))
     }
 
+    /// True when kernels may use every one of `features` here: this CPU has
+    /// them and `[native] cpu` allows them.
+    pub fn may_use(&self, features: &[&str]) -> bool {
+        let allowed = allowed_features(&self.cpu, &self.arch).ok().flatten();
+        features.iter().all(|f| self.features.iter().any(|h| h == f) && allowed.as_ref().is_none_or(|a| a.iter().any(|x| x == f)))
+    }
+
     pub fn fingerprint(&self) -> String {
         format!("{}|{}|{}|{}|{}", self.cc_version, self.triple, self.cpu, self.cpu_model, self.features.join(","))
     }
@@ -265,5 +272,9 @@ mod tests {
         assert!(tc("native", &["avx"]).check_isa(avx2).unwrap_err().contains("this CPU lacks"));
         assert!(tc("x86-64-v2", &["avx", "avx2"]).check_isa(avx2).unwrap_err().contains("does not allow"));
         assert!(tc("baseline", &["avx", "avx2"]).check_isa(sse2).unwrap().0.is_empty());
+        assert!(tc("native", &["avx", "avx2"]).may_use(&["avx", "avx2"]));
+        assert!(tc("x86-64-v3", &["avx", "avx2"]).may_use(&["avx", "avx2"]));
+        assert!(!tc("x86-64-v2", &["avx", "avx2"]).may_use(&["avx", "avx2"]));
+        assert!(!tc("native", &["avx"]).may_use(&["avx", "avx2"]));
     }
 }
