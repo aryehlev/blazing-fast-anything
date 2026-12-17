@@ -60,14 +60,20 @@ LANE_I = [0, -1, 1, (1 << 63) - 1, -(1 << 63), 1 << 62]
 
 
 def host_has(feature):
-    try:
-        with open("/proc/cpuinfo") as fh:
-            for line in fh:
-                if line.startswith("flags"):
-                    return feature in line.split()
-    except OSError:
-        pass
-    return False
+    """Whether this CPU has `feature` (Linux /proc/cpuinfo spelling), asked the way a port's
+    runtime asks: /proc/cpuinfo on Linux, sysctl on macOS."""
+    return feature in _runtime()._machine()[2]
+
+
+def _runtime():
+    import importlib.util
+
+    if "bfa_port_runtime" not in sys.modules:
+        spec = importlib.util.spec_from_file_location("bfa_port_runtime", os.path.join(HERE, "..", "port", "__init__.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules["bfa_port_runtime"] = mod
+    return sys.modules["bfa_port_runtime"]
 
 
 AVX2 = bfa_asm.Target(ARCH, OS, "avx2") if ARCH == "x86_64" else None
@@ -648,6 +654,25 @@ def glue_guards():
 NAMES = [n for n, v in vars(samples).items() if callable(v) and getattr(v, "__module__", "") == "samples"]
 
 
+def runtime_cpu():
+    """A port's runtime reads this machine and both kinds of Mac the way BFA's engine does."""
+    rt = _runtime()
+    arch, osn, feats = rt._machine()
+    assert (arch, osn) == (ARCH, OS), (arch, osn)
+    if ARCH == "x86_64":
+        assert {"pni", "ssse3"} <= feats, feats
+    intel = ("FPU SSE SSE2 SSE3 PCLMULQDQ SSSE3 FMA CX16 SSE4.1 SSE4.2 MOVBE POPCNT AES AVX1.0 RDRAND F16C\n"
+             "RDWRFSGS BMI1 AVX2 BMI2 ERMS RDSEED ADX\nSYSCALL XD EM64T LAHF LZCNT PREFETCHW RDTSCP")
+    got = rt._darwin_features("x86_64", intel)
+    want = {"pni", "ssse3", "fma", "cx16", "sse4_1", "sse4_2", "movbe", "popcnt", "aes", "avx", "rdrand", "f16c",
+            "bmi1", "avx2", "bmi2", "rdseed", "adx", "lahf_lm", "abm", "3dnowprefetch", "pclmulqdq"}
+    assert got == want, got ^ want
+    m1 = ("hw.optional.arm.FEAT_DotProd: 1\nhw.optional.arm.FEAT_FP16: 1\nhw.optional.arm.FEAT_LSE: 1\n"
+          "hw.optional.arm.FEAT_SVE: 0\nhw.optional.armv8_crc32: 1\nhw.optional.floatingpoint: 1")
+    assert rt._darwin_features("aarch64", m1) == {"asimddp", "asimdhp", "fphp", "atomics", "crc32"}
+    return feats
+
+
 def main(argv):
     verbose = "-v" in argv
     cases = 3000
@@ -674,6 +699,13 @@ def main(argv):
     print(f"{len(names) - len(failed)}/{len(names)} lowered functions agree with Python")
     if AVX2 is not None:
         print(f"{len(vector)} have an AVX2 version: {', '.join(vector)}")
+    try:
+        rt, feats = _runtime(), runtime_cpu()
+        known = {f for f, _ in rt._DARWIN_X86 + rt._DARWIN_ARM} & feats
+        print(f"runtime CPU check: ok ({ARCH}/{OS}: {' '.join(sorted(known)) or 'baseline only'})")
+    except Exception as e:  # noqa: BLE001
+        failed.append("runtime CPU check")
+        print(f"FAIL runtime CPU check: {e!r}")
     if "--no-glue" not in argv:
         try:
             glue_guards()

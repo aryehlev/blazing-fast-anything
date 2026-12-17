@@ -110,6 +110,99 @@ fn isa_table(arch: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
+/// macOS reports the same extensions under other names, through `sysctl`:
+/// (cpuinfo name, macOS name). x86-64 names are words of
+/// `machdep.cpu.features`, `machdep.cpu.leaf7_features` and
+/// `machdep.cpu.extfeatures`; AArch64 names are keys under `hw.optional.`
+/// whose value is 1 (current `arm.FEAT_*` names, and the older ones).
+/// The runtime shipped in a port (`adapters/python/port/__init__.py`, which
+/// becomes `bfa_native/__init__.py`) holds the same tables.
+pub const DARWIN_X86: &[(&str, &str)] = &[
+    ("pni", "SSE3"),
+    ("ssse3", "SSSE3"),
+    ("sse4_1", "SSE4.1"),
+    ("sse4_2", "SSE4.2"),
+    ("popcnt", "POPCNT"),
+    ("cx16", "CX16"),
+    ("lahf_lm", "LAHF"),
+    ("movbe", "MOVBE"),
+    ("avx", "AVX1.0"),
+    ("avx2", "AVX2"),
+    ("fma", "FMA"),
+    ("f16c", "F16C"),
+    ("bmi1", "BMI1"),
+    ("bmi2", "BMI2"),
+    ("abm", "LZCNT"),
+    ("avx512f", "AVX512F"),
+    ("avx512dq", "AVX512DQ"),
+    ("avx512bw", "AVX512BW"),
+    ("avx512vl", "AVX512VL"),
+    ("avx512cd", "AVX512CD"),
+    ("avx512ifma", "AVX512IFMA"),
+    ("avx512vbmi", "AVX512VBMI"),
+    ("aes", "AES"),
+    ("pclmulqdq", "PCLMULQDQ"),
+    ("sha_ni", "SHA"),
+    ("adx", "ADX"),
+    ("rdrand", "RDRAND"),
+    ("rdseed", "RDSEED"),
+    ("3dnowprefetch", "PREFETCHW"),
+];
+pub const DARWIN_ARM: &[(&str, &str)] = &[
+    ("asimddp", "arm.FEAT_DotProd"),
+    ("asimdhp", "arm.FEAT_FP16"),
+    ("fphp", "arm.FEAT_FP16"),
+    ("i8mm", "arm.FEAT_I8MM"),
+    ("bf16", "arm.FEAT_BF16"),
+    ("asimdrdm", "arm.FEAT_RDM"),
+    ("crc32", "armv8_crc32"),
+    ("crc32", "arm.FEAT_CRC32"),
+    ("atomics", "arm.FEAT_LSE"),
+    ("atomics", "armv8_1_atomics"),
+    ("aes", "arm.FEAT_AES"),
+    ("pmull", "arm.FEAT_PMULL"),
+    ("sha1", "arm.FEAT_SHA1"),
+    ("sha2", "arm.FEAT_SHA256"),
+    ("lrcpc", "arm.FEAT_LRCPC"),
+    ("sha3", "arm.FEAT_SHA3"),
+    ("sha3", "armv8_2_sha3"),
+    ("sha512", "arm.FEAT_SHA512"),
+    ("sha512", "armv8_2_sha512"),
+    ("jscvt", "arm.FEAT_JSCVT"),
+    ("fcma", "arm.FEAT_FCMA"),
+    ("fcma", "armv8_3_compnum"),
+    ("frint", "arm.FEAT_FRINTTS"),
+    ("sve", "arm.FEAT_SVE"),
+    ("sve2", "arm.FEAT_SVE2"),
+];
+
+/// The extensions (cpuinfo names) in macOS `sysctl` output: for x86-64,
+/// `sysctl -n machdep.cpu.features machdep.cpu.leaf7_features
+/// machdep.cpu.extfeatures`; for AArch64, `sysctl hw.optional`.
+pub fn darwin_features(arch: &str, sysctl: &str) -> Vec<String> {
+    let mut out: Vec<String> = if arch == "x86_64" {
+        let words: Vec<String> = sysctl.split_whitespace().map(str::to_ascii_uppercase).collect();
+        DARWIN_X86.iter().filter(|(_, d)| words.iter().any(|w| w == d)).map(|(f, _)| f.to_string()).collect()
+    } else {
+        let on: Vec<&str> = sysctl
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(_, v)| v.trim() == "1")
+            .filter_map(|(k, _)| k.trim().strip_prefix("hw.optional."))
+            .collect();
+        DARWIN_ARM.iter().filter(|(_, d)| on.contains(d)).map(|(f, _)| f.to_string()).collect()
+    };
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The instruction-set extensions of this CPU that BFA knows (cpuinfo names),
+/// read from /proc/cpuinfo on Linux and from sysctl on macOS.
+pub fn host_features() -> Vec<String> {
+    cpu_info().1
+}
+
 fn cpu_info() -> (String, Vec<String>) {
     let text = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let mut model = String::new();
@@ -128,6 +221,19 @@ fn cpu_info() -> (String, Vec<String>) {
     }
     if model.is_empty() {
         model = proc::capture("sysctl", &["-n", "machdep.cpu.brand_string"]).unwrap_or_else(|| "unknown".into());
+    }
+    if text.is_empty() && std::env::consts::OS == "macos" {
+        let arch = std::env::consts::ARCH;
+        // one sysctl per name: a Mac without one of them must still report the rest
+        let out: Vec<String> = if arch == "x86_64" {
+            ["machdep.cpu.features", "machdep.cpu.leaf7_features", "machdep.cpu.extfeatures"]
+                .iter()
+                .filter_map(|k| proc::capture("sysctl", &["-n", k]))
+                .collect()
+        } else {
+            proc::capture("sysctl", &["hw.optional"]).into_iter().collect()
+        };
+        return (model, darwin_features(arch, &out.join("\n")));
     }
     let wanted: Vec<&str> = isa_table(std::env::consts::ARCH).iter().map(|(_, f)| *f).collect();
     let mut feats: Vec<String> = flags.into_iter().filter(|f| wanted.contains(&f.as_str())).collect();
@@ -250,6 +356,30 @@ mod tests {
         assert!(v3.contains(&"sse4_2".to_string()) && v3.contains(&"avx2".to_string()) && !v3.contains(&"avx512f".to_string()));
         assert!(allowed_features("x86-64-v3", "aarch64").is_err());
         assert!(allowed_features("skylake", "x86_64").is_err());
+    }
+
+    #[test]
+    fn macos_features_read_from_sysctl() {
+        let intel = "FPU VME DE PSE TSC MSR PAE MCE CX8 APIC SEP MTRR PGE MCA CMOV PAT PSE36 CLFSH DS ACPI MMX FXSR SSE SSE2 SS HTT TM PBE SSE3 PCLMULQDQ DTES64 MON DSCPL VMX EST TM2 SSSE3 FMA CX16 TPR PDCM SSE4.1 SSE4.2 x2APIC MOVBE POPCNT AES PCID XSAVE OSXSAVE TSCTMR AVX1.0 RDRAND F16C\nRDWRFSGS TSC_THREAD_OFFSET BMI1 AVX2 SMEP BMI2 ERMS INVPCID FPU_CSDS RDSEED ADX SMAP CLFSOPT IPT MDCLEAR IBRS STIBP L1DF SSBD\nSYSCALL XD 1GBPAGE EM64T LAHF LZCNT PREFETCHW RDTSCP TSCI";
+        let f = darwin_features("x86_64", intel);
+        for want in ["avx", "avx2", "fma", "bmi1", "bmi2", "abm", "sse4_2", "pni", "cx16", "lahf_lm", "movbe", "f16c", "popcnt", "ssse3", "sse4_1"] {
+            assert!(f.contains(&want.to_string()), "{want} missing from {f:?}");
+        }
+        assert!(!f.iter().any(|x| x.starts_with("avx512")), "{f:?}");
+        // x86-64-v3 is complete, so a v3 policy allows AVX2 kernels on this Mac
+        assert!(X86_V2.iter().chain(X86_V3).all(|x| f.contains(&x.to_string())), "{f:?}");
+        let m1 = "hw.optional.arm.FEAT_DotProd: 1\nhw.optional.arm.FEAT_FP16: 1\nhw.optional.arm.FEAT_LSE: 1\nhw.optional.arm.FEAT_SVE: 0\nhw.optional.armv8_crc32: 1\nhw.optional.arm.FEAT_SHA3: 1\nhw.optional.floatingpoint: 1\nhw.optional.arm.FEAT_I8MM: 0";
+        assert_eq!(darwin_features("aarch64", m1), ["asimddp", "asimdhp", "atomics", "crc32", "fphp", "sha3"]);
+        assert!(darwin_features("aarch64", "").is_empty());
+    }
+
+    /// The runtime in a port checks the CPU with the same names.
+    #[test]
+    fn runtime_uses_the_same_macos_names() {
+        let rt = include_str!("../../../adapters/python/port/__init__.py");
+        for (f, d) in DARWIN_X86.iter().chain(DARWIN_ARM) {
+            assert!(rt.contains(&format!("(\"{f}\", \"{d}\")")), "adapters/python/port/__init__.py lacks ({f:?}, {d:?})");
+        }
     }
 
     #[test]

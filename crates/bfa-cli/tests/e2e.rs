@@ -160,7 +160,7 @@ fn native_port_is_verified_applied_and_undone() {
     // The search edits the lowered kernel at the assembly level too.
     assert!(err.contains("+asm:") && err.contains("assembly edits:"), "no assembly-level search in the log:\n{err}");
     // Where kernels may use AVX2, its four-lane lowering is a candidate too.
-    let avx2 = std::env::consts::ARCH == "x86_64" && std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|c| c.split_whitespace().any(|f| f == "avx2"));
+    let avx2 = std::env::consts::ARCH == "x86_64" && bfa_engine::toolchain::host_features().iter().any(|f| f == "avx2");
     if avx2 {
         assert!(err.contains("lowering:avx2"), "no AVX2 lowering in the search:\n{err}");
     }
@@ -319,7 +319,7 @@ fn out_of_bounds_kernel_is_rejected_and_cannot_be_applied() {
     if !prerequisites() {
         return;
     }
-    let avx = std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|c| c.split_whitespace().any(|f| f == "avx"));
+    let avx = bfa_engine::toolchain::host_features().iter().any(|f| f == "avx");
     if (std::env::consts::ARCH, std::env::consts::OS) != ("x86_64", "linux") || !avx {
         eprintln!("skipped: the hand-written kernel is x86-64 Linux assembly with AVX");
         return;

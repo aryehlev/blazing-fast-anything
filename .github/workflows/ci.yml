@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86-64, os: ubuntu-latest }
+          - { name: Linux AArch64, os: ubuntu-24.04-arm }
+          - { name: macOS Apple Silicon, os: macos-latest }
+          - { name: macOS Intel, os: macos-15-intel }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - name: Machine
+        run: |
+          uname -a
+          python3 --version
+          (clang --version || cc --version) | head -1
+          if [ "$(uname)" = Darwin ]; then
+            sysctl -n machdep.cpu.brand_string
+            sysctl -n machdep.cpu.features machdep.cpu.leaf7_features 2>/dev/null || sysctl hw.optional | grep ': 1'
+          else
+            grep -m1 -E '^(flags|Features)' /proc/cpuinfo
+          fi
+      - name: Format and lints
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --release --workspace --all-targets -- -D warnings
+      - name: Rust tests (engine, gates, end to end)
+        run: cargo test --release --workspace
+      - name: Lowering and glue against Python
+        run: python3 adapters/python/tests/test_lowering.py --cases 500 --no-qemu
+      - name: Port the example on this machine and run it
+        shell: bash
+        run: |
+          set -euo pipefail
+          bfa="$PWD/target/release/bfa"
+          work="$RUNNER_TEMP/demo"
+          cp -R examples/python-kernels "$work"
+          export BFA_HOME="$RUNNER_TEMP/bfa-home"
+          cd "$work"
+          "$bfa" scan
+          "$bfa" go --port
+          "$bfa" apply --attempt a1
+          python3 bfa_native/build.py
+          python3 -m unittest -q
+          python3 - <<'PY'
+          import json, kernels, bfa_native
+          st = bfa_native.status()
+          print(json.dumps(st, indent=1))
+          assert st and all(v["state"] == "native" for v in st.values()), "a kernel did not load"
+          PY
+          diff <(python3 workload.py) <(BFA_DISABLE=1 python3 workload.py)
+          time python3 workload.py
+          time BFA_DISABLE=1 python3 workload.py

@@ -31,27 +31,54 @@ _bound = {}
 
 _ARCH = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
 _OS = {"linux": "linux", "darwin": "macos"}
-# macOS reports CPU features through sysctl, under other names.
-_DARWIN_ARM = {"asimddp": "FEAT_DotProd", "asimdhp": "FEAT_FP16", "fphp": "FEAT_FP16", "i8mm": "FEAT_I8MM",
-               "bf16": "FEAT_BF16", "asimdrdm": "FEAT_RDM", "crc32": "FEAT_CRC32", "atomics": "FEAT_LSE",
-               "aes": "FEAT_AES", "sha2": "FEAT_SHA256", "sha3": "FEAT_SHA3", "sha512": "FEAT_SHA512",
-               "jscvt": "FEAT_JSCVT", "fcma": "FEAT_FCMA", "frint": "FEAT_FRINTTS"}
-_DARWIN_X86 = {"pni": "SSE3", "ssse3": "SSSE3", "sse4_1": "SSE4.1", "sse4_2": "SSE4.2", "popcnt": "POPCNT",
-               "avx": "AVX1.0", "avx2": "AVX2", "fma": "FMA", "f16c": "F16C", "bmi1": "BMI1", "bmi2": "BMI2",
-               "abm": "LZCNT", "movbe": "MOVBE", "avx512f": "AVX512F", "avx512dq": "AVX512DQ",
-               "avx512bw": "AVX512BW", "avx512vl": "AVX512VL", "avx512cd": "AVX512CD", "avx512ifma": "AVX512IFMA",
-               "avx512vbmi": "AVX512VBMI", "aes": "AES", "pclmulqdq": "PCLMULQDQ", "sha_ni": "SHA", "adx": "ADX",
-               "3dnowprefetch": "PREFETCHW"}
+# macOS reports CPU features through sysctl, under other names: (cpuinfo name, macOS name).
+# x86-64 names are words of machdep.cpu.{features,leaf7_features,extfeatures}; AArch64 names
+# are hw.optional.<name> keys set to 1. BFA's engine (toolchain.rs) uses the same tables.
+_DARWIN_X86 = (
+    ("pni", "SSE3"), ("ssse3", "SSSE3"), ("sse4_1", "SSE4.1"), ("sse4_2", "SSE4.2"),
+    ("popcnt", "POPCNT"), ("cx16", "CX16"), ("lahf_lm", "LAHF"), ("movbe", "MOVBE"), ("avx", "AVX1.0"),
+    ("avx2", "AVX2"), ("fma", "FMA"), ("f16c", "F16C"), ("bmi1", "BMI1"), ("bmi2", "BMI2"),
+    ("abm", "LZCNT"), ("avx512f", "AVX512F"), ("avx512dq", "AVX512DQ"), ("avx512bw", "AVX512BW"),
+    ("avx512vl", "AVX512VL"), ("avx512cd", "AVX512CD"), ("avx512ifma", "AVX512IFMA"),
+    ("avx512vbmi", "AVX512VBMI"), ("aes", "AES"), ("pclmulqdq", "PCLMULQDQ"), ("sha_ni", "SHA"),
+    ("adx", "ADX"), ("rdrand", "RDRAND"), ("rdseed", "RDSEED"), ("3dnowprefetch", "PREFETCHW")
+)
+_DARWIN_ARM = (
+    ("asimddp", "arm.FEAT_DotProd"), ("asimdhp", "arm.FEAT_FP16"), ("fphp", "arm.FEAT_FP16"),
+    ("i8mm", "arm.FEAT_I8MM"), ("bf16", "arm.FEAT_BF16"), ("asimdrdm", "arm.FEAT_RDM"),
+    ("crc32", "armv8_crc32"), ("crc32", "arm.FEAT_CRC32"), ("atomics", "arm.FEAT_LSE"),
+    ("atomics", "armv8_1_atomics"), ("aes", "arm.FEAT_AES"), ("pmull", "arm.FEAT_PMULL"),
+    ("sha1", "arm.FEAT_SHA1"), ("sha2", "arm.FEAT_SHA256"), ("lrcpc", "arm.FEAT_LRCPC"),
+    ("sha3", "arm.FEAT_SHA3"), ("sha3", "armv8_2_sha3"), ("sha512", "arm.FEAT_SHA512"),
+    ("sha512", "armv8_2_sha512"), ("jscvt", "arm.FEAT_JSCVT"), ("fcma", "arm.FEAT_FCMA"),
+    ("fcma", "armv8_3_compnum"), ("frint", "arm.FEAT_FRINTTS"), ("sve", "arm.FEAT_SVE"),
+    ("sve2", "arm.FEAT_SVE2")
+)
 _machine_cache = []
 
 
-def _sysctl(name):
+def _sysctl(*args):
     import subprocess  # macOS only; kept out of every import of this module
 
     try:
-        return subprocess.run(["sysctl", "-n", name], capture_output=True, text=True, timeout=5).stdout.strip()
+        return subprocess.run(["sysctl", *args], capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return ""
+
+
+def _darwin_features(arch, out):
+    """The extensions (cpuinfo names) in macOS sysctl output: for x86-64, `sysctl -n
+    machdep.cpu.features machdep.cpu.leaf7_features machdep.cpu.extfeatures`; for AArch64,
+    `sysctl hw.optional`."""
+    if arch == "x86_64":
+        words = set(out.upper().split())
+        return {f for f, key in _DARWIN_X86 if key in words}
+    on = set()
+    for line in out.splitlines():
+        key, _, value = line.partition(":")
+        if value.strip() == "1" and key.strip().startswith("hw.optional."):
+            on.add(key.strip()[len("hw.optional."):])
+    return {f for f, key in _DARWIN_ARM if key in on}
 
 
 def _machine():
@@ -69,12 +96,11 @@ def _machine():
                     feats.update(value.split())
                     break
     except OSError:
-        if osname == "macos" and arch == "aarch64":
-            feats = {f for f, key in _DARWIN_ARM.items() if _sysctl("hw.optional.arm." + key) == "1"}
+        if osname == "macos" and arch == "x86_64":
+            feats = _darwin_features(arch, _sysctl("-n", "machdep.cpu.features", "machdep.cpu.leaf7_features",
+                                                   "machdep.cpu.extfeatures"))
         elif osname == "macos":
-            have = set(" ".join(_sysctl(k) for k in ("machdep.cpu.features", "machdep.cpu.leaf7_features",
-                                                     "machdep.cpu.extfeatures")).split())
-            feats = {f for f, key in _DARWIN_X86.items() if key in have}
+            feats = _darwin_features(arch, _sysctl("hw.optional"))
     _machine_cache.append((arch, osname, feats))
     return _machine_cache[0]
 
