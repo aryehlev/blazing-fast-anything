@@ -23,8 +23,8 @@ jobs:
           - { name: macOS Apple Silicon, os: macos-latest }
           - { name: macOS Intel, os: macos-15-intel }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Rust
@@ -42,6 +42,38 @@ jobs:
           else
             grep -m1 -E '^(flags|Features)' /proc/cpuinfo
           fi
+      - name: Memory of a port (diagnostic)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release
+          bfa="$PWD/target/release/bfa"
+          probe="$PWD/.github/scripts/peak_rss.py"
+          work="$RUNNER_TEMP/diag"
+          cp -R examples/python-kernels "$work"
+          export BFA_HOME="$RUNNER_TEMP/diag-home"
+          cd "$work"
+          sed -i '' 's/max_memory_growth = "15%"/max_memory_growth = "500%"/' bfa.toml
+          "$bfa" scan >/dev/null
+          "$bfa" go --port 2>&1 | tail -3
+          "$bfa" apply --attempt a1 >/dev/null
+          python3 bfa_native/build.py
+          ls -la bfa_native/_build
+          python3 "$probe" \
+            "python=pass" \
+            "runtime imports=import json, importlib.machinery, importlib.util, os, sys" \
+            "subprocess=import subprocess" \
+            "subprocess+sysctl=import subprocess; subprocess.run(['sysctl', 'hw.optional'], capture_output=True)" \
+            "ctypes=import ctypes; ctypes.CDLL(None)" \
+            "kernels, BFA_DISABLE=DISABLE import kernels" \
+            "kernels=import kernels" \
+            "bfa_native only=import bfa_native" \
+            "bfa_native + machine=import bfa_native; bfa_native._machine()" \
+            "workload, BFA_DISABLE=DISABLE workload.py" \
+            "workload=workload.py"
+          python3 -X importtime -c "import kernels" 2>&1 | sort -t'|' -k2 -n | tail -15
       - name: Format and lints
         if: runner.os == 'Linux' && runner.arch == 'X64'
         run: |
