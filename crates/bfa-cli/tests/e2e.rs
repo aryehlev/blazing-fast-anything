@@ -203,6 +203,9 @@ fn native_port_is_verified_applied_and_undone() {
     let status = p.python(&["-c", "import kernels, bfa_native, json; print(json.dumps(bfa_native.status()))"]);
     let status: J = serde_json::from_str(status.trim()).unwrap();
     assert_eq!(status["kernels.close_pairs"]["state"], "native", "{status}");
+    // Importing a port parses no JSON, starts no process and loads no FFI.
+    let heavy = p.python(&["-c", "import sys, kernels; print([m for m in ('json', 're', 'subprocess', 'ctypes', 'importlib.util') if m in sys.modules])"]);
+    assert_eq!(heavy.trim(), "[]", "the port runtime imported more than it needs");
     let manifest: J = serde_json::from_str(&std::fs::read_to_string(p.dir.join("bfa_native/kernels.json")).unwrap()).unwrap();
     let k = &manifest["kernels"][0];
     assert_eq!(k["source"], "kernel.s", "{k}");
@@ -217,7 +220,7 @@ fn native_port_is_verified_applied_and_undone() {
     assert_eq!(manifest["version"], 2, "{manifest}");
     // A CPU without a required extension keeps the original Python.
     let check = format!(
-        "import bfa_native, json; t = json.loads({:?}); print(json.dumps([bfa_native._missing(t), bfa_native._missing(dict(t, features=t['features'] + ['bfa_no_such_isa'])), bfa_native._missing(dict(t, arch='riscv64'))]))",
+        "import kernels, bfa_native, json; t = json.loads({:?}); print(json.dumps([bfa_native._missing(t), bfa_native._missing(dict(t, features=t['features'] + ['bfa_no_such_isa'])), bfa_native._missing(dict(t, arch='riscv64'))]))",
         k["target"].to_string()
     );
     let missing: J = serde_json::from_str(p.python(&["-c", &check]).trim()).unwrap();

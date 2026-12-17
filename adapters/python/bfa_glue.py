@@ -22,6 +22,10 @@ stays) if they differ, e.g. on a free-threaded or ref-tracing build.
 
 Mutable sequences are copied in and written back only on BFA_OK, so fallback
 is transactional.
+
+On macOS the module also has `sysctl(name: bytes) -> bytes | None`, the raw
+value of sysctlbyname(3): the port runtime reads the CPU's extensions with it,
+without starting a process or importing a module.
 """
 
 import math
@@ -31,7 +35,8 @@ import bfa_asm as A
 from bfa_asm import F, I
 
 INT64_MIN, INT64_MAX = -(1 << 63), (1 << 63) - 1
-METH_NOARGS, METH_FASTCALL, METH_KEYWORDS = 0x4, 0x80, 0x2
+METH_NOARGS, METH_O, METH_FASTCALL, METH_KEYWORDS = 0x4, 0x8, 0x80, 0x2
+SYSCTL_BUF = 4096
 PY_EQ = 2
 STACK_ELEMS = 64
 IMMORTAL = 0xFFFFFFFF  # immortal in 3.12+, a count that never reaches 0 before
@@ -66,6 +71,9 @@ class Glue:
         m.zeros("consts", 8 * max(1, len(self.consts)))
         m.zeros("calls", 8)
         m.zeros("fallbacks", 8)
+        if target.os == "macos":
+            m.zeros("sysctl_buf", SYSCTL_BUF)
+            m.zeros("sysctl_len", 8)
 
     # -- helpers on the current function
     def ext_obj(self, name):
@@ -450,6 +458,24 @@ class Glue:
         f.place(fail)
         f.ret(f.li(0))
 
+    def gen_sysctl(self):
+        """`sysctl(name)`: sysctlbyname's value as bytes, or None if there is no such name."""
+        f = self.f = self.m.func("bfa_glue_sysctl", [I, I], ret=I)
+        _self, name = f.params
+        bad, absent = f.label(), f.label()
+        self.exact_type(name, self.ext_obj("PyBytes_Type"), bad)
+        s = f.call("PyBytes_AsString", [name], ret=I)
+        f.bri("eq", s, 0, bad)
+        n = self.data("sysctl_len")
+        f.store("i64", n, f.li(SYSCTL_BUF))
+        r = self.int32(f.call("sysctlbyname", [s, self.data("sysctl_buf"), n, f.li(0), f.li(0)], ret=I))
+        f.bri("ne", r, 0, absent)
+        f.ret(f.call("PyBytes_FromStringAndSize", [self.data("sysctl_buf"), f.load("i64", n)], ret=I))
+        f.place(absent)
+        f.ret(self.none())
+        f.place(bad)
+        self.raise_("PyExc_TypeError", "sysctl(name): expected bytes")
+
     def gen_init(self):
         f = self.f = self.m.func("PyInit_" + self.ext, [], ret=I, exported=True)
         bad, fail = f.label(), f.label()
@@ -499,9 +525,12 @@ class Glue:
         m = self.m
         doc = f"Native BFA kernel for {self.c['function']} (falls back to the original)."
         methods = []
-        for name, func, flags, d in (("call", "bfa_glue_call", METH_FASTCALL | METH_KEYWORDS, doc),
-                                     ("bind", "bfa_glue_bind", METH_FASTCALL, "bind(original, module_globals)"),
-                                     ("stats", "bfa_glue_stats", METH_NOARGS, "(calls, fallbacks)")):
+        table = [("call", "bfa_glue_call", METH_FASTCALL | METH_KEYWORDS, doc),
+                 ("bind", "bfa_glue_bind", METH_FASTCALL, "bind(original, module_globals)"),
+                 ("stats", "bfa_glue_stats", METH_NOARGS, "(calls, fallbacks)")]
+        if self.t.os == "macos":
+            table.append(("sysctl", "bfa_glue_sysctl", METH_O, "sysctl(name: bytes) -> bytes | None"))
+        for name, func, flags, d in table:
             methods += [("addr", ("data", m.cstring(name))), ("addr", ("func", func)), ("long", flags),
                         ("long", 0), ("addr", ("data", m.cstring(d)))]
         methods.append(("space", 32))
@@ -518,6 +547,8 @@ def generate(contract, ext_name, target):
     g.gen_call()
     g.gen_bind()
     g.gen_stats()
+    if target.os == "macos":
+        g.gen_sysctl()
     g.gen_init()
     g.gen_tables()
     for fn in g.m.funcs:

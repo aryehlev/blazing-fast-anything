@@ -30,6 +30,8 @@ pub const DIR: &str = "bfa_native";
 pub const HOOK_BEGIN: &str = "# --- bfa:native";
 /// Manifest version 2: kernels and glue are both assembly.
 pub const VERSION: u32 = 2;
+/// Files of `bfa_native/` that come from the adapter, unchanged.
+const RUNTIME_FILES: [&str; 2] = ["__init__.py", "build.py"];
 /// Files an earlier port layout had and this one must not.
 const NOT_PORT_FILES: [&str; 4] = ["kernel.c", "kernel.ll", "glue.c", "bfa_kernel.h"];
 
@@ -135,7 +137,7 @@ pub fn write(ws: &Path, lab: &mut Lab, kernels: &[(Contract, Candidate)]) -> Res
     let hook = files["hook"].as_str().ok_or_else(|| anyhow!("adapter has no port hook"))?.to_string();
     let dir = ws.join(DIR);
     std::fs::create_dir_all(&dir)?;
-    for name in ["__init__.py", "build.py"] {
+    for name in RUNTIME_FILES {
         let text = files["files"][name].as_str().ok_or_else(|| anyhow!("adapter port file {name} missing"))?;
         std::fs::write(dir.join(name), text)?;
     }
@@ -218,6 +220,20 @@ pub fn audit(trial: &Path, lab: &mut Lab) -> Result<(Vec<Check>, Vec<Audited>)> 
     }
     let mut checks = vec![];
     let mut out = vec![];
+    // The runtime decides which CPUs run a kernel: it must be BFA's.
+    let files = lab.call_raw("port_files", serde_json::json!({}), 60)?;
+    let mut problems = vec![];
+    for name in RUNTIME_FILES {
+        let want = files["files"][name].as_str().unwrap_or_default();
+        if std::fs::read_to_string(trial.join(DIR).join(name)).unwrap_or_default() != want {
+            problems.push(format!("{name} differs from the runtime BFA generates"));
+        }
+    }
+    checks.push(if problems.is_empty() {
+        Check::pass("port runtime", format!("{} are what BFA generates", RUNTIME_FILES.join(" and ")))
+    } else {
+        Check::fail("port runtime", problems.join("; "))
+    });
     for k in &m.kernels {
         let name = format!("kernel {} generated files", k.function);
         let mut problems = vec![];

@@ -60,9 +60,18 @@ LANE_I = [0, -1, 1, (1 << 63) - 1, -(1 << 63), 1 << 62]
 
 
 def host_has(feature):
-    """Whether this CPU has `feature` (Linux /proc/cpuinfo spelling), asked the way a port's
-    runtime asks: /proc/cpuinfo on Linux, sysctl on macOS."""
-    return feature in _runtime()._machine()[2]
+    """Whether this CPU has `feature` (Linux /proc/cpuinfo spelling): /proc/cpuinfo on
+    Linux, the `sysctl` command on macOS (the runtime's own way is tested in runtime_cpu)."""
+    return feature in sysctl_features() if OS == "macos" else feature in _runtime()._features()
+
+
+def sysctl_features():
+    if ARCH == "x86_64":
+        names = ["machdep.cpu.features", "machdep.cpu.leaf7_features", "machdep.cpu.extfeatures"]
+        out = " ".join(subprocess.run(["sysctl", "-n", n], capture_output=True, text=True).stdout for n in names)
+    else:
+        out = subprocess.run(["sysctl", "hw.optional"], capture_output=True, text=True).stdout
+    return _runtime()._darwin_features(ARCH, out)
 
 
 def _runtime():
@@ -655,12 +664,9 @@ NAMES = [n for n, v in vars(samples).items() if callable(v) and getattr(v, "__mo
 
 
 def runtime_cpu():
-    """A port's runtime reads this machine and both kinds of Mac the way BFA's engine does."""
+    """A port's runtime reads this machine, and both kinds of Mac, the way BFA's engine does."""
     rt = _runtime()
-    arch, osn, feats = rt._machine()
-    assert (arch, osn) == (ARCH, OS), (arch, osn)
-    if ARCH == "x86_64":
-        assert {"pni", "ssse3"} <= feats, feats
+    assert rt._machine() == (ARCH, OS), rt._machine()
     intel = ("FPU SSE SSE2 SSE3 PCLMULQDQ SSSE3 FMA CX16 SSE4.1 SSE4.2 MOVBE POPCNT AES AVX1.0 RDRAND F16C\n"
              "RDWRFSGS BMI1 AVX2 BMI2 ERMS RDSEED ADX\nSYSCALL XD EM64T LAHF LZCNT PREFETCHW RDTSCP")
     got = rt._darwin_features("x86_64", intel)
@@ -670,6 +676,26 @@ def runtime_cpu():
     m1 = ("hw.optional.arm.FEAT_DotProd: 1\nhw.optional.arm.FEAT_FP16: 1\nhw.optional.arm.FEAT_LSE: 1\n"
           "hw.optional.arm.FEAT_SVE: 0\nhw.optional.armv8_crc32: 1\nhw.optional.floatingpoint: 1")
     assert rt._darwin_features("aarch64", m1) == {"asimddp", "asimdhp", "fphp", "atomics", "crc32"}
+    # This machine, read through a real glue module the way a port reads it.
+    with tempfile.TemporaryDirectory() as tmp:
+        ext = built("sum_squares", tmp, bind=False)
+        rt._cache.clear()
+        feats = rt._features(ext)
+        if OS == "macos":
+            ncpu = ext.sysctl(b"hw.ncpu")
+            assert int.from_bytes(ncpu, "little") == os.cpu_count(), ncpu
+            assert ext.sysctl(b"bfa.no.such.name") is None
+            try:
+                ext.sysctl("hw.ncpu")
+                raise AssertionError("sysctl took a str")
+            except TypeError:
+                pass
+            assert feats == sysctl_features(), feats ^ sysctl_features()
+            assert ARCH != "aarch64" or {"asimddp", "atomics", "crc32"} <= feats, feats  # every Apple core has these
+        else:
+            assert not hasattr(ext, "sysctl")
+        if ARCH == "x86_64":
+            assert {"pni", "ssse3"} <= feats, feats
     return feats
 
 
