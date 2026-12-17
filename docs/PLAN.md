@@ -166,9 +166,9 @@ generation is now the only route:
   reference counts. End-to-end tests show a port verified at V4 with no C
   in it, and a hand-written kernel that clobbers `rbx` rejected by the guard
   harness.
-* **Not verified on hardware:** AArch64 and macOS output is assembled in the
-  tests, and the AArch64 Linux kernels (not the glue) run under qemu-user
-  where it is installed, but no run on those machines has been done.
+* **Not verified on hardware** at the time: AArch64 and macOS output was
+  assembled in the tests, and the AArch64 Linux kernels (not the glue) ran
+  under qemu-user. Phase 1f runs everything on those machines.
 
 ### Phase 1e — AVX2 as a measured option, and a lanes gate (done)
 
@@ -205,6 +205,37 @@ generation is now the only route:
   `<` made true on NaN, is rejected, and the unmodified AVX2 port is
   verified at V4. In both of those, the random differential cases caught
   the bug before the lanes gate ran.
+
+### Phase 1f — macOS, and every platform in CI (done)
+
+* **The CPU on macOS.** There is no `/proc/cpuinfo` there, so the lab saw no
+  extensions and never tried AVX2. The engine now reads sysctl:
+  `machdep.cpu.features`, `leaf7_features` and `extfeatures` on Intel Macs,
+  and `hw.optional.*` on Apple Silicon (current `arm.FEAT_*` names and the
+  older ones). It maps them to cpuinfo names with one table, which the port
+  runtime shares, and a test checks that the two agree.
+* **A lean runtime.** The first macOS run showed verification rejecting the
+  port: the workload's peak memory grew 22–27%. Measured on the Macs, the
+  cause was the runtime's imports (`json` with `re` and `enum`,
+  `importlib.util`, and `subprocess` to run sysctl), about 3–4 MB in a 14 MB
+  process (about 1% on Linux). Now the runtime imports only
+  `importlib.machinery`. It reads the manifest from `_build/_kernels.py`,
+  written by `build.py` with the exact `kernels.json` it came from and used
+  only while that file is unchanged. It asks for the CPU only when a kernel
+  needs extensions. On macOS it asks through the glue's own `sysctl(name)`,
+  which calls `sysctlbyname` from assembly. The ported workload's peak
+  memory is now within 0.5% of the same workload with ports disabled, on
+  both Macs.
+* **The runtime is audited.** Verification rejects a port whose
+  `__init__.py` or `build.py` differs from the runtime BFA generates. The
+  runtime decides which CPUs run a kernel, so it is part of what is
+  verified.
+* **CI** (`.github/workflows/ci.yml`) runs the Rust tests (gates, guard
+  harness, end to end), the lowering and glue tests with 500 cases a
+  function, and a port of the example that is built, imported and run with
+  identical output, on Linux x86-64, Linux AArch64, macOS on Apple Silicon
+  and macOS on Intel. The AArch64 glue, the Mach-O output, the macOS guard
+  harness and the macOS CPU check now all run on real hardware.
 
 ### Phase 2 — breadth and stronger evidence
 * More same-language recipes, each with a precondition check like

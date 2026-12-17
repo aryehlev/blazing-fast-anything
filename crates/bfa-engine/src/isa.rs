@@ -1034,7 +1034,13 @@ long double ld(long double a, long double b){return a*b+a;}
                 .ok()?;
             out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
         };
-        if compile(&["-O2"]).is_none() {
+        // Explicit triples: the scan reads assembly text, and Apple clang's
+        // default x86-64 target (a macOS CPU) already has SSSE3 and SSE4.1.
+        const X86: &str = "--target=x86_64-linux-gnu";
+        const ARM: &str = "--target=aarch64-linux-gnu";
+        let x86 = std::env::consts::ARCH == "x86_64" && compile(&[X86, "-O2"]).is_some();
+        let arm_ok = compile(&[ARM, "-O2"]).is_some();
+        if !x86 && !arm_ok {
             return; // no clang here
         }
         let macros = |flags: &[&str]| -> BTreeSet<String> {
@@ -1045,37 +1051,32 @@ long double ld(long double a, long double b){return a*b+a;}
             let (on, off) = (macros(flags), macros(&flags[..1]));
             table.iter().filter(|(m, _)| on.contains(*m) && !off.contains(*m)).map(|(_, f)| f.to_string()).collect()
         };
-        let x86 = std::env::consts::ARCH == "x86_64";
-        let arm_ok = compile(&["--target=aarch64-linux-gnu", "-O2"]).is_some();
         let mut cases: Vec<(&str, Vec<&str>, Vec<&str>)> = vec![];
         if x86 {
             cases.extend([
-                ("x86_64", vec!["-O2"], vec![]),
-                ("x86_64", vec!["-O3"], vec![]),
-                ("x86_64", vec!["-O3", "-march=x86-64-v2"], vec!["popcnt", "sse4_1"]),
-                ("x86_64", vec!["-O3", "-march=x86-64-v3"], vec!["avx2", "bmi1", "bmi2", "abm"]),
-                ("x86_64", vec!["-O3", "-mavx2", "-mfma", "-ffp-contract=fast"], vec!["avx2", "fma"]),
-                ("x86_64", vec!["-O3", "-march=x86-64-v4"], vec![]),
-                ("x86_64", vec!["-O3", "-march=native"], vec![]),
+                ("x86_64", vec![X86, "-O2"], vec![]),
+                ("x86_64", vec![X86, "-O3"], vec![]),
+                ("x86_64", vec![X86, "-O3", "-march=x86-64-v2"], vec!["popcnt", "sse4_1"]),
+                ("x86_64", vec![X86, "-O3", "-march=x86-64-v3"], vec!["avx2", "bmi1", "bmi2", "abm"]),
+                ("x86_64", vec![X86, "-O3", "-mavx2", "-mfma", "-ffp-contract=fast"], vec!["avx2", "fma"]),
+                ("x86_64", vec![X86, "-O3", "-march=x86-64-v4"], vec![]),
+                ("x86_64", vec![X86, "-O3", "-march=native"], vec![]),
             ]);
         }
         if arm_ok {
             cases.extend([
-                ("aarch64", vec!["--target=aarch64-linux-gnu", "-O2"], vec![]),
-                ("aarch64", vec!["--target=aarch64-linux-gnu", "-O3"], vec![]),
-                ("aarch64", vec!["--target=aarch64-linux-gnu", "-O3", "-march=armv8.1-a"], vec!["atomics"]),
-                ("aarch64", vec!["--target=aarch64-linux-gnu", "-O3", "-march=armv8.2-a+fp16+dotprod"], vec!["atomics", "asimdhp", "fphp"]),
-                ("aarch64", vec!["--target=aarch64-linux-gnu", "-O3", "-march=armv8-a+sve"], vec![]),
+                ("aarch64", vec![ARM, "-O2"], vec![]),
+                ("aarch64", vec![ARM, "-O3"], vec![]),
+                ("aarch64", vec![ARM, "-O3", "-march=armv8.1-a"], vec!["atomics"]),
+                ("aarch64", vec![ARM, "-O3", "-march=armv8.2-a+fp16+dotprod"], vec!["atomics", "asimdhp", "fphp"]),
+                ("aarch64", vec![ARM, "-O3", "-march=armv8-a+sve"], vec![]),
             ]);
         }
         for (arch, flags, expect) in cases {
             let asm = compile(&flags).unwrap_or_else(|| panic!("clang {flags:?} failed"));
             let u = scan(&asm, arch);
             let table = if arch == "x86_64" { crate::toolchain::X86_ISA } else { crate::toolchain::ARM_ISA };
-            let mut base_flags = vec![flags[0]];
-            if arch == "aarch64" {
-                base_flags = vec![flags[0], "-O2"];
-            }
+            let base_flags = vec![flags[0], "-O2"];
             let allowed = allowed(&[base_flags.as_slice(), &flags[base_flags.len()..]].concat(), table);
             if flags.len() <= 2 && !flags.iter().any(|f| f.starts_with("-m")) {
                 assert!(u.features.is_empty() && u.families.is_empty() && u.unknown.is_empty(), "{flags:?}: baseline code scanned as {u:?}");

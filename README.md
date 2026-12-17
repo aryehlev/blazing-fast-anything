@@ -287,10 +287,21 @@ clang's code generator, used only by those tests: for test programs compiled
 at the baseline, `x86-64-v2/v3/v4`, `-march=native` and several AArch64
 targets, it must find nothing at the baseline and never more than the flags
 enable. At import, the runtime checks
-the target against `/proc/cpuinfo` (sysctl on macOS). On a CPU that lacks a
-listed extension, or on another architecture or OS, the function stays
-Python and `bfa_native.status()` reports `unsupported-cpu`. `build.py` skips
-kernels for another platform.
+the target: on Linux against `/proc/cpuinfo`, on macOS through sysctl
+(`machdep.cpu.*` on Intel Macs, `hw.optional.*` on Apple Silicon), which the
+glue calls itself, so no process is started. It asks only when a kernel
+needs extensions beyond the baseline. On a CPU that lacks a listed
+extension, or on another architecture or OS, the function stays Python and
+`bfa_native.status()` reports `unsupported-cpu`. `build.py` skips kernels
+for another platform.
+
+Importing a port is cheap: the runtime imports only `importlib.machinery`
+(no `json`, `re`, `subprocess` or `ctypes`). `build.py` writes the manifest
+as a Python literal to `_build/_kernels.py`, with the exact `kernels.json` it
+came from. The runtime uses it only while `kernels.json` is unchanged, so a
+hand edit to `kernels.json` is always seen. On macOS the imports alone
+would add a tenth to a small Python process's memory, and verification's
+memory check would rightly reject the port.
 
 To change a kernel, edit `kernel.s` and run `bfa verify`. Verification
 audits the port again and reads the instructions: if `target.features` does
@@ -304,8 +315,10 @@ the original function. It needs no Python headers: it calls only functions
 every CPython 3.11+ exports and reads three object layouts that have been
 stable for a decade, and its `PyInit` checks those layouts on the running
 interpreter and refuses to load (the function stays Python) if they differ.
+On macOS it also has `sysctl(name)`, the runtime's way to read the CPU.
 `build.py` assembles it next to the kernel and links the two. Verification
-regenerates it and rejects a port whose `glue.s` differs.
+regenerates it and rejects a port whose `glue.s` differs, or whose
+`__init__.py` or `build.py` is not the runtime BFA generates.
 
 The glue converts only arguments it can represent exactly. Anything else
 (other types, ints beyond int64, inputs outside a developer domain, results
@@ -521,8 +534,7 @@ Briefs and prompts never contain the held-out calls.
   allow it. AVX-512 and SVE are left to a model or a hand-written kernel,
   gated by `target.features`. AArch64 has no wider vectors than Advanced
   SIMD without SVE. Lists of ints are not vectorized (SSE2 has no 64-bit
-  multiply or compare). On macOS the lab does not read the CPU's features,
-  so it does not try AVX2 there.
+  multiply or compare).
 * The kernel ABI passes every argument in a register: at most 6
   integer or pointer registers on x86-64 and 8 on AArch64 (a sequence takes
   two, the result pointer one), and 8 float registers. A function that needs
@@ -543,10 +555,10 @@ Briefs and prompts never contain the held-out calls.
   original Python, not the baseline kernel. `[native] cpu = "baseline"` (or
   `x86-64-v2`) keeps ports on every x86-64 CPU: the AVX2 lowering is then
   not tried, and no candidate may use AVX.
-* The lowering and the glue emit x86-64 and AArch64, ELF and Mach-O. The
-  tests run them on x86-64 Linux and run the AArch64 Linux kernels under
-  qemu-user; the AArch64 glue and everything for macOS is assembled but not
-  run. The CPU check on macOS (sysctl names) is untested too.
+* The lowering and the glue emit x86-64 and AArch64, ELF and Mach-O, for
+  Linux and macOS. CI runs all four on real machines (Linux x86-64, Linux
+  AArch64, macOS on Apple Silicon, macOS on Intel). Other systems
+  (Windows, the BSDs) are not supported.
 * There is one built-in same-language recipe. Beyond it, use a model, an
   agent or your own edit.
 * On a noisy machine a real but small gain can come out *inconclusive*.
@@ -585,6 +597,15 @@ and the AArch64 C runtime are installed, it also runs the AArch64 kernels
 through a freestanding assembly runner. It also checks the glue's guards:
 changed constants, shadowed builtins, domains, aliasing and reference
 counts.
+
+CI (`.github/workflows/ci.yml`) runs all of this, with 500 cases a function,
+on Linux x86-64, Linux AArch64, macOS on Apple Silicon and macOS on Intel.
+Then it ports the example project on that machine, builds and imports the
+port, checks that the kernel loaded natively and that the workload's output
+is identical, and times it. On each machine the lab measures its own
+kernels: on the Intel Mac, which has AVX2, the AVX2 lowering wins; on Apple
+Silicon, the Advanced SIMD one. On macOS the Python tests also read the CPU
+through the glue's `sysctl()` and compare it with the `sysctl` command.
 
 The end-to-end tests run the binary on private copies of the examples, each
 with its own `BFA_HOME`:
