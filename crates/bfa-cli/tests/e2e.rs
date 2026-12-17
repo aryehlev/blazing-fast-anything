@@ -193,7 +193,8 @@ fn native_port_is_verified_applied_and_undone() {
     for c in ["kernel.c", "kernel.ll", "glue.c", "bfa_kernel.h", "#include"] {
         assert!(!patch.contains(c), "no C ships ({c}):\n{patch}");
     }
-    assert!(patch.contains("+bfa_kernels_close_pairs:"), "kernel.s defines the kernel symbol:\n{patch}");
+    let sym = if std::env::consts::OS == "macos" { "+_bfa_kernels_close_pairs:" } else { "+bfa_kernels_close_pairs:" };
+    assert!(patch.contains(sym), "kernel.s defines the kernel symbol:\n{patch}");
 
     // Nothing in the project changes until apply.
     assert_eq!(tree(&p.dir), before, "verification must not touch the project");
