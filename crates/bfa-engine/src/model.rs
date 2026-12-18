@@ -138,7 +138,7 @@ pub struct Attempt {
 impl Attempt {
     /// Does this attempt ship native kernels?
     pub fn port(&self) -> bool {
-        self.language != "python"
+        self.language == "asm"
     }
 }
 

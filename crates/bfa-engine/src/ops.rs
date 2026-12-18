@@ -157,10 +157,15 @@ fn est_max(share: f64) -> f64 {
     }
 }
 
-/// Accept `module.func`, `file.py::func`, or a bare unique function name.
+/// Accept `module.func`, `file.ext::func` (any built-in language's
+/// extension), or a bare unique function name.
 pub fn resolve_focus(s: &Session, f: &str) -> Result<String> {
     if let Some((file, func)) = f.split_once("::") {
-        let module = file.trim_end_matches(".py").trim_end_matches("/__init__").replace('/', ".");
+        let stem = match file.rsplit_once('.') {
+            Some((stem, ext)) if crate::adapter::LANGUAGES.iter().any(|l| l.exts.contains(&ext)) => stem,
+            _ => file,
+        };
+        let module = stem.trim_end_matches("/__init__").replace('/', ".");
         return Ok(format!("{module}.{func}"));
     }
     if f.contains('.') {
@@ -177,6 +182,17 @@ pub fn resolve_focus(s: &Session, f: &str) -> Result<String> {
             }
         }
         _ => bail!("{f:?} is ambiguous: use module.function"),
+    }
+}
+
+/// The adapter's workload parameters for a workload command, if the adapter
+/// can run it itself (to profile it and capture calls). Python: `python3
+/// script.py args…` or `python3 -m mod args…`; other built-in languages
+/// receive the command line and decide.
+pub fn workload_entry(language: &str, argv: &[String]) -> Option<J> {
+    match crate::adapter::language(language) {
+        Some(l) if l.name != "python" => Some(json!({"run": argv})),
+        _ => python_entry(argv),
     }
 }
 
@@ -209,7 +225,7 @@ pub fn inspect(cx: &Ctx) -> Result<Response> {
         Ok(c) => {
             writeln!(t, "config    {} (language {})", cx.config_path.display(), c.project.language)?;
             for w in &c.workloads {
-                let obs = if python_entry(&w.run).is_some() { "replay" } else { "workload" };
+                let obs = if workload_entry(&c.project.language, &w.run).is_some() { "replay" } else { "workload" };
                 writeln!(t, "workload  {}: {}   [{}]", w.name, shell(&w.run), obs)?;
             }
             writeln!(
@@ -260,7 +276,12 @@ pub fn doctor(cx: &Ctx) -> Result<Response> {
     let cfg = cx.cfg();
     let python = cfg.as_ref().map(|c| c.project.python.clone()).unwrap_or_else(|_| "python3".into());
     let pv = proc::capture(&python, &["--version"]);
-    line(pv.is_some(), "python", pv.unwrap_or_else(|| format!("`{python}` not found")));
+    line(pv.is_some(), "python", pv.unwrap_or_else(|| format!("`{python}` not found (every built-in adapter runs on it)")));
+    if let Some(l) = cfg.as_ref().ok().and_then(|c| crate::adapter::language(&c.project.language)).filter(|l| l.name != "python") {
+        let (prog, args) = l.runtime.split_first().expect("a runtime command");
+        let v = proc::capture(prog, args).map(|v| v.lines().next().unwrap_or_default().to_string());
+        line(v.is_some(), l.name, v.unwrap_or_else(|| format!("`{prog}` not found")));
+    }
     let probe = cx.store.dir.join("probe");
     let target = cfg.as_ref().map(|c| c.native.target()).unwrap_or_default();
     match Toolchain::detect(&target, &probe) {
@@ -302,11 +323,38 @@ pub fn doctor(cx: &Ctx) -> Result<Response> {
 
 // ====================================================================== languages
 pub fn languages() -> Response {
-    let t = "python   built-in adapter\n         same-language: built-in recipes, configured model, external agent (--agent)\n         port: verified assembly kernels (seeded by BFA's lowering, your .s files or a model; flag and instruction-level search; CPU features read from the instructions) behind exact-type glue with fallback (bfa_native/)\n         replay: captured calls (any picklable-like value), held-out cases, generated cases, planted bugs\nother    any program speaking the BFA adapter protocol ([project] language = \"<command>\"), see docs/ADAPTER_PROTOCOL.md\n         compiled projects: `bfa tune` searches build flags with interleaved, controlled timing\n";
-    Response::new("languages", "ready", "python built in; others via the adapter protocol").with_text(t.into())
+    let mut t = String::new();
+    for l in crate::adapter::LANGUAGES {
+        let _ =
+            writeln!(t, "{:<11}built-in adapter ({}, runs on {})", l.name, l.exts.iter().map(|x| format!(".{x}")).collect::<Vec<_>>().join(" "), l.runtime[0]);
+        for a in l.about {
+            let _ = writeln!(t, "           {a}");
+        }
+    }
+    t.push_str("other      any program speaking the BFA adapter protocol ([project] language = \"<command>\"), see docs/ADAPTER_PROTOCOL.md\n           compiled projects: `bfa tune` searches build flags with interleaved, controlled timing\n");
+    let names: Vec<&str> = crate::adapter::LANGUAGES.iter().map(|l| l.name).collect();
+    Response::new("languages", "ready", format!("{} built in; others via the adapter protocol", names.join(", "))).with_text(t)
 }
 
 // ====================================================================== init
+/// The built-in language a project is written in: the first whose marker
+/// file is present, else the one with the most source files at the top two
+/// levels, else Python.
+pub fn detect_language(root: &Path) -> &'static crate::adapter::Language {
+    let langs = crate::adapter::LANGUAGES;
+    if let Some(l) = langs.iter().find(|l| l.markers.iter().any(|m| root.join(m).exists())) {
+        return l;
+    }
+    let mut files = vec![];
+    for dir in [root.to_path_buf(), root.join("src"), root.join("lib")] {
+        if let Ok(d) = std::fs::read_dir(&dir) {
+            files.extend(d.flatten().map(|e| e.file_name().to_string_lossy().to_string()));
+        }
+    }
+    let count = |l: &crate::adapter::Language| files.iter().filter(|f| l.exts.iter().any(|x| f.ends_with(&format!(".{x}")))).count();
+    langs.iter().filter(|l| count(l) > 0).max_by_key(|l| count(l)).unwrap_or(&langs[0])
+}
+
 pub fn init(cx: &Ctx, force: bool) -> Result<Response> {
     if cx.config_path.exists() && !force {
         let mut r = Response::new("init", "ready", format!("{} already exists", cx.config_path.display()));
@@ -314,19 +362,17 @@ pub fn init(cx: &Ctx, force: bool) -> Result<Response> {
         return Ok(r);
     }
     let name = cx.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "project".into());
-    let workload =
-        ["workload.py", "bench.py", "benchmark.py", "main.py"].iter().find(|f| cx.root.join(f).exists()).map(|f| vec!["python3".to_string(), f.to_string()]);
-    let has_tests = std::fs::read_dir(&cx.root)
-        .map(|d| {
-            d.flatten().any(|e| {
-                let n = e.file_name().to_string_lossy().to_string();
-                (n.starts_with("test_") && n.ends_with(".py")) || n == "tests"
-            })
-        })
-        .unwrap_or(false);
-    let tests = has_tests.then(|| ["python3", "-m", "unittest", "-q"].iter().map(|s| s.to_string()).collect());
-    std::fs::write(&cx.config_path, template(&name, workload.clone(), tests))?;
-    let mut r = Response::new("init", "ready", format!("wrote {}", cx.config_path.display()));
+    let lang = detect_language(&cx.root);
+    let workload = lang.workloads.iter().find(|f| cx.root.join(f).exists()).map(|f| lang.run.iter().map(|a| a.replace("{}", f)).collect::<Vec<_>>());
+    let names: Vec<String> =
+        std::fs::read_dir(&cx.root).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+    let has_tests = names.iter().any(|n| {
+        let source = lang.exts.iter().any(|x| n.ends_with(&format!(".{x}")));
+        (source && (n.starts_with("test_") || n.contains("_test.") || n.contains("_spec."))) || ["tests", "test", "spec"].contains(&n.as_str())
+    });
+    let tests = (has_tests && !lang.tests.is_empty()).then(|| lang.tests.iter().map(|s| s.to_string()).collect());
+    std::fs::write(&cx.config_path, template(&name, lang.name, workload.clone(), tests))?;
+    let mut r = Response::new("init", "ready", format!("wrote {} ({} project)", cx.config_path.display(), lang.display));
     if workload.is_none() {
         r.outcome = "needs-input".into();
         r.summary.push_str(": set [[workload]] run to a representative run of your program");
@@ -384,7 +430,7 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
         let kept: Vec<&str> = out.stdout.lines().filter(|l| !ignore.iter().any(|r| r.is_match(l))).collect();
         let observability = if o.profile_command.is_some() {
             "profile"
-        } else if python_entry(&w.run).is_some() && cfg.project.language == "python" {
+        } else if crate::adapter::language(&cfg.project.language).is_some() && workload_entry(&cfg.project.language, &w.run).is_some() {
             "replay"
         } else {
             "workload"
@@ -409,11 +455,15 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
             }
             let v: J = serde_json::from_str(&out.stdout).context("profile command must print {\"functions\": [...]}")?;
             v["functions"].as_array().cloned().unwrap_or_default()
-        } else if let Some(entry) = python_entry(&w.run) {
+        } else if let Some(entry) = workload_entry(&cfg.project.language, &w.run) {
             cx.say(&format!("profiling workload {}…", w.name));
             rep.call("profile", entry, 3600)?["functions"].as_array().cloned().unwrap_or_default()
         } else {
-            s.notes.push(format!("workload {}: not a Python entry point; timing and output checks only (use --profile-command to rank functions)", w.name));
+            s.notes.push(format!(
+                "workload {}: not a {} entry point; timing and output checks only (use --profile-command to rank functions)",
+                w.name,
+                crate::adapter::display_name(&cfg.project.language)
+            ));
             vec![]
         };
         for f in funcs {
@@ -457,9 +507,9 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
     // 4. capture replay cases
     if !o.quick && !targets.is_empty() {
         let names: Vec<String> = targets.iter().map(|t| t.function.clone()).collect();
-        for w in cfg.workloads.iter().filter(|w| python_entry(&w.run).is_some()) {
+        for w in cfg.workloads.iter().filter(|w| workload_entry(&cfg.project.language, &w.run).is_some()) {
             cx.say(&format!("capturing real calls from workload {}…", w.name));
-            let mut p = python_entry(&w.run).unwrap();
+            let mut p = workload_entry(&cfg.project.language, &w.run).unwrap();
             p["functions"] = json!(names);
             p["limit"] = json!(cfg.proof.replay_limit);
             p["general"] = json!(true);
@@ -619,7 +669,7 @@ pub fn context(cx: &Ctx, session: Option<&str>, focus: Option<&str>, attempt: Op
         if details {
             let mut rep = Replayer::start(&cx.store, &cfg, &cx.store.session_dir(&s.id).join("lab"))?;
             if let Ok(src) = rep.call("function_source", json!({"function": f}), 60) {
-                let _ = writeln!(text, "\n```python\n{}```", src["source"].as_str().unwrap_or(""));
+                let _ = writeln!(text, "\n```{}\n{}```", crate::adapter::fence(&cfg.project.language), src["source"].as_str().unwrap_or(""));
             }
         }
         r.act("Plan this function", "read", "bfa_plan", json!({"focus": f}));
@@ -726,7 +776,7 @@ pub fn new_attempt(cx: &Ctx, s: &mut Session, strategy: Strategy, focus: Vec<Str
         strategy,
         focus,
         scope,
-        language: if port { "asm".into() } else { "python".into() },
+        language: if port { "asm".into() } else { cx.cfg().map(|c| c.project.language).unwrap_or_else(|_| "python".into()) },
         state: "prepared".into(),
         patch_sha: None,
         notes: vec![],
@@ -788,7 +838,7 @@ pub fn brief(cx: &Ctx, cfg: &Config, s: &Session, a: &Attempt, feedback: Option<
             );
         }
         if let Ok(src) = rep.call("function_source", json!({"function": f}), 60) {
-            let _ = writeln!(t, "\n```python\n{}```", src["source"].as_str().unwrap_or(""));
+            let _ = writeln!(t, "\n```{}\n{}```", crate::adapter::fence(&cfg.project.language), src["source"].as_str().unwrap_or(""));
         }
         if let Some(c) = cx.store.load_cases(&s.id, f) {
             let _ = writeln!(t, "\nExample calls captured from the workload:\n");
@@ -1052,14 +1102,24 @@ pub fn apply(cx: &Ctx, session: Option<&str>, attempt: Option<&str>, build: bool
     let mut built = false;
     let mut note = String::new();
     if build && paths.iter().any(|p| p.starts_with(&format!("{}/", port::DIR))) {
-        let argv = vec![cfg.project.python.clone(), format!("{}/build.py", port::DIR)];
-        let o = proc::run_measured(&argv, &cx.root, &BTreeMap::new(), None, Duration::from_secs(900))?;
-        built = o.ok();
-        note = if built {
-            format!("; {}", o.stdout.trim())
+        let argv = crate::adapter::port_build(&cfg.project.language, &cfg.project.python);
+        if argv.is_empty() {
+            built = true;
+            note = "; the project's own build assembles the kernels".into();
         } else {
-            format!("; native build FAILED ({}) — the original Python runs until `python3 bfa_native/build.py` succeeds", o.tail(3))
-        };
+            let o = proc::run_measured(&argv, &cx.root, &BTreeMap::new(), None, Duration::from_secs(900))?;
+            built = o.ok();
+            note = if built {
+                format!("; {}", o.stdout.trim())
+            } else {
+                format!(
+                    "; native build FAILED ({}) — the original {} runs until `{}` succeeds",
+                    o.tail(3),
+                    crate::adapter::display_name(&cfg.project.language),
+                    argv.join(" ")
+                )
+            };
+        }
     }
     a.applied = Some(Applied { at: now(), patch_sha: sha256_hex(&patch), installed, created, built });
     a.state = "applied".into();

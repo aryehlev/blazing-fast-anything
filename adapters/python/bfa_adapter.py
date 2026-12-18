@@ -28,6 +28,7 @@ import time
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "common"))  # the assembly writer and the lowering
 sys.path.insert(0, HERE)
 
 import bfa_analysis  # noqa: E402

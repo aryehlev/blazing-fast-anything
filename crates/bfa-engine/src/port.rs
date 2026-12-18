@@ -30,8 +30,12 @@ pub const DIR: &str = "bfa_native";
 pub const HOOK_BEGIN: &str = "# --- bfa:native";
 /// Manifest version 2: kernels and glue are both assembly.
 pub const VERSION: u32 = 2;
-/// Files of `bfa_native/` that come from the adapter, unchanged.
-const RUNTIME_FILES: [&str; 2] = ["__init__.py", "build.py"];
+/// The runtime files of `bfa_native/` the adapter ships (unchanged), and the
+/// one that builds the kernels.
+fn runtime_files(files: &serde_json::Value) -> (Vec<(String, String)>, String) {
+    let list = files["files"].as_object().map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
+    (list, files["build"].as_str().unwrap_or("build.py").to_string())
+}
 /// Files an earlier port layout had and this one must not.
 const NOT_PORT_FILES: [&str; 4] = ["kernel.c", "kernel.ll", "glue.c", "bfa_kernel.h"];
 
@@ -85,7 +89,9 @@ pub fn read_manifest(root: &Path) -> Option<Manifest> {
 fn module_and_file(c: &Contract) -> Result<(String, String, String)> {
     let module = c.adapter.get("module").and_then(|m| m.as_str()).ok_or_else(|| anyhow!("contract has no module"))?.to_string();
     let qualname = c.adapter.get("qualname").and_then(|m| m.as_str()).ok_or_else(|| anyhow!("contract has no qualname"))?.to_string();
-    Ok((module.clone(), qualname, module_file(&module)))
+    // Adapters other than Python's name the file themselves.
+    let file = c.adapter.get("file").and_then(|f| f.as_str()).map_or_else(|| module_file(&module), str::to_string);
+    Ok((module.clone(), qualname, file))
 }
 
 /// `pkg.mod` → `pkg/mod.py` (packages: `pkg/__init__.py` handled by caller).
@@ -93,10 +99,9 @@ pub fn module_file(module: &str) -> String {
     format!("{}.py", module.replace('.', "/"))
 }
 
-fn resolve_file(root: &Path, module: &str) -> String {
-    let f = module_file(module);
-    if root.join(&f).exists() {
-        return f;
+fn resolve_file(root: &Path, module: &str, file: &str) -> String {
+    if !file.ends_with(".py") || root.join(file).exists() {
+        return file.to_string();
     }
     format!("{}/__init__.py", module.replace('.', "/"))
 }
@@ -135,18 +140,28 @@ pub fn add_hook(text: &str, hook: &str) -> String {
 pub fn write(ws: &Path, lab: &mut Lab, kernels: &[(Contract, Candidate)]) -> Result<Vec<String>> {
     let files = lab.call_raw("port_files", serde_json::json!({}), 60)?;
     let hook = files["hook"].as_str().ok_or_else(|| anyhow!("adapter has no port hook"))?.to_string();
+    // An adapter that places its own hook (or edits the module in another
+    // way) says so; Python's goes before `if __name__ == "__main__":`.
+    let adapter_hook = lab.adapter.info["capabilities"].as_array().is_some_and(|c| c.iter().any(|x| x == "port_hook"));
     let dir = ws.join(DIR);
     std::fs::create_dir_all(&dir)?;
-    for name in RUNTIME_FILES {
-        let text = files["files"][name].as_str().ok_or_else(|| anyhow!("adapter port file {name} missing"))?;
-        std::fs::write(dir.join(name), text)?;
+    let (runtime, build) = runtime_files(&files);
+    if runtime.is_empty() {
+        bail!("the adapter ships no port runtime");
+    }
+    for (name, text) in &runtime {
+        let p = dir.join(name);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(p, text)?;
     }
     std::fs::write(dir.join(".gitignore"), "_build/\n")?;
     let mut manifest = read_manifest(ws).filter(|m| m.version == VERSION).unwrap_or(Manifest { version: VERSION, kernels: vec![] });
     let mut touched = vec![];
     for (contract, cand) in kernels {
-        let (module, qualname, _) = module_and_file(contract)?;
-        let file = resolve_file(ws, &module);
+        let (module, qualname, file) = module_and_file(contract)?;
+        let file = resolve_file(ws, &module, &file);
         let ext = ext_for(contract);
         let kdir = format!("kernels/{}", contract.symbol);
         let abs = dir.join(&kdir);
@@ -154,10 +169,10 @@ pub fn write(ws: &Path, lab: &mut Lab, kernels: &[(Contract, Candidate)]) -> Res
         // The kernel is the assembly the lab verified, byte for byte.
         let asm = &cand.source;
         let (features, _) = lab.tc.check_isa(asm).map_err(|e| anyhow!("{}: {e}", contract.function))?;
-        let provenance = cand.provenance();
+        let provenance = cand.provenance(crate::adapter::display_name(&contract.language));
         let c = crate::asm::comment(&lab.tc.arch);
         let mut header = format!(
-            "{c} bfa: the kernel for {} on {}/{}, needing {}.\n{c} bfa: This file is what was verified and what bfa_native/build.py assembles.\n{c} bfa: {provenance}.\n",
+            "{c} bfa: the kernel for {} on {}/{}, needing {}.\n{c} bfa: This file is what was verified and what bfa_native/{build} assembles.\n{c} bfa: {provenance}.\n",
             contract.function,
             lab.tc.arch,
             lab.tc.os,
@@ -194,7 +209,13 @@ pub fn write(ws: &Path, lab: &mut Lab, kernels: &[(Contract, Candidate)]) -> Res
         manifest.kernels.push(entry);
         let path = ws.join(&file);
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        std::fs::write(&path, add_hook(&text, &hook))?;
+        let hooked = if adapter_hook {
+            let r = lab.call_raw("port_hook", serde_json::json!({"text": text, "hook": hook, "contract": contract, "file": file}), 60)?;
+            r["text"].as_str().ok_or_else(|| anyhow!("port_hook returned no text"))?.to_string()
+        } else {
+            add_hook(&text, &hook)
+        };
+        std::fs::write(&path, hooked)?;
         touched.push(file);
     }
     manifest.kernels.sort_by(|a, b| a.function.cmp(&b.function));
@@ -222,15 +243,15 @@ pub fn audit(trial: &Path, lab: &mut Lab) -> Result<(Vec<Check>, Vec<Audited>)> 
     let mut out = vec![];
     // The runtime decides which CPUs run a kernel: it must be BFA's.
     let files = lab.call_raw("port_files", serde_json::json!({}), 60)?;
+    let (runtime, _) = runtime_files(&files);
     let mut problems = vec![];
-    for name in RUNTIME_FILES {
-        let want = files["files"][name].as_str().unwrap_or_default();
-        if std::fs::read_to_string(trial.join(DIR).join(name)).unwrap_or_default() != want {
+    for (name, want) in &runtime {
+        if std::fs::read_to_string(trial.join(DIR).join(name)).unwrap_or_default() != *want {
             problems.push(format!("{name} differs from the runtime BFA generates"));
         }
     }
     checks.push(if problems.is_empty() {
-        Check::pass("port runtime", format!("{} are what BFA generates", RUNTIME_FILES.join(" and ")))
+        Check::pass("port runtime", format!("{} are what BFA generates", runtime.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(" and ")))
     } else {
         Check::fail("port runtime", problems.join("; "))
     });
@@ -250,8 +271,8 @@ pub fn audit(trial: &Path, lab: &mut Lab) -> Result<(Vec<Check>, Vec<Audited>)> 
         if k.ext != ext || k.symbol != contract.symbol || k.dir != format!("kernels/{}", contract.symbol) {
             problems.push(format!("names do not match the contract (expected ext {ext})"));
         }
-        if let Ok((module, qualname, _)) = module_and_file(&contract) {
-            if k.module != module || k.qualname != qualname || k.file != resolve_file(trial, &module) {
+        if let Ok((module, qualname, file)) = module_and_file(&contract) {
+            if k.module != module || k.qualname != qualname || k.file != resolve_file(trial, &module, &file) {
                 problems.push("module/file/qualname do not match the function".into());
             }
         }

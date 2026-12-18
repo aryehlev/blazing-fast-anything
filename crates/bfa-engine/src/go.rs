@@ -54,16 +54,23 @@ pub fn agent_command(spec: &str) -> Vec<String> {
     v.into_iter().map(str::to_string).collect()
 }
 
-const EDIT_SYSTEM: &str = "You are a performance engineer making one Python function faster without changing its behaviour. \
+fn edit_system(language: &str) -> String {
+    let (lang, fence) = (crate::adapter::display_name(language), crate::adapter::fence(language));
+    format!(
+        "You are a performance engineer making one {lang} function faster without changing its behaviour. \
 Behaviour includes return values, the type of any exception raised, changes made to mutable arguments, and output. \
 The function will be verified by replaying real calls (some hidden from you), generated variants of them, the project's tests, \
 and whole-program output comparison; it is kept only if the whole program is measurably faster. \
-Reply with exactly one ```python block containing the complete new definition of the function (same name and signature). \
+Reply with exactly one ```{fence} block containing the complete new definition of the function (same name and signature). \
 You may add private helper functions (names starting with `_`) inside the same block, before the function. \
-Do not import new third-party modules.";
+Do not import new third-party modules or packages."
+    )
+}
 
-fn extract_python(text: &str) -> Option<String> {
-    for tag in ["```python", "```py", "```"] {
+fn extract_code(text: &str, fence: &str) -> Option<String> {
+    let tagged = format!("```{fence}");
+    let short = if fence == "python" { "```py" } else { "```" };
+    for tag in [tagged.as_str(), short, "```"] {
         if let Some(i) = text.find(tag) {
             let rest = &text[i + tag.len()..];
             let rest = rest.strip_prefix('\n').unwrap_or(rest);
@@ -189,15 +196,16 @@ impl Run<'_> {
                 for round in 0..rounds.min(self.cfg.ai.calls_per_function.max(1)) {
                     let prompt = brief(self.cx, &self.cfg, &self.s, &a, feedback.as_deref())?;
                     self.say(&format!("asking {} for a same-language edit of {f} (round {})", provider.name(), round + 1));
-                    let answer = match provider.complete(EDIT_SYSTEM, &prompt) {
+                    let answer = match provider.complete(&edit_system(&self.cfg.project.language), &prompt) {
                         Ok(t) => t,
                         Err(e) => {
                             self.notes.push(format!("{f}: model error: {e:#}"));
                             break;
                         }
                     };
-                    let Some(code) = extract_python(&answer) else {
-                        feedback = Some("Your reply had no ```python block.".into());
+                    let fence = crate::adapter::fence(&self.cfg.project.language);
+                    let Some(code) = extract_code(&answer, fence) else {
+                        feedback = Some(format!("Your reply had no ```{fence} block."));
                         continue;
                     };
                     if let Err(e) = replace(self, &mut rep, &a, &code) {
@@ -352,8 +360,10 @@ mod tests {
     }
 
     #[test]
-    fn extracts_python_blocks() {
-        assert_eq!(super::extract_python("x\n```python\ndef f():\n    return 1\n```\n").unwrap(), "def f():\n    return 1\n");
-        assert!(super::extract_python("no code").is_none());
+    fn extracts_code_blocks() {
+        assert_eq!(super::extract_code("x\n```python\ndef f():\n    return 1\n```\n", "python").unwrap(), "def f():\n    return 1\n");
+        assert_eq!(super::extract_code("```ruby\ndef f = 1\n```", "ruby").unwrap(), "def f = 1\n");
+        assert!(super::extract_code("no code", "python").is_none());
+        assert!(super::edit_system("ruby").contains("one Ruby function") || super::edit_system("ruby").contains("one source function"));
     }
 }

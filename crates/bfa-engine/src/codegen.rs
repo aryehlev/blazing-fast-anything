@@ -38,16 +38,16 @@ impl Candidate {
         Candidate { id, origin: origin.into(), parent, source, assumptions: vec![], rationale: String::new() }
     }
 
-    /// One line on who wrote the assembly.
-    pub fn provenance(&self) -> String {
+    /// One line on who wrote the assembly; `lang` names the source language ("Python").
+    pub fn provenance(&self, lang: &str) -> String {
         let (seed, edit) = match self.origin.split_once("+asm:") {
             Some((s, e)) => (s, Some(e)),
             None => (self.origin.as_str(), None),
         };
         let who = match seed {
-            "lowering" => "Written by BFA's lowering of the Python function, straight to assembly".to_string(),
-            "lowering:avx2" => "Written by BFA's lowering of the Python function, straight to AVX2 assembly".to_string(),
-            "stub" => "A stub that hands every call back to Python (BFA_FALLBACK)".to_string(),
+            "lowering" => format!("Written by BFA's lowering of the {lang} function, straight to assembly"),
+            "lowering:avx2" => format!("Written by BFA's lowering of the {lang} function, straight to AVX2 assembly"),
+            "stub" => format!("A stub that hands every call back to {lang} (BFA_FALLBACK)"),
             "patch" => "Written as assembly".to_string(),
             o => match (o.strip_prefix("user:"), o.strip_prefix("ai:")) {
                 (Some(file), _) => format!("Written by hand ({file})"),
@@ -245,12 +245,12 @@ mod tests {
             assumptions: vec![],
             rationale: String::new(),
         };
-        assert_eq!(c("lowering").provenance(), "Written by BFA's lowering of the Python function, straight to assembly");
-        assert_eq!(c("user:k.x86_64.s").provenance(), "Written by hand (k.x86_64.s)");
+        assert_eq!(c("lowering").provenance("Python"), "Written by BFA's lowering of the Python function, straight to assembly");
+        assert_eq!(c("user:k.x86_64.s").provenance("Python"), "Written by hand (k.x86_64.s)");
         assert_eq!(
-            c("lowering+asm:align-loops").provenance(),
+            c("lowering+asm:align-loops").provenance("Python"),
             "Written by BFA's lowering of the Python function, straight to assembly, then edited at the assembly level (align-loops)"
         );
-        assert_eq!(c("ai:claude+asm:a+b").provenance(), "Written by claude, then edited at the assembly level (a+b)");
+        assert_eq!(c("ai:claude+asm:a+b").provenance("Python"), "Written by claude, then edited at the assembly level (a+b)");
     }
 }

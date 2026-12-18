@@ -288,7 +288,7 @@ pub struct PromptContext<'a> {
 pub fn build_prompt(cx: &PromptContext) -> String {
     let c = cx.contract;
     let mut p = String::new();
-    p.push_str(&format!("# Function\n{}\n\n```python\n{}\n```\n\n", c.summary(), c.source.trim()));
+    p.push_str(&format!("# Function\n{}\n\n```{}\n{}\n```\n\n", c.summary(), crate::adapter::fence(&c.language), c.source.trim()));
     p.push_str(&format!("# Kernel ABI\n```text\n{}```\n\n", c.abi(cx.arch, cx.os)));
     p.push_str("# Contract facts (id — provenance — statement)\n");
     for f in &c.facts {

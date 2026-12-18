@@ -438,21 +438,24 @@ impl Config {
 }
 
 /// A starter `bfa.toml`, filled in from what `bfa init` found.
-pub fn template(name: &str, workload: Option<Vec<String>>, test: Option<Vec<String>>) -> String {
+pub fn template(name: &str, language: &str, workload: Option<Vec<String>>, test: Option<Vec<String>>) -> String {
     let argv = |v: &[String]| format!("[{}]", v.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", "));
+    let lang = crate::adapter::language(language).or_else(|| crate::adapter::language("python")).expect("python is built in");
+    let example = |file: &str| lang.run.iter().map(|a| a.replace("{}", file)).collect::<Vec<_>>();
     let wl = match workload {
         Some(w) => format!("[[workload]]\nname = \"main\"\nrun = {}\n", argv(&w)),
-        None => "[[workload]]\nname = \"main\"\nrun = [\"python3\", \"workload.py\"]   # a representative run of your program\n".into(),
+        None => format!("[[workload]]\nname = \"main\"\nrun = {}   # a representative run of your program\n", argv(&example(lang.workloads[0]))),
     };
     let tests = match test {
         Some(t) => format!("test = {}\n", argv(&t)),
-        None => "# test = [\"python3\", \"-m\", \"pytest\", \"-q\"]\n".into(),
+        None if lang.tests.is_empty() => "# test = [\"make\", \"test\"]\n".into(),
+        None => format!("# test = {}\n", argv(&lang.tests.iter().map(|s| s.to_string()).collect::<Vec<_>>())),
     };
     format!(
         r#"# BlazinglyFastAnything project configuration.
 [project]
 name = "{name}"
-language = "python"
+language = "{language}"
 
 {wl}warmup = 1
 timeout = "120s"
@@ -491,7 +494,7 @@ mod tests {
 
     #[test]
     fn template_parses() {
-        let c = Config::parse(&template("x", Some(vec!["python3".into(), "w.py".into()]), None)).unwrap();
+        let c = Config::parse(&template("x", "python", Some(vec!["python3".into(), "w.py".into()]), None)).unwrap();
         assert_eq!(c.workloads[0].run, vec!["python3", "w.py"]);
         assert_eq!(c.proof.min_gain, Pct(0.03));
         assert_eq!(c.native.min_level, "V3");

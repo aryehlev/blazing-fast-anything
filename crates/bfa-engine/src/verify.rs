@@ -256,13 +256,15 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                 .millis(t.elapsed().as_millis() as u64),
             );
         }
-        if has_port {
+        let port_build = crate::adapter::port_build(&cfg.project.language, &cfg.project.python);
+        if has_port && !port_build.is_empty() {
             let t = Instant::now();
-            let argv = vec![cfg.project.python.clone(), format!("{}/build.py", port::DIR), "--quiet".into()];
+            let mut argv = port_build.clone();
+            argv.push("--quiet".into());
             let o = proc::run_measured(&argv, &trial, &BTreeMap::new(), None, cfg.checks.timeout.0)?;
             checks.push(
                 if o.ok() {
-                    Check::pass("native build", "bfa_native/build.py compiled every kernel")
+                    Check::pass("native build", format!("`{}` assembled every kernel", port_build.join(" ")))
                 } else {
                     Check::fail("native build", format!("{}: {}", o.describe(), o.tail(10)))
                 }

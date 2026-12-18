@@ -16,17 +16,91 @@ use std::time::Duration;
 
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Python adapter sources, embedded so the `bfa` binary is self-contained.
-const PYTHON_ADAPTER: &[(&str, &str)] = &[
-    ("bfa_adapter.py", include_str!("../../../adapters/python/bfa_adapter.py")),
-    ("bfa_analysis.py", include_str!("../../../adapters/python/bfa_analysis.py")),
-    ("bfa_asm.py", include_str!("../../../adapters/python/bfa_asm.py")),
-    ("bfa_glue.py", include_str!("../../../adapters/python/bfa_glue.py")),
-    ("bfa_lower.py", include_str!("../../../adapters/python/bfa_lower.py")),
-    ("bfa_replay.py", include_str!("../../../adapters/python/bfa_replay.py")),
-    ("bfa_runtime.py", include_str!("../../../adapters/python/bfa_runtime.py")),
-    ("port/__init__.py", include_str!("../../../adapters/python/port/__init__.py")),
-    ("port/build.py", include_str!("../../../adapters/python/port/build.py")),
+/// A built-in language adapter. Every one is a Python program under
+/// `adapters/<dir>/` that shares `adapters/common/` (the assembly writer and
+/// the lowering) and runs the project's own runtime for everything that
+/// executes user code.
+pub struct Language {
+    /// `[project] language` value.
+    pub name: &'static str,
+    /// For people: "Python", "Ruby", ...
+    pub display: &'static str,
+    /// Markdown code-fence tag for prompts.
+    pub fence: &'static str,
+    /// Source file extensions.
+    pub exts: &'static [&'static str],
+    /// The adapter program, relative to `adapters/`.
+    pub script: &'static str,
+    /// The runtime's command and a flag printing its version (`bfa doctor`).
+    pub runtime: &'static [&'static str],
+    /// The command, run in the project root, that assembles the kernels of
+    /// a port (`bfa_native/`); empty when the project's own build does.
+    pub port_build: &'static [&'static str],
+    /// `bfa init`: files that look like a workload, and the command that
+    /// runs one (`{}` is the file).
+    pub workloads: &'static [&'static str],
+    pub run: &'static [&'static str],
+    /// `bfa init`: the usual test command, when the project has tests.
+    pub tests: &'static [&'static str],
+    /// `bfa init`: files whose presence says the project is in this language.
+    pub markers: &'static [&'static str],
+    /// `bfa languages`: what the adapter does, one line per topic.
+    pub about: &'static [&'static str],
+}
+
+pub const LANGUAGES: &[Language] = &[Language {
+    name: "python",
+    display: "Python",
+    fence: "python",
+    exts: &["py"],
+    script: "python/bfa_adapter.py",
+    runtime: &["python3", "--version"],
+    port_build: &["python3", "bfa_native/build.py"],
+    workloads: &["workload.py", "bench.py", "benchmark.py", "main.py"],
+    run: &["python3", "{}"],
+    tests: &["python3", "-m", "unittest", "-q"],
+    markers: &["pyproject.toml", "setup.py", "requirements.txt"],
+    about: &[
+        "same-language: built-in recipes, configured model, external agent (--agent)",
+        "port: verified assembly kernels (seeded by BFA's lowering, your .s files or a model; flag and instruction-level search; CPU features read from the instructions) behind exact-type glue with fallback (bfa_native/)",
+        "replay: captured calls (any picklable-like value), held-out cases, generated cases, planted bugs",
+    ],
+}];
+
+pub fn language(name: &str) -> Option<&'static Language> {
+    LANGUAGES.iter().find(|l| l.name == name)
+}
+
+/// How people call the configured language: its display name for a built-in
+/// adapter, else "source".
+pub fn display_name(name: &str) -> &'static str {
+    language(name).map_or("source", |l| l.display)
+}
+
+/// The code-fence tag for the configured language (empty if unknown).
+pub fn fence(name: &str) -> &'static str {
+    language(name).map_or("", |l| l.fence)
+}
+
+/// The command that assembles a port's kernels, with `python3` meaning the
+/// configured interpreter; empty when the project's own build does it.
+pub fn port_build(language_name: &str, python: &str) -> Vec<String> {
+    let l = language(language_name).or_else(|| language("python")).expect("python is built in");
+    l.port_build.iter().map(|a| if *a == "python3" { python.to_string() } else { a.to_string() }).collect()
+}
+
+/// Adapter sources, embedded so the `bfa` binary is self-contained: paths
+/// relative to `adapters/`.
+const ADAPTER_FILES: &[(&str, &str)] = &[
+    ("common/bfa_asm.py", include_str!("../../../adapters/common/bfa_asm.py")),
+    ("common/bfa_lower.py", include_str!("../../../adapters/common/bfa_lower.py")),
+    ("python/bfa_adapter.py", include_str!("../../../adapters/python/bfa_adapter.py")),
+    ("python/bfa_analysis.py", include_str!("../../../adapters/python/bfa_analysis.py")),
+    ("python/bfa_glue.py", include_str!("../../../adapters/python/bfa_glue.py")),
+    ("python/bfa_replay.py", include_str!("../../../adapters/python/bfa_replay.py")),
+    ("python/bfa_runtime.py", include_str!("../../../adapters/python/bfa_runtime.py")),
+    ("python/port/__init__.py", include_str!("../../../adapters/python/port/__init__.py")),
+    ("python/port/build.py", include_str!("../../../adapters/python/port/build.py")),
 ];
 
 #[derive(Debug)]
@@ -65,25 +139,24 @@ pub struct Adapter {
     pub generation: u64,
 }
 
-/// Resolve the adapter command for a configured adapter name.
+/// Resolve the adapter command for a configured adapter name: a built-in
+/// language, or a command line speaking the protocol.
 pub fn adapter_command(name: &str, python: &str, state_dir: &Path) -> Result<Vec<String>> {
-    match name {
-        "python" => {
-            let dir = state_dir.join("adapters").join("python");
-            std::fs::create_dir_all(&dir)?;
-            for (file, text) in PYTHON_ADAPTER {
-                let p = dir.join(file);
-                if let Some(parent) = p.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                if std::fs::read_to_string(&p).ok().as_deref() != Some(*text) {
-                    std::fs::write(&p, text).with_context(|| format!("writing {}", p.display()))?;
-                }
-            }
-            Ok(vec![python.to_string(), dir.join("bfa_adapter.py").display().to_string()])
+    let Some(lang) = language(name) else {
+        return Ok(shell_words(name));
+    };
+    let dir = state_dir.join("adapters");
+    let own = lang.script.split('/').next().unwrap_or_default();
+    for (file, text) in ADAPTER_FILES.iter().filter(|(f, _)| f.starts_with("common/") || f.split('/').next() == Some(own)) {
+        let p = dir.join(file);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-        other => Ok(shell_words(other)),
+        if std::fs::read_to_string(&p).ok().as_deref() != Some(*text) {
+            std::fs::write(&p, text).with_context(|| format!("writing {}", p.display()))?;
+        }
     }
+    Ok(vec![python.to_string(), dir.join(lang.script).display().to_string()])
 }
 
 /// Minimal shell-like splitting (quotes and backslash escapes).
@@ -298,19 +371,32 @@ pub fn signal_name(sig: i32) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{shell_words, PYTHON_ADAPTER};
+    use super::{shell_words, ADAPTER_FILES, LANGUAGES};
 
+    /// Every file an adapter needs at run time is in the binary.
     #[test]
-    fn every_adapter_module_is_embedded() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/python");
-        for sub in ["", "port"] {
-            for e in std::fs::read_dir(dir.join(sub)).unwrap().flatten() {
+    fn every_adapter_file_is_embedded() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters");
+        fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.ends_with(".py") {
-                    let rel = if sub.is_empty() { name } else { format!("{sub}/{name}") };
-                    assert!(PYTHON_ADAPTER.iter().any(|(n, _)| *n == rel), "{rel} is not embedded in the bfa binary");
+                if p.is_dir() {
+                    if name != "tests" && name != "__pycache__" {
+                        walk(root, &p, out);
+                    }
+                } else if !name.starts_with('.') {
+                    out.push(p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"));
                 }
             }
+        }
+        let mut files = vec![];
+        walk(&root, &root, &mut files);
+        for f in &files {
+            assert!(ADAPTER_FILES.iter().any(|(n, _)| n == f), "adapters/{f} is not embedded in the bfa binary");
+        }
+        for l in LANGUAGES {
+            assert!(files.contains(&l.script.to_string()), "{} has no adapter at adapters/{}", l.name, l.script);
         }
     }
 
