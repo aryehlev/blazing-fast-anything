@@ -26,6 +26,30 @@ would be the baseline code needing a newer CPU. `if test: n += c` adds the truth
 the test instead of branching on it. The lowering is *not* trusted: its output is just another
 candidate and goes through the same differential, fuzzing and memory gates as
 AI output.
+
+Other languages reach the lowering through a front-end that rewrites their
+function as this annotated Python, keeping its own semantics explicit with
+pseudo-builtins where they differ from Python's (all named `_bfa_*`):
+
+    _bfa_truthy(x)     a condition in a language where only nil/false are false
+                       (Ruby, Lua): True for any int or float, x for a bool
+    _bfa_fdiv(a, b)    IEEE division: a / b as floats, x/0 gives inf or nan
+    _bfa_tdiv(a, b)    integer division truncating toward zero (C, Go, Java, ...)
+    _bfa_tmod(a, b)    the remainder of _bfa_tdiv (sign of a)
+    _bfa_cfmod(a, b)   C's fmod(a, b)
+    _bfa_ffloor(x), _bfa_fceil(x), _bfa_ftrunc(x)   rounding that stays a float
+    _bfa_trunc(x)      float to int, toward zero (fallback for nan, inf, overflow)
+    _bfa_wrap64(e)     e with two's-complement int64 wraparound instead of a
+                       fallback on overflow (+ - * & | ^ ~ << by a constant)
+    _bfa_wrap32(e)     e wrapped to int32, sign-extended
+    _bfa_u32(e)        e wrapped to uint32
+    _bfa_div(a, b)     ints: a // b (floor); otherwise _bfa_fdiv (Ruby's `/`)
+    _bfa_imod(a, b)    ints only: a % b (floor), declined for floats
+    _bfa_int(x), _bfa_float(x)   x, declined unless it has that type
+    _bfa_unset(x, ...) (a statement) the variables are unassigned again
+
+Anything that would fail in the source language still returns BFA_FALLBACK,
+so the original produces the result or the error.
 """
 
 import ast
@@ -53,6 +77,11 @@ class Unsupported(Exception):
 
 def _names(node):
     return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+
+
+def _is_fdiv(node):
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_bfa_fdiv" \
+        and len(node.args) == 2 and not node.keywords
 
 
 def _increment(st):
@@ -127,7 +156,8 @@ def _stores(nodes):
 
 
 class Lowerer:
-    def __init__(self, contract, fn, consts, target):
+    def __init__(self, contract, fn, consts, target, source="Python"):
+        self.source = source
         self.fn = fn
         self.consts = consts
         self.t = target
@@ -259,9 +289,9 @@ class Lowerer:
     # ------------------------------------------------------------ generation
     def gen(self):
         m = A.Module(self.t, title=(
-            f"Kernel for {self.function}, lowered from Python by BFA's assembly writer:\n"
+            f"Kernel for {self.function}, lowered from {self.source} by BFA's assembly writer:\n"
             "exact semantics, checked int64 arithmetic, status 1 (BFA_FALLBACK) wherever\n"
-            "Python would raise or need a bigint."))
+            f"{self.source} would raise or need a bigint."))
         self.m = m
         args = self.args
         f = m.func(self.symbol, [c for c, _ in args], ret=I, exported=True)
@@ -319,6 +349,17 @@ class Lowerer:
     # ------------------------------------------------------------ statements
     def s_Expr(self, s):
         if isinstance(s.value, ast.Constant) and isinstance(s.value.value, str):
+            return
+        v = s.value
+        if isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id == "_bfa_unset":
+            # a variable that is fresh again (Ruby block-locals, each iteration)
+            for a in v.args:
+                if not (isinstance(a, ast.Name) and a.id in self.local_names):
+                    self.fail(s, "_bfa_unset() takes local variable names")
+                if not self.dry:
+                    self.f.li(0, d=self.flags[a.id])
+                if self.da is not None:
+                    self.da.discard(a.id)
             return
         self.fail(s, "expression statements with effects are not supported")
 
@@ -781,6 +822,9 @@ class Lowerer:
                 return "e"
             if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
                 return "e" if self.vclass(node.operand, L) else None
+            if _is_fdiv(node):
+                a, b = self.vclass(node.args[0], L), self.vclass(node.args[1], L)
+                return "e" if a is not None and b is not None else None
             if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords and (
                     (isinstance(node.func, ast.Name) and node.func.id == "abs")
                     or (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
@@ -837,6 +881,9 @@ class Lowerer:
                 f.fbr("eq", self.vinv_scalar[id(node.right)], f.lf(0.0), self.fb)
         elif isinstance(node, ast.UnaryOp):
             self.vinvariants(node.operand, L)
+        elif _is_fdiv(node):
+            self.vinvariants(node.args[0], L)
+            self.vinvariants(node.args[1], L)
         elif isinstance(node, ast.Call):
             self.vinvariants(node.args[0], L)
         elif isinstance(node, ast.BoolOp):
@@ -861,6 +908,9 @@ class Lowerer:
         if isinstance(node, ast.UnaryOp):
             v = self.vexpr(node.operand, L, k, lane, loads)
             return f.vfun("neg", v) if isinstance(node.op, ast.USub) else v
+        if _is_fdiv(node):
+            return f.vfop("div", self.vexpr(node.args[0], L, k, lane, loads),
+                          self.vexpr(node.args[1], L, k, lane, loads))
         return f.vfun("abs", self.vexpr(node.args[0], L, k, lane, loads))
 
     def vpred(self, node, L, k, lane, loads):
@@ -1513,12 +1563,103 @@ class Lowerer:
             f.br(A.NEG_INT[cond], x, t, skip)
         f.mov(t, x)
 
+    # ------------------------------------------- other languages' operations
+    def pseudo(self, name, args, e):
+        """The `_bfa_*` operations front-ends use (see the module docstring)."""
+        f = self.f
+
+        def operands(k):
+            if len(args) != k:
+                self.fail(e, f"{name}() takes {k} argument(s)")
+            return [self.as_int(*self.expr(a)) for a in args]
+
+        def need(ty, *ok):
+            if ty not in ok:
+                self.fail(e, f"{name}() on {ty}")
+
+        if name in ("_bfa_int", "_bfa_float"):
+            (v, ty), = [self.expr(a) for a in args] if len(args) == 1 else operands(1)
+            need(ty, INT if name == "_bfa_int" else FLOAT)
+            return v, ty
+        if name == "_bfa_div":
+            (a, ta), (b, tb) = operands(2)
+            need(ta, INT, FLOAT)
+            need(tb, INT, FLOAT)
+            if ta == INT and tb == INT:
+                return self.floordiv(a, b, self.int_const(args[1])), INT
+            return f.fop("div", self.to_float(a, ta), self.to_float(b, tb)), FLOAT
+        if name == "_bfa_imod":
+            (a, ta), (b, tb) = operands(2)
+            need(ta, INT)
+            need(tb, INT)
+            return self.mod(a, b, self.int_const(args[1])), INT
+        if name == "_bfa_truthy":
+            (v, ty), = [self.expr(a) for a in args] if len(args) == 1 else operands(1)
+            return (v, BOOL) if ty == BOOL else (f.li(1), BOOL)
+        if name in ("_bfa_fdiv", "_bfa_cfmod"):
+            (a, ta), (b, tb) = operands(2)
+            need(ta, INT, FLOAT)
+            need(tb, INT, FLOAT)
+            a, b = self.to_float(a, ta), self.to_float(b, tb)
+            if name == "_bfa_fdiv":
+                return f.fop("div", a, b), FLOAT
+            return f.call("fmod", [a, b], ret=F), FLOAT
+        if name in ("_bfa_tdiv", "_bfa_tmod"):
+            (a, ta), (b, tb) = operands(2)
+            need(ta, INT)
+            need(tb, INT)
+            f.bri("eq", b, 0, self.fb)  # division by zero raises (or is undefined)
+            if name == "_bfa_tdiv":
+                ok = f.label()
+                f.bri("ne", b, -1, ok)
+                f.bri("eq", a, INT64_MIN, self.fb)  # the quotient overflows
+                f.place(ok)
+                q = f.var(I, "q")
+                f.divmod(a, b, q=q, r=f.var(I))
+                return q, INT
+            r = f.var(I, "r")
+            minus_one, done = f.label(), f.label()
+            f.bri("eq", b, -1, minus_one)
+            f.divmod(a, b, q=f.var(I), r=r)
+            f.jmp(done)
+            f.place(minus_one)
+            f.li(0, d=r)
+            f.place(done)
+            return r, INT
+        if name in ("_bfa_ffloor", "_bfa_fceil", "_bfa_ftrunc"):
+            (x, tx), = operands(1)
+            need(tx, INT, FLOAT)
+            libm = {"_bfa_ffloor": "floor", "_bfa_fceil": "ceil", "_bfa_ftrunc": "trunc"}[name]
+            return f.call(libm, [self.to_float(x, tx)], ret=F), FLOAT
+        if name == "_bfa_trunc":
+            (x, tx), = operands(1)
+            need(tx, INT, FLOAT)
+            return (x if tx == INT else self.f2i(x)), INT
+        if name in ("_bfa_wrap64", "_bfa_wrap32", "_bfa_u32"):
+            if len(args) != 1:
+                self.fail(e, f"{name}() takes 1 argument")
+            x = args[0]
+            bits32 = name != "_bfa_wrap64"
+            if not self.dry and self.wrap_ok(x):
+                v = self.wrapped(x, bits32)
+            else:
+                v, ty = self.as_int(*self.expr(x))
+                need(ty, INT)
+            if name == "_bfa_wrap32":
+                v = f.shifti("sar", f.shifti("shl", v, 32), 32)
+            elif name == "_bfa_u32":
+                v = f.alui("and", v, 0xFFFFFFFF)
+            return v, INT
+        self.fail(e, f"unknown operation {name}")
+
     def e_Call(self, e):
         if e.keywords:
             self.fail(e, "keyword arguments are not supported")
         f = self.f
         fn = e.func
         args = e.args
+        if isinstance(fn, ast.Name) and fn.id.startswith("_bfa_"):
+            return self.pseudo(fn.id, args, e)
         if isinstance(fn, ast.Name):
             n = fn.id
             if n == "len" and len(args) == 1 and self.seq_param(args[0]):
@@ -1583,11 +1724,12 @@ class Lowerer:
         self.fail(e, f"call to `{ast.unparse(fn)}` is not supported")
 
 
-def lower(contract, fn_src, consts, target):
-    """Assembly text of the kernel for `contract` on `target` (a bfa_asm.Target)."""
+def lower(contract, fn_src, consts, target, source="Python"):
+    """Assembly text of the kernel for `contract` on `target` (a bfa_asm.Target);
+    `source` names the language the function was written in."""
     tree = ast.parse(fn_src)
     fn = tree.body[0]
-    lw = Lowerer(contract, fn, consts, target)
+    lw = Lowerer(contract, fn, consts, target, source)
     sc = lw.scratch = A.Func(A.Module(target), "scratch")
     lw.fb = sc.label()
     for i in lw.params.values():
@@ -1602,16 +1744,16 @@ def lower(contract, fn_src, consts, target):
     except A.VectorSpill:
         if target.avx2:
             raise Unsupported("the vector loop needs more registers than there are: no AVX2 version")
-        return lower_scalar(contract, fn_src, consts, target)
+        return lower_scalar(contract, fn_src, consts, target, source)
     if target.avx2 and not lw.vectorized:
         raise Unsupported("no vector loop here, so nothing for AVX2 to add")
     return asm
 
 
-def lower_scalar(contract, fn_src, consts, target):
+def lower_scalar(contract, fn_src, consts, target, source="Python"):
     """The same kernel without vector code."""
     tree = ast.parse(fn_src)
-    lw = Lowerer(contract, tree.body[0], consts, target)
+    lw = Lowerer(contract, tree.body[0], consts, target, source)
     lw.vectors = False
     sc = lw.scratch = A.Func(A.Module(target), "scratch")
     lw.fb = sc.label()

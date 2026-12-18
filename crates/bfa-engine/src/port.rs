@@ -27,7 +27,28 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const DIR: &str = "bfa_native";
-pub const HOOK_BEGIN: &str = "# --- bfa:native";
+/// Hooks are delimited by these markers, whatever the comment syntax.
+pub const HOOK_BEGIN: &str = "--- bfa:native";
+pub const HOOK_END: &str = "--- end bfa:native ---";
+
+/// The text without its `bfa:native` hook block (and the blank line before
+/// it), so a file that differs only by the hook compares equal.
+pub fn strip_hook(text: &str) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let Some(b) = lines.iter().position(|l| l.contains(HOOK_BEGIN)) else {
+        return text.to_string();
+    };
+    let Some(e) = lines[b..].iter().position(|l| l.contains(HOOK_END)).map(|e| e + b) else {
+        return text.to_string();
+    };
+    let mut start = b;
+    if start > 0 && lines[start - 1].trim().is_empty() {
+        start -= 1;
+    }
+    let mut out: String = lines[..start].concat();
+    out.push_str(&lines[e + 1..].concat());
+    out
+}
 /// Manifest version 2: kernels and glue are both assembly.
 pub const VERSION: u32 = 2;
 /// The runtime files of `bfa_native/` the adapter ships (unchanged), and the

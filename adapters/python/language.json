@@ -1,0 +1,18 @@
+{
+  "name": "python",
+  "display": "Python",
+  "fence": "python",
+  "exts": ["py"],
+  "script": "bfa_adapter.py",
+  "runtime": ["python3", "--version"],
+  "port_build": ["python3", "bfa_native/build.py"],
+  "workloads": ["workload.py", "bench.py", "benchmark.py", "main.py"],
+  "run": ["python3", "{}"],
+  "tests": ["python3", "-m", "unittest", "-q"],
+  "markers": ["pyproject.toml", "setup.py", "requirements.txt"],
+  "about": [
+    "same-language: built-in recipes, configured model, external agent (--agent)",
+    "port: verified assembly kernels (seeded by BFA's lowering, your .s files or a model; flag and instruction-level search; CPU features read from the instructions) behind exact-type glue with fallback (bfa_native/)",
+    "replay: captured calls (any picklable-like value), held-out cases, generated cases, planted bugs"
+  ]
+}

@@ -162,7 +162,7 @@ fn est_max(share: f64) -> f64 {
 pub fn resolve_focus(s: &Session, f: &str) -> Result<String> {
     if let Some((file, func)) = f.split_once("::") {
         let stem = match file.rsplit_once('.') {
-            Some((stem, ext)) if crate::adapter::LANGUAGES.iter().any(|l| l.exts.contains(&ext)) => stem,
+            Some((stem, ext)) if crate::adapter::languages().iter().any(|l| l.exts.iter().any(|x| x == ext)) => stem,
             _ => file,
         };
         let module = stem.trim_end_matches("/__init__").replace('/', ".");
@@ -279,8 +279,9 @@ pub fn doctor(cx: &Ctx) -> Result<Response> {
     line(pv.is_some(), "python", pv.unwrap_or_else(|| format!("`{python}` not found (every built-in adapter runs on it)")));
     if let Some(l) = cfg.as_ref().ok().and_then(|c| crate::adapter::language(&c.project.language)).filter(|l| l.name != "python") {
         let (prog, args) = l.runtime.split_first().expect("a runtime command");
-        let v = proc::capture(prog, args).map(|v| v.lines().next().unwrap_or_default().to_string());
-        line(v.is_some(), l.name, v.unwrap_or_else(|| format!("`{prog}` not found")));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let v = proc::capture(prog, &args).map(|v| v.lines().next().unwrap_or_default().to_string());
+        line(v.is_some(), l.name.as_str(), v.unwrap_or_else(|| format!("`{prog}` not found")));
     }
     let probe = cx.store.dir.join("probe");
     let target = cfg.as_ref().map(|c| c.native.target()).unwrap_or_default();
@@ -324,15 +325,15 @@ pub fn doctor(cx: &Ctx) -> Result<Response> {
 // ====================================================================== languages
 pub fn languages() -> Response {
     let mut t = String::new();
-    for l in crate::adapter::LANGUAGES {
+    for l in crate::adapter::languages() {
         let _ =
             writeln!(t, "{:<11}built-in adapter ({}, runs on {})", l.name, l.exts.iter().map(|x| format!(".{x}")).collect::<Vec<_>>().join(" "), l.runtime[0]);
-        for a in l.about {
+        for a in &l.about {
             let _ = writeln!(t, "           {a}");
         }
     }
     t.push_str("other      any program speaking the BFA adapter protocol ([project] language = \"<command>\"), see docs/ADAPTER_PROTOCOL.md\n           compiled projects: `bfa tune` searches build flags with interleaved, controlled timing\n");
-    let names: Vec<&str> = crate::adapter::LANGUAGES.iter().map(|l| l.name).collect();
+    let names: Vec<&str> = crate::adapter::languages().iter().map(|l| l.name.as_str()).collect();
     Response::new("languages", "ready", format!("{} built in; others via the adapter protocol", names.join(", "))).with_text(t)
 }
 
@@ -341,7 +342,7 @@ pub fn languages() -> Response {
 /// file is present, else the one with the most source files at the top two
 /// levels, else Python.
 pub fn detect_language(root: &Path) -> &'static crate::adapter::Language {
-    let langs = crate::adapter::LANGUAGES;
+    let langs = crate::adapter::languages();
     if let Some(l) = langs.iter().find(|l| l.markers.iter().any(|m| root.join(m).exists())) {
         return l;
     }
@@ -371,7 +372,7 @@ pub fn init(cx: &Ctx, force: bool) -> Result<Response> {
         (source && (n.starts_with("test_") || n.contains("_test.") || n.contains("_spec."))) || ["tests", "test", "spec"].contains(&n.as_str())
     });
     let tests = (has_tests && !lang.tests.is_empty()).then(|| lang.tests.iter().map(|s| s.to_string()).collect());
-    std::fs::write(&cx.config_path, template(&name, lang.name, workload.clone(), tests))?;
+    std::fs::write(&cx.config_path, template(&name, &lang.name, workload.clone(), tests))?;
     let mut r = Response::new("init", "ready", format!("wrote {} ({} project)", cx.config_path.display(), lang.display));
     if workload.is_none() {
         r.outcome = "needs-input".into();
@@ -455,15 +456,23 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
             }
             let v: J = serde_json::from_str(&out.stdout).context("profile command must print {\"functions\": [...]}")?;
             v["functions"].as_array().cloned().unwrap_or_default()
-        } else if let Some(entry) = workload_entry(&cfg.project.language, &w.run) {
+        } else if let Some(entry) = workload_entry(&cfg.project.language, &w.run).filter(|_| rep.adapter.has("profile")) {
             cx.say(&format!("profiling workload {}…", w.name));
             rep.call("profile", entry, 3600)?["functions"].as_array().cloned().unwrap_or_default()
         } else {
-            s.notes.push(format!(
-                "workload {}: not a {} entry point; timing and output checks only (use --profile-command to rank functions)",
-                w.name,
-                crate::adapter::display_name(&cfg.project.language)
-            ));
+            s.notes.push(if rep.adapter.has("profile") {
+                format!(
+                    "workload {}: not a {} entry point; timing and output checks only (use --profile-command to rank functions)",
+                    w.name,
+                    crate::adapter::display_name(&cfg.project.language)
+                )
+            } else {
+                format!(
+                    "workload {}: the {} adapter has no profiler; name functions with --focus, or rank them with --profile-command",
+                    w.name,
+                    crate::adapter::display_name(&cfg.project.language)
+                )
+            });
             vec![]
         };
         for f in funcs {
@@ -507,7 +516,8 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
     // 4. capture replay cases
     if !o.quick && !targets.is_empty() {
         let names: Vec<String> = targets.iter().map(|t| t.function.clone()).collect();
-        for w in cfg.workloads.iter().filter(|w| workload_entry(&cfg.project.language, &w.run).is_some()) {
+        let can_capture = rep.adapter.has("capture");
+        for w in cfg.workloads.iter().filter(|w| can_capture && workload_entry(&cfg.project.language, &w.run).is_some()) {
             cx.say(&format!("capturing real calls from workload {}…", w.name));
             let mut p = workload_entry(&cfg.project.language, &w.run).unwrap();
             p["functions"] = json!(names);

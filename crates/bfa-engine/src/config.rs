@@ -444,7 +444,10 @@ pub fn template(name: &str, language: &str, workload: Option<Vec<String>>, test:
     let example = |file: &str| lang.run.iter().map(|a| a.replace("{}", file)).collect::<Vec<_>>();
     let wl = match workload {
         Some(w) => format!("[[workload]]\nname = \"main\"\nrun = {}\n", argv(&w)),
-        None => format!("[[workload]]\nname = \"main\"\nrun = {}   # a representative run of your program\n", argv(&example(lang.workloads[0]))),
+        None => format!(
+            "[[workload]]\nname = \"main\"\nrun = {}   # a representative run of your program\n",
+            argv(&example(lang.workloads.first().map_or("workload", String::as_str)))
+        ),
     };
     let tests = match test {
         Some(t) => format!("test = {}\n", argv(&t)),

@@ -203,7 +203,21 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                 scope_problems.push(format!("{p} is outside the attempt's scope ({})", attempt.scope.join(", ")));
                 continue;
             }
-            if p.ends_with(".py") {
+            let lang = crate::adapter::language_for_file(p);
+            let analysed = lang.is_some_and(|l| l.name == cfg.project.language) && orig_rep.adapter.has("scope");
+            if lang.is_some() && !analysed {
+                // Without scope analysis, a source file may only gain the hook.
+                let old = std::fs::read_to_string(orig.join(p)).unwrap_or_default();
+                let new = std::fs::read_to_string(trial.join(p)).unwrap_or_default();
+                if port::strip_hook(&new) != port::strip_hook(&old) {
+                    scope_problems.push(format!(
+                        "{p}: changes more than the bfa:native hook, and the {} adapter cannot tell which functions changed",
+                        crate::adapter::display_name(&cfg.project.language)
+                    ));
+                } else if new.contains(port::HOOK_BEGIN) && !has_port {
+                    scope_problems.push(format!("{p}: has a bfa:native hook but the patch has no {}/", port::DIR));
+                }
+            } else if analysed {
                 let old = std::fs::read_to_string(orig.join(p)).unwrap_or_default();
                 let new = std::fs::read_to_string(trial.join(p)).unwrap_or_default();
                 let d = orig_rep.call("diff_scope", json!({"old": old, "new": new}), 60)?;
@@ -325,7 +339,14 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
 
         // ------------------------------------------------------------ replay
         let failed_so_far = checks.iter().any(|c| c.status == CheckStatus::Fail);
-        if !failed_so_far {
+        if !failed_so_far && !orig_rep.adapter.has("replay") {
+            for function in &attempt.focus {
+                checks.push(Check::not_run(
+                    format!("replay {function}"),
+                    format!("the {} adapter cannot replay calls; the workloads and tests stand in", crate::adapter::display_name(&cfg.project.language)),
+                ));
+            }
+        } else if !failed_so_far {
             let mut ctrl_rep = Replayer::start(store, cfg, &ctrl)?;
             let mut trial_rep = Replayer::start(store, cfg, &trial)?;
             let manifest = port::read_manifest(&trial);
@@ -455,7 +476,7 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                 let failed = check.status == CheckStatus::Fail;
                 checks.push(check.gate(Gate::Replay).millis(t.elapsed().as_millis() as u64));
                 // Planted bugs: can these cases tell a wrong implementation apart?
-                if !failed && cfg.proof.planted_bugs > 0 {
+                if !failed && cfg.proof.planted_bugs > 0 && orig_rep.adapter.has("plant") {
                     planted_ran = true;
                     let want = cfg.proof.planted_bugs;
                     let m = orig_rep.call("plant", json!({"function": function, "count": want + 4, "seed": cfg.proof.seed}), 120)?;
