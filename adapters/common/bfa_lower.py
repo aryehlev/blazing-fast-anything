@@ -47,6 +47,13 @@ pseudo-builtins where they differ from Python's (all named `_bfa_*`):
     _bfa_imod(a, b)    ints only: a % b (floor), declined for floats
     _bfa_int(x), _bfa_float(x)   x, declined unless it has that type
     _bfa_unset(x, ...) (a statement) the variables are unassigned again
+    xs[_bfa_ix(i)]     an index that must lie in 0 <= i < len(xs) (no Python-style
+                       negative indices): anything else falls back
+
+Parameter and result types: bigint (checked int64, fallback on overflow),
+i64 and i32 (fixed width: wrap explicitly with _bfa_wrap64/_bfa_wrap32
+where the source wraps; a result or element store that does not fit falls
+back), f64, bool, and slice<T>/mut_slice<T> of bigint, i64, i32, f64, u8.
 
 Anything that would fail in the source language still returns BFA_FALLBACK,
 so the original produces the result or the error.
@@ -58,8 +65,10 @@ import bfa_asm as A
 from bfa_asm import F, I
 
 INT, FLOAT, BOOL = "int", "float", "bool"
-SCALAR = {"bigint": INT, "f64": FLOAT, "bool": BOOL}
-SEQ = {"bigint": INT, "f64": FLOAT, "u8": INT}
+SCALAR = {"bigint": INT, "i64": INT, "i32": INT, "f64": FLOAT, "bool": BOOL}
+SEQ = {"bigint": INT, "i64": INT, "i32": INT, "f64": FLOAT, "u8": INT}
+# Fixed-width element and result types: (load/store kind, bytes, range or None).
+WIDTH = {"u8": ("u8", 1, (0, 255)), "i32": ("i32", 4, (-(1 << 31), (1 << 31) - 1))}
 EXACT53 = 1 << 53
 INT64_MIN, INT64_MAX = -(1 << 63), (1 << 63) - 1
 SIGN = 1 << 63
@@ -166,12 +175,13 @@ class Lowerer:
             t = p["type"]
             info = {"name": p["name"]}
             if t in SCALAR:
-                info.update(seq=False, ty=SCALAR[t])
+                info.update(seq=False, ty=SCALAR[t], i32=(t == "i32"))
             elif t.startswith(("slice<", "mut_slice<")):
                 elem = t[t.index("<") + 1:-1]
                 if elem not in SEQ:
                     raise Unsupported(f"sequence element type {elem}")
-                info.update(seq=True, elem=SEQ[elem], mut=t.startswith("mut"), u8=(elem == "u8"))
+                info.update(seq=True, elem=SEQ[elem], mut=t.startswith("mut"), u8=(elem == "u8"),
+                            width=WIDTH.get(elem))
             else:
                 raise Unsupported(f"parameter type {t}")
             self.params[p["name"]] = info
@@ -179,6 +189,7 @@ class Lowerer:
         if r != "void" and r not in SCALAR:
             raise Unsupported(f"return type {r}")
         self.ret_ty = None if r == "void" else SCALAR[r]
+        self.ret_i32 = r == "i32"
         check_abi(contract, target.arch)
         self.args = abi_args(contract)
         self.vars = {n: i["ty"] for n, i in self.params.items() if not i["seq"]}
@@ -306,6 +317,8 @@ class Lowerer:
                 v = pv[n]
                 if i["ty"] == BOOL:
                     v = f.alui("and", v, 0xFF)  # only the low byte of a bool argument is defined
+                elif i.get("i32"):
+                    v = f.shifti("sar", f.shifti("shl", v, 32), 32)  # only the low 32 bits are defined
                 if n in self.reassigned:
                     v = f.copy(v)  # an assigned parameter is an ordinary variable
                 i["v"] = v
@@ -387,6 +400,9 @@ class Lowerer:
             if ty != self.ret_ty:
                 self.fail(s, f"returns {ty} but the annotation says {self.ret_ty}; Python does not convert")
             kind = {INT: "i64", FLOAT: "f64", BOOL: "u8"}[ty]
+            if self.ret_i32:
+                kind = "i32"
+                self._fits(v, WIDTH["i32"][2])
             f.store(kind, self.out, v)
             f.ret(f.li(0))
         self.da = None
@@ -419,6 +435,17 @@ class Lowerer:
 
     def index(self, p, node):
         f = self.f
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_bfa_ix":
+            if len(node.args) != 1 or node.keywords:
+                self.fail(node, "_bfa_ix takes one index")
+            node = node.args[0]
+            if not (isinstance(node, ast.Name) and p["name"] in self.inbounds.get(node.id, ())):
+                v, ty = self.as_int(*self.expr(node))
+                if ty != INT:
+                    self.fail(node, "indices must be integers")
+                if not self.dry:
+                    f.br("uge", v, p["len"], self.fb)  # out of range, negative included
+                return v
         if isinstance(node, ast.Name) and p["name"] in self.inbounds.get(node.id, ()):
             v, ty = self.expr(node)
             return v  # loop counter of range(..., len(p)) from a non-negative start
@@ -441,19 +468,31 @@ class Lowerer:
         f.br("uge", t, p["len"], self.fb)  # IndexError (negative after wrapping too)
         return t
 
+    def _fits(self, v, rng):
+        """Fall back unless lo <= v <= hi (a value the source could not store)."""
+        f = self.f
+        lo, hi = rng
+        if lo == 0:
+            f.br("ugt", v, f.li(hi), self.fb)
+        else:
+            f.br("lt", v, f.li(lo), self.fb)
+            f.br("gt", v, f.li(hi), self.fb)
+
     def load_elem(self, p, idx):
         f = self.f
-        if p["u8"]:
-            return f.load("u8", p["ptr"], idx, 1), INT
+        if p.get("width"):
+            kind, size, _ = p["width"]
+            return f.load(kind, p["ptr"], idx, size), INT
         return f.load("f64" if p["elem"] == FLOAT else "i64", p["ptr"], idx, 8), p["elem"]
 
     def store_elem(self, p, idx, v, ty, node):
         if ty != p["elem"]:
             self.fail(node, f"storing {ty} into a list of {p['elem']} changes element types in Python")
         f = self.f
-        if p["u8"]:
-            f.br("ugt", v, f.li(255), self.fb)  # ValueError: byte must be in range(0, 256)
-            f.store("u8", p["ptr"], v, idx, 1)
+        if p.get("width"):
+            kind, size, rng = p["width"]
+            self._fits(v, rng)  # u8: ValueError (byte must be in range(0, 256)); i32: not representable
+            f.store(kind, p["ptr"], v, idx, size)
         else:
             f.store("f64" if ty == FLOAT else "i64", p["ptr"], v, idx, 8)
 

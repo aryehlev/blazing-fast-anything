@@ -1,0 +1,216 @@
+# Language packs
+
+BFA's engine knows nothing about any one language. A language is a
+directory, `adapters/<name>/`, with a `language.json`. `build.rs` embeds every
+file under `adapters/`, so the `bfa` binary stays self-contained, and adding
+a language changes no Rust. This page explains how to write one. The Ruby
+pack (`adapters/ruby/`) is the reference: every section below points at the
+file in it that does the job.
+
+```text
+adapters/
+  common/                    shared by every pack (Python)
+    bfa_asm.py               the assembly writer: x86-64 and AArch64, ELF and Mach-O
+    bfa_lower.py             annotated Python -> kernel assembly (exact semantics)
+    bfa_host.py              HostAdapter: the protocol, a runner process, timeouts
+    bfa_glue_common.py       glue helpers: scalar guards, length groups, aliasing
+    bfa_mutate.py            planted bugs (token-level mutants, per syntax family)
+  ruby/
+    language.json            what the engine needs to know
+    bfa_adapter.py           the adapter: a HostAdapter subclass
+    bfa_ruby_front.py        front-end: a method -> annotated Python + contract types
+    bfa_ruby_glue.py         boundary glue: a Ruby C extension, written in assembly
+    runner.rb                runs Ruby code for the adapter (JSON lines)
+    port/bfa_native.rb       port runtime, shipped in bfa_native/
+    port/build.rb            port build: assembles kernel.s + glue.s, links
+examples/ruby-kernels/       an example project with bfa.toml, workload, tests
+crates/bfa-cli/tests/lang_ruby.rs   the end-to-end test of the pack
+```
+
+## Working on a pack
+
+Set `BFA_ADAPTERS_DIR` to an `adapters/` directory and `bfa` reads the packs
+there instead of the copy built into it, so a pack can be developed with one
+prebuilt `bfa` and no Rust build:
+
+```sh
+export BFA_ADAPTERS_DIR=$PWD/adapters
+bfa languages                       # the pack is listed
+bfa -C examples/lua-kernels scan    # discover, inspect, lower, profile
+bfa -C examples/lua-kernels go --port --focus kernels.dot
+bfa -C examples/lua-kernels context --attempt <id>   # every gate, with its evidence
+```
+
+The adapter's stderr (and the runner's, and whatever user code prints) goes
+to `bfa`'s stderr. A session keeps its state under `BFA_HOME` (default
+`~/.bfa`); pointing it at a scratch directory gives a clean slate.
+
+## language.json
+
+| Field | Meaning |
+|---|---|
+| `name` | `[project] language` in bfa.toml, and the directory name |
+| `display`, `fence` | "Lua"; the Markdown code-fence tag for prompts |
+| `exts` | source extensions; the scope gate uses them to recognise source files |
+| `script` | the adapter program, relative to the pack (run with `python3`) |
+| `runtime` | command printing the runtime's version (`bfa doctor`) |
+| `port_build` | run in the project root after a port is written: builds `bfa_native/` (empty if the project's own build does it) |
+| `workloads`, `run` | `bfa init`: files that look like workloads, and how to run one (`{}` is the file) |
+| `tests`, `markers` | `bfa init`: the usual test command; files that mark a project in this language |
+| `about` | `bfa languages`: one line per topic |
+| `comment` | line comment prefix for generated lines (`#`, `//`, `--`) |
+
+## The adapter
+
+The adapter is a Python program speaking the adapter protocol
+(`docs/ADAPTER_PROTOCOL.md`) on stdin/stdout. `bfa_host.HostAdapter`
+implements the protocol; a pack subclasses it (`ruby/bfa_adapter.py`) and
+provides:
+
+* `NAME`, `DISPLAY`, `CAPABILITIES`;
+* `runner_argv()`: the command that starts the runner;
+* `functions()`: `[{function, file, line}]` for every function the
+  front-end can see. Function ids are the language's own way of naming a
+  function (`Kernels.dot`, `pkg.Dot`, `Kernels::dot`) and are what
+  `--focus` takes;
+* `analyze(function)`: the contract (see below);
+* `make_glue(contract, ext_name, target)`: the glue's assembly text;
+* `port_files()` and, with the `port_hook` capability, `port_hook()`;
+* optionally `glue_flags()` (link flags for kernel + glue) and `plant()`.
+
+Capabilities decide what the engine does:
+
+| Capability | Unlocks |
+|---|---|
+| `discover` `inspect` `lower` `glue` `execute` `bench` | the lab: differential tests, edge cases, lanes, guard-page harness, timing |
+| `domain_guards` | the glue enforces `[kernel.domain]` and equal-length groups |
+| `port`, `port_hook` | `go --port`: a port patch; the adapter places its own hook |
+| `profile` | `scan` ranks functions by time in the workload (without it, `--focus` names them) |
+| `capture`, `replay` | the workload's real arguments are captured and replayed against the trial |
+| `plant` | planted-bug gate: mutants of the function must be caught by the evidence |
+| `scope` | the adapter can tell which functions a diff changes (same-language edits) |
+
+A pack without `scope` may change a source file only by `bfa:native`
+blocks: the engine compares the file with every block (and the one blank
+line before each) removed against the original. Put exactly one blank line
+before each block you insert and nothing else, and the check holds.
+
+## The runner
+
+Code in the project's language runs in a runner the adapter starts:
+`runner.rb` for Ruby. It reads JSON-line requests from the file descriptor
+pair in `BFA_RUNNER_FDS`, so user code that prints cannot corrupt the
+protocol. The methods and the value encoding (floats as IEEE bit patterns,
+big integers as decimal strings) are documented at the top of
+`common/bfa_host.py`. The adapter enforces every timeout by killing the
+runner and starting another, then replaying the corpora it remembers, so a
+runner never has to interrupt user code and a crashing kernel costs one
+case.
+
+For `execute` and `bench`, `impl` is the reference (the user's function)
+or a native library (`lib`, `ext`): the kernel and the glue linked into one
+shared library, which the runner loads the way the project's runtime loads
+native code and calls through the glue. Native calls must go through the
+glue, never straight to the kernel: the glue is what is verified.
+
+For a compiled language the runner is a harness program: generated, built
+against the project's code (a `main` package for Go, a class for Java, a
+crate for Rust), started once per session and rebuilt when sources change.
+The harness may be written in the host language (it is test scaffolding,
+not shipped code), or for C, in Python calling a shared library with ctypes.
+
+## The front-end
+
+The shared lowering reads a restricted, annotated Python function and
+writes assembly with that function's exact semantics, or declines. A
+front-end translates one function of its language into that Python,
+spelling out each semantic difference with a pseudo-builtin (the list is in
+the docstring of `common/bfa_lower.py`): Lua's `//` on integers is floor
+division, as Python's, but Go's `/` truncates (`_bfa_tdiv`), Java's `int`
+wraps (`_bfa_wrap32`), C's `%` keeps the dividend's sign (`_bfa_tmod`), a Lua
+index is 1-based and must be in range (`xs[_bfa_ix(i - 1)]`), and only `nil`
+and `false` are false in Ruby and Lua (`_bfa_truthy`). A plain `xs[i]` has
+Python's meaning (negative indices count from the end): use it only where
+the source means the same, such as a counter of `range(0, len(xs))`, which
+also lets the lowering vectorize the loop.
+
+The contract (`docs/CONTRACTS.md`) has the parameter and result types
+(`bigint`, `i64`, `i32`, `f64`, `bool`, `slice<T>`, `mut_slice<T>` with
+`T` in `bigint i64 i32 f64 u8`), facts about the language
+(`provenance: "language"`: what the kernel must reproduce) and inferred
+facts (`provenance: "inferred"`: what the analysis found, with `guarded`
+for what the glue re-checks on every call). `contract.adapter` holds what
+the pack needs later: at least `file`, `module`, `qualname`, `py`, `consts`
+and `line_map` (generated line -> source line, so a decline names the right
+line).
+
+A front-end declines with a reason rather than guess: a function it cannot
+translate exactly is reported by `scan` as not lowerable, with the reason.
+Types come from the language where it has them, and from annotations where
+it does not (RBS or YARD for Ruby, LuaLS or JSDoc comments, R's
+`stopifnot(is.double(x))` style). Parsing should use the language's own
+parser where one is available to programs (Ripper for Ruby, `go/ast`,
+`javac`'s tree API, `syn` via a harness, R's `parse()`), through the runner.
+
+## The glue
+
+Glue is the boundary between the host runtime and the kernel. It is
+assembly, written with `bfa_asm` (helpers in `bfa_glue_common.py`), for
+x86-64 and AArch64, Linux and macOS, like the kernel. It must keep the
+obligations in `docs/ADAPTER_PROTOCOL.md`:
+
+1. take only argument representations it converts exactly, and run the
+   original for anything else;
+2. enforce the developer domain and equal-length groups (`domain_guards`);
+3. re-check guarded facts on every call (Ruby: constants, and that core
+   methods the kernel relies on are still the built-in ones);
+4. on `BFA_FALLBACK`, run the original with untouched arguments: a kernel
+   may have written part of a mutable argument before it falls back, so
+   mutable arguments are copied in and written back only on `BFA_OK`;
+5. count calls and fallbacks.
+
+When it depends on the layout of the runtime's objects (Ruby's `RArray`
+flags), the glue checks that layout once, when it loads, against the
+runtime's own functions, and stays out of the way (the original runs) if
+anything differs. Compiled languages need much less glue: their arguments
+already have one representation, so it checks lengths, aliasing and the
+domain, then calls the kernel.
+
+## The port
+
+`go --port` writes a patch with `bfa_native/` (the runtime files from
+`port_files()`, then `kernels.json` and `kernels/<symbol>/{kernel.s,
+glue.s, contract.json}`) and a hook in each ported source file, from
+`port_hook()`. After `bfa apply`, the developer runs `port_build`; the
+engine runs it too before tests and the workload. What a runtime must do:
+
+* load nothing, and change nothing, when the build is missing, the CPU
+  lacks the kernel's target features (`/proc/cpuinfo` flags on Linux,
+  `sysctl` on macOS: see `ruby/port/bfa_native.rb`), or `BFA_DISABLE=1` is
+  set;
+* bind the original for fallback, then route calls through the glue;
+* report state, calls and fallbacks per kernel (`BfaNative.status`).
+
+Interpreted languages replace the function at load time (Ruby aliases the
+method and binds a native one; Lua replaces the table field). Languages
+whose functions cannot be replaced from outside put a block at the top of
+each ported function that tries the kernel first and falls through to the
+original body, plus at most one block where declarations go (imports, an
+`extern` block). The build may generate code into `bfa_native/_build/`, but
+the source must still build and run correctly when `_build/` does not exist.
+
+## Tests and examples
+
+Each pack ships `examples/<name>-kernels/` (a bfa.toml, a workload printing
+a checksum, a test command, a few kernels: a float count, a dot product, an
+integer hash, an in-place scale, a nested-loop pair count) and
+`crates/bfa-cli/tests/lang_<name>.rs`, which copies the example, runs
+`scan` and `go --port --focus <fn>` (verified, V4), checks the patch, applies
+it, runs the workload (same output) and tests, shows that the native kernel
+ran and that a fallback leads to the original, and undoes it exactly. CI
+installs the runtime and runs the same flow on Linux and macOS.
+
+A pack is done when `go --port` verifies the example at V4 with every gate
+the pack's capabilities allow passing, the applied port is faster on the
+workload, it works on x86-64 Linux and macOS (Apple silicon: AArch64), and
+`cargo test` passes.

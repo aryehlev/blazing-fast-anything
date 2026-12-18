@@ -64,11 +64,48 @@ fn hash_comment() -> String {
 
 include!(concat!(env!("OUT_DIR"), "/adapter_files.rs"));
 
+/// The adapter sources BFA runs: the copy built into the binary, or, with
+/// `BFA_ADAPTERS_DIR` set, the files of that directory (for working on a
+/// language pack without rebuilding `bfa`; the same files are skipped as
+/// when embedding).
+pub fn adapter_files() -> &'static [(String, Vec<u8>)] {
+    static FILES: std::sync::OnceLock<Vec<(String, Vec<u8>)>> = std::sync::OnceLock::new();
+    FILES.get_or_init(|| match std::env::var_os("BFA_ADAPTERS_DIR") {
+        Some(dir) => {
+            fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+                let mut entries: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().collect();
+                entries.sort_by_key(|e| e.file_name());
+                for e in entries {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') || ["__pycache__", "node_modules", "target"].contains(&name.as_str()) {
+                        continue;
+                    }
+                    let p = e.path();
+                    if p.is_dir() {
+                        if name != "tests" {
+                            walk(root, &p, out);
+                        }
+                    } else if !name.ends_with(".pyc") {
+                        if let Ok(bytes) = std::fs::read(&p) {
+                            out.push((p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/"), bytes));
+                        }
+                    }
+                }
+            }
+            let root = PathBuf::from(dir);
+            let mut out = vec![];
+            walk(&root, &root, &mut out);
+            out
+        }
+        None => ADAPTER_FILES.iter().map(|(f, b)| (f.to_string(), b.to_vec())).collect(),
+    })
+}
+
 /// Every built-in language, Python first.
 pub fn languages() -> &'static [Language] {
     static LANGS: std::sync::OnceLock<Vec<Language>> = std::sync::OnceLock::new();
     LANGS.get_or_init(|| {
-        let mut v: Vec<Language> = ADAPTER_FILES
+        let mut v: Vec<Language> = adapter_files()
             .iter()
             .filter(|(f, _)| f.ends_with("/language.json") && f.matches('/').count() == 1)
             .map(|(f, text)| serde_json::from_slice(text).unwrap_or_else(|e| panic!("adapters/{f}: {e}")))
@@ -150,12 +187,12 @@ pub fn adapter_command(name: &str, python: &str, state_dir: &Path) -> Result<Vec
     };
     let dir = state_dir.join("adapters");
     let own = format!("{}/", lang.name);
-    for (file, bytes) in ADAPTER_FILES.iter().filter(|(f, _)| f.starts_with("common/") || f.starts_with(&own)) {
+    for (file, bytes) in adapter_files().iter().filter(|(f, _)| f.starts_with("common/") || f.starts_with(&own)) {
         let p = dir.join(file);
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        if std::fs::read(&p).ok().as_deref() != Some(*bytes) {
+        if std::fs::read(&p).ok().as_deref() != Some(bytes.as_slice()) {
             std::fs::write(&p, bytes).with_context(|| format!("writing {}", p.display()))?;
         }
     }

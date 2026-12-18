@@ -31,22 +31,30 @@ pub const DIR: &str = "bfa_native";
 pub const HOOK_BEGIN: &str = "--- bfa:native";
 pub const HOOK_END: &str = "--- end bfa:native ---";
 
-/// The text without its `bfa:native` hook block (and the blank line before
-/// it), so a file that differs only by the hook compares equal.
+/// The text without its `bfa:native` hook blocks (each with the blank line
+/// before it), so a file that differs only by hooks compares equal. A
+/// language whose functions cannot be replaced from outside puts one block
+/// in each ported function and one where declarations go; the others use a
+/// single block.
 pub fn strip_hook(text: &str) -> String {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let Some(b) = lines.iter().position(|l| l.contains(HOOK_BEGIN)) else {
-        return text.to_string();
-    };
-    let Some(e) = lines[b..].iter().position(|l| l.contains(HOOK_END)).map(|e| e + b) else {
-        return text.to_string();
-    };
-    let mut start = b;
-    if start > 0 && lines[start - 1].trim().is_empty() {
-        start -= 1;
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let end = lines[i].contains(HOOK_BEGIN).then(|| lines[i..].iter().position(|l| l.contains(HOOK_END)).map(|e| e + i)).flatten();
+        match end {
+            Some(e) => {
+                if i > 0 && lines[i - 1].trim().is_empty() && out.ends_with(lines[i - 1]) {
+                    out.truncate(out.len() - lines[i - 1].len());
+                }
+                i = e + 1;
+            }
+            None => {
+                out.push_str(lines[i]);
+                i += 1;
+            }
+        }
     }
-    let mut out: String = lines[..start].concat();
-    out.push_str(&lines[e + 1..].concat());
     out
 }
 /// Manifest version 2: kernels and glue are both assembly.
@@ -363,5 +371,17 @@ mod tests {
         assert_eq!(add_hook(&out, "# --- bfa:native y\n"), out);
         let t2 = "def f():\n    pass";
         assert!(add_hook(t2, "# --- bfa:native x\n").ends_with("# --- bfa:native x\n"));
+    }
+
+    #[test]
+    fn every_hook_block_is_stripped() {
+        let orig = "import x\n\nfn f() {\n    body\n}\n";
+        let hooked = "import x\n\n// --- bfa:native decl\nextern f2;\n// --- end bfa:native ---\n\nfn f() {\n\n    // --- bfa:native call\n    if f2() { return }\n    // --- end bfa:native ---\n    body\n}\n";
+        assert_eq!(strip_hook(hooked), orig);
+        // An unterminated block is left alone.
+        let open = "a\n// --- bfa:native\nb\n";
+        assert_eq!(strip_hook(open), open);
+        // A body edit is still a difference.
+        assert_ne!(strip_hook(&hooked.replace("body", "other")), orig);
     }
 }
