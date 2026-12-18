@@ -1002,7 +1002,7 @@ class Lowerer:
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             v = self.int_const(node.operand)
             return None if v is None else -v
-        if isinstance(node, ast.Name) and node.id in self.consts and node.id not in self.locals \
+        if isinstance(node, ast.Name) and node.id in self.consts and node.id not in self.local_names \
                 and type(self.consts[node.id]) is int:
             return self.consts[node.id]
         return None

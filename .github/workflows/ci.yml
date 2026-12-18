@@ -27,6 +27,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
       - name: Rust
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -35,6 +38,7 @@ jobs:
         run: |
           uname -a
           python3 --version
+          ruby --version
           (clang --version || cc --version) | head -1
           if [ "$(uname)" = Darwin ]; then
             sysctl -n machdep.cpu.brand_string
@@ -76,3 +80,22 @@ jobs:
           diff <(python3 workload.py) <(BFA_DISABLE=1 python3 workload.py)
           time python3 workload.py
           time BFA_DISABLE=1 python3 workload.py
+      - name: Port the Ruby example on this machine and run it
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bfa="$PWD/target/release/bfa"
+          work="$RUNNER_TEMP/demo-ruby"
+          cp -R examples/ruby-kernels "$work"
+          export BFA_HOME="$RUNNER_TEMP/bfa-home-ruby"
+          cd "$work"
+          "$bfa" scan
+          "$bfa" go --port
+          "$bfa" apply --attempt a1
+          ruby bfa_native/build.rb
+          ruby test/kernels_test.rb
+          ruby -e 'require_relative "kernels"; st = BfaNative.status; p st; abort "a kernel did not load" unless !st.empty? && st.values.all? { |v| v["state"] == "native" }'
+          diff <(ruby workload.rb) <(BFA_DISABLE=1 ruby workload.rb)
+          time ruby workload.rb
+          time BFA_DISABLE=1 ruby workload.rb

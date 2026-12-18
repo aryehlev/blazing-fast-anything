@@ -458,7 +458,13 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
             v["functions"].as_array().cloned().unwrap_or_default()
         } else if let Some(entry) = workload_entry(&cfg.project.language, &w.run).filter(|_| rep.adapter.has("profile")) {
             cx.say(&format!("profiling workload {}…", w.name));
-            rep.call("profile", entry, 3600)?["functions"].as_array().cloned().unwrap_or_default()
+            match rep.call("profile", entry, 3600) {
+                Ok(r) => r["functions"].as_array().cloned().unwrap_or_default(),
+                Err(e) => {
+                    s.notes.push(format!("workload {}: profiling failed ({e:#}); name functions with --focus, or rank them with --profile-command", w.name));
+                    vec![]
+                }
+            }
         } else {
             s.notes.push(if rep.adapter.has("profile") {
                 format!(
@@ -1185,8 +1191,8 @@ pub fn undo(cx: &Ctx, session: Option<&str>, attempt: Option<&str>, force: bool)
             std::fs::copy(backup.join(p), &dst).with_context(|| format!("restoring {p}"))?;
         }
     }
-    // build products of a port this attempt created
-    if ap.created.iter().any(|p| p == &format!("{}/__init__.py", port::DIR)) {
+    // build products of a port this attempt created (any language's runtime)
+    if ap.created.iter().any(|p| p == &format!("{}/kernels.json", port::DIR)) {
         for d in ["_build", "__pycache__"] {
             let _ = std::fs::remove_dir_all(cx.root.join(port::DIR).join(d));
         }

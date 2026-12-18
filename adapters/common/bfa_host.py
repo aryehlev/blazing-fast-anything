@@ -46,7 +46,7 @@ Runner methods (params -> result):
     profile       {run}                         -> {wall_s, profiled_s, functions}
     capture       {run, functions, limit, seed, max_elems} -> {samples, calls, skipped, distinct}
     load_cases    {id, cases}                   -> {cases}
-    run_cases     {id, function, file, impl, start, count} -> items: outcomes; {native}
+    run_cases     {id, function, file, impl, start, end} -> items: outcomes; {native}
     native_status {}                            -> {present, imported, kernels}
 
 An outcome is {"ret", "mut", "error", "fallback"} as in the adapter
@@ -267,10 +267,11 @@ class Runner:
                 raise RunnerError(str(msg["error"]))
             return msg.get("result") or {}
 
-    def stream(self, method, params, n, item_timeout_ms, budget_s=None):
+    def stream(self, method, params, n, item_timeout_ms, budget_s=None, stop_on_timeout=False):
         """Outcomes of a streaming call over cases [start, n): a case that
         times out or crashes the runner gets a timeout outcome, and the
-        call resumes after it in a fresh runner."""
+        call resumes after it in a fresh runner (or, with stop_on_timeout,
+        ends at the first timeout)."""
         out = []
         start = params.get("start", 0)
         last = {}
@@ -285,7 +286,10 @@ class Runner:
             except RunnerDied as e:
                 out.extend(got)
                 # the case in flight hung (killed) or crashed the runner
-                out.append({"timeout": True} if "timed out" in str(e) else {"error": "BFA:RunnerCrashed"})
+                timed_out = "timed out" in str(e)
+                out.append({"timeout": True} if timed_out else {"error": "BFA:RunnerCrashed"})
+                if timed_out and stop_on_timeout:
+                    break
                 start = start + len(got) + 1
         return out[: n - params.get("start", 0)], last
 
@@ -348,6 +352,10 @@ class HostAdapter:
     def runtime_version(self):
         return (self.runner.hello or {}).get("version", "?")
 
+    def glue_flags(self):
+        """Link flags for kernel + glue libraries."""
+        return link_flags()
+
     # -- lifecycle
     def initialize(self, root, state_dir=None, pin_cpu=None, **_):
         self.root = os.path.abspath(root)
@@ -370,7 +378,7 @@ class HostAdapter:
             "runtime": self.runtime_version(),
             "pinned_cpu": pinned,
             "capabilities": list(self.CAPABILITIES),
-            "glue": link_flags(),
+            "glue": self.glue_flags(),
         }
 
     def shutdown(self, **_):
@@ -443,7 +451,7 @@ class HostAdapter:
             asm = self.make_glue(contract, ext_name, machine_target(target))
         except (bfa_lower.Unsupported, ValueError, KeyError) as e:
             raise ValueError(f"no boundary glue for {contract.get('function')}: {e}")
-        return {"language": "asm", "source": asm, "entry": ext_name, **link_flags()}
+        return {"language": "asm", "source": asm, "entry": ext_name, **self.glue_flags()}
 
     def _file_of(self, function):
         c = self.contracts.get(function)
@@ -506,17 +514,8 @@ class HostAdapter:
     def run_cases(self, function, id, impl=None, timeout_ms=2000, start=0, count=None, stop_on_timeout=False, **_):
         n = self.case_len[id] if count is None else min(self.case_len[id], start + count)
         params = {"id": id, "function": function, "file": self._file_of(function),
-                  "impl": impl or {"kind": "current"}, "start": start}
-        if stop_on_timeout:
-            items, last = [], {}
-            while start < n:
-                got, last = self.runner.stream("run_cases", dict(params, start=start), start + 1, timeout_ms)
-                items.extend(got)
-                start += 1
-                if got and got[-1].get("timeout"):
-                    break
-        else:
-            items, last = self.runner.stream("run_cases", params, n, timeout_ms)
+                  "impl": impl or {"kind": "current"}, "start": start, "end": n}
+        items, last = self.runner.stream("run_cases", params, n, timeout_ms, stop_on_timeout=stop_on_timeout)
         native = last.get("native") if isinstance(last, dict) else None
         if native is None:
             try:

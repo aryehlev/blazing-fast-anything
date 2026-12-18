@@ -1,0 +1,18 @@
+{
+  "name": "ruby",
+  "display": "Ruby",
+  "fence": "ruby",
+  "exts": ["rb"],
+  "script": "bfa_adapter.py",
+  "runtime": ["ruby", "--version"],
+  "port_build": ["ruby", "bfa_native/build.rb"],
+  "workloads": ["workload.rb", "bench.rb", "benchmark.rb", "main.rb"],
+  "run": ["ruby", "{}"],
+  "tests": ["ruby", "-Ilib", "-e", "Dir['test/**/*_test.rb', 'test/**/test_*.rb'].each { |f| require File.expand_path(f) }"],
+  "markers": ["Gemfile", ".ruby-version", "Rakefile"],
+  "about": [
+    "Ruby 3.2+ methods typed with RBS inline (`#: (Array[Float], Float) -> Integer`) or YARD tags",
+    "boundary glue is a Ruby C extension written in assembly; core methods are re-checked on every call",
+    "profiling and argument capture run the workload in process (`ruby script.rb ...`)"
+  ]
+}
