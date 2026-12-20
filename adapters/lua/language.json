@@ -1,0 +1,18 @@
+{
+  "name": "lua",
+  "display": "Lua",
+  "fence": "lua",
+  "exts": ["lua"],
+  "script": "bfa_adapter.py",
+  "runtime": ["lua", "-v"],
+  "port_build": ["lua", "bfa_native/build.lua"],
+  "workloads": ["workload.lua", "bench.lua", "benchmark.lua", "main.lua"],
+  "run": ["lua", "{}"],
+  "tests": ["lua", "test/kernels_test.lua"],
+  "markers": [".luarc.json", ".busted", "init.lua"],
+  "about": [
+    "Lua 5.4 (PUC-Rio) functions typed with LuaLS annotations (`---@param xs number[]`, `---@return integer`)",
+    "boundary glue is a Lua C module written in assembly; library functions it relies on are re-checked on every call",
+    "profiling and argument capture run the workload in process (`lua script.lua ...`)"
+  ]
+}
