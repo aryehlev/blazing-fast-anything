@@ -1,0 +1,45 @@
+# Example: the hot paths of examples/python-kernels, in JavaScript (Node.js).
+#   bfa -C examples/javascript-kernels scan
+#   bfa -C examples/javascript-kernels go --port
+
+[project]
+name = "javascript-kernels"
+language = "javascript"
+
+[[workload]]
+name = "sensors"
+run = ["node", "workload.js"]        # stdout ("checksum …") must stay identical
+warmup = 1
+timeout = "60s"
+
+[checks]
+test = ["node", "test/kernels.test.js"]
+
+[proof]
+runs = 7
+max_runs = 21
+min_gain = "3%"
+max_memory_growth = "15%"
+planted_bugs = 3
+
+[native]
+enabled = true
+min_level = "V3"
+
+[native.search]
+generations = 2
+beam_width = 2
+max_candidates = 10
+finalists = 2
+
+[ai]
+provider = "none"
+
+# seed < 1 never terminates in the original (the map reaches 0 and stays
+# there), so the developer restricts the domain. The boundary glue sends
+# anything outside it to the original function.
+[[kernel]]
+function = "kernels.collatzSteps"
+[kernel.domain.seed]
+min = 1
+max = 65536
