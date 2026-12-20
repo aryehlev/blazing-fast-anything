@@ -1,0 +1,19 @@
+{
+  "name": "javascript",
+  "display": "JavaScript",
+  "fence": "javascript",
+  "exts": ["js", "cjs"],
+  "comment": "//",
+  "script": "bfa_adapter.py",
+  "runtime": ["node", "--version"],
+  "port_build": ["node", "bfa_native/build.js"],
+  "workloads": ["workload.js", "bench.js", "benchmark.js", "main.js", "index.js"],
+  "run": ["node", "{}"],
+  "tests": ["node", "--test"],
+  "markers": ["package.json", ".nvmrc", ".node-version"],
+  "about": [
+    "Node.js 18+ CommonJS modules; exported functions typed with JSDoc (`@param {Float64Array} xs`, `@returns {number}`)",
+    "boundary glue is a Node-API addon written in assembly: typed arrays are passed without copying, Math is re-checked on every call",
+    "profiling and argument capture run the workload in a child `node` that wraps the project's exports"
+  ]
+}
