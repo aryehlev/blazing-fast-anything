@@ -1,0 +1,53 @@
+# Example: the hot paths of examples/python-kernels, in Go.
+#   bfa -C examples/go-kernels scan
+#   bfa -C examples/go-kernels go --port
+
+[project]
+name = "go-kernels"
+language = "go"
+
+[[workload]]
+name = "bids"
+run = ["go", "run", "."]            # stdout ("checksum …") must stay identical
+warmup = 1
+timeout = "120s"
+
+[checks]
+test = ["go", "test", "./..."]
+
+[proof]
+runs = 7
+max_runs = 21
+min_gain = "3%"
+max_memory_growth = "15%"
+planted_bugs = 3
+
+[native]
+enabled = true
+min_level = "V3"
+
+[native.search]
+generations = 2
+beam_width = 2
+max_candidates = 10
+finalists = 2
+
+[ai]
+provider = "none"
+
+# n <= 0 never terminates in the original, so the developer restricts the
+# domain. The boundary glue sends anything outside it to the original Go.
+[[kernel]]
+function = "kernels.CollatzSteps"
+[kernel.domain.n]
+min = 1
+max = 65536
+
+# eps is a distance: the developer declares it non-negative. A negative or
+# NaN eps goes to the original Go (which then counts nothing). (An integer
+# bound: `bfa __guard` cannot read a float bound such as 0.0 back.)
+[[kernel]]
+function = "kernels.ClosePairs"
+[kernel.domain.eps]
+min = 0
+allow_nan = false

@@ -1,0 +1,19 @@
+{
+  "name": "go",
+  "display": "Go",
+  "fence": "go",
+  "exts": ["go"],
+  "script": "bfa_adapter.py",
+  "runtime": ["go", "version"],
+  "port_build": ["go", "run", "bfa_native/build.go"],
+  "workloads": ["main.go"],
+  "run": ["go", "run", "."],
+  "tests": ["go", "test", "./..."],
+  "markers": ["go.mod"],
+  "comment": "//",
+  "about": [
+    "Go 1.17+ modules: functions of non-main packages with int, int64, int32, float64, bool, slice and string parameters",
+    "the port is a Go package (bfa_native) with no cgo: kernels are assembled into images it embeds and maps, called through a Go assembly trampoline",
+    "the test runner is built inside the module with `go build -overlay`; profiling uses runtime/pprof through an overlay on package main"
+  ]
+}
