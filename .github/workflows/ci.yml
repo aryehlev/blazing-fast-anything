@@ -37,6 +37,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Lua
+        run: |
+          if [ "$(uname)" = Darwin ]; then brew install lua; else sudo apt-get install -y -qq lua5.4; fi
+          lua -v
       - name: Rust
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -174,3 +178,22 @@ jobs:
           diff <(node workload.js) <(BFA_DISABLE=1 node workload.js)
           time node workload.js
           time BFA_DISABLE=1 node workload.js
+      - name: Port the Lua example on this machine and run it
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bfa="$PWD/target/release/bfa"
+          work="$RUNNER_TEMP/demo-lua"
+          cp -R examples/lua-kernels "$work"
+          export BFA_HOME="$RUNNER_TEMP/bfa-home-lua"
+          cd "$work"
+          "$bfa" scan
+          "$bfa" go --port
+          "$bfa" apply --attempt a1
+          lua bfa_native/build.lua
+          lua test/kernels_test.lua
+          lua -e 'package.path = "./?.lua;" .. package.path; require("kernels"); local n = 0; for f, v in pairs(require("bfa_native").status()) do print(f, v.state); n = n + 1; assert(v.state == "native", "a kernel did not load") end; assert(n > 0, "no kernels")'
+          diff <(lua workload.lua) <(BFA_DISABLE=1 lua workload.lua)
+          time lua workload.lua
+          time BFA_DISABLE=1 lua workload.lua
