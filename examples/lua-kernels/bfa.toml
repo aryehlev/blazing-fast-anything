@@ -1,0 +1,44 @@
+# Example: the hot paths of examples/python-kernels, in Lua 5.4.
+#   bfa -C examples/lua-kernels scan
+#   bfa -C examples/lua-kernels go --port
+
+[project]
+name = "lua-kernels"
+language = "lua"
+
+[[workload]]
+name = "bids"
+run = ["lua", "workload.lua"]        # stdout ("checksum …") must stay identical
+warmup = 1
+timeout = "60s"
+
+[checks]
+test = ["lua", "test/kernels_test.lua"]
+
+[proof]
+runs = 7
+max_runs = 21
+min_gain = "3%"
+max_memory_growth = "15%"
+planted_bugs = 3
+
+[native]
+enabled = true
+min_level = "V3"
+
+[native.search]
+generations = 2
+beam_width = 2
+max_candidates = 10
+finalists = 2
+
+[ai]
+provider = "none"
+
+# n <= 0 never terminates in the original, so the developer restricts the
+# domain. The boundary glue sends anything outside it to the original.
+[[kernel]]
+function = "kernels.collatz_steps"
+[kernel.domain.n]
+min = 1
+max = 65536
