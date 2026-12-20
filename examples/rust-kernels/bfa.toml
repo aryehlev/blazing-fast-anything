@@ -1,0 +1,53 @@
+# Example: the hot paths of examples/ruby-kernels, in Rust.
+#   bfa -C examples/rust-kernels scan
+#   bfa -C examples/rust-kernels go --port --focus kernels.close_pairs
+
+[project]
+name = "rust-kernels"
+language = "rust"
+
+[[workload]]
+name = "bids"
+run = ["cargo", "run", "--release", "--quiet"]   # stdout ("checksum …") must stay identical
+warmup = 1
+timeout = "300s"
+# Every checkout BFA runs builds into its own target/, even when CARGO_TARGET_DIR is set.
+env = { CARGO_TARGET_DIR = "target" }
+
+[checks]
+test = ["cargo", "test", "--quiet"]
+timeout = "600s"
+
+[proof]
+runs = 7
+max_runs = 21
+min_gain = "3%"
+max_memory_growth = "15%"
+planted_bugs = 3
+
+[native]
+enabled = true
+min_level = "V3"
+
+[native.search]
+generations = 2
+beam_width = 2
+max_candidates = 10
+finalists = 2
+
+[ai]
+provider = "none"
+
+# The boundary glue sends anything outside a declared domain to the original.
+[[kernel]]
+function = "kernels.close_pairs"
+[kernel.domain.eps]
+min = 0
+max = 1000000
+
+# n <= 0 never terminates in the original, so the developer restricts the domain.
+[[kernel]]
+function = "kernels.collatz_steps"
+[kernel.domain.n]
+min = 1
+max = 65536
