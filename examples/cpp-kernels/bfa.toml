@@ -1,0 +1,54 @@
+# Example: the hot paths of examples/python-kernels, in C++.
+#   bfa -C examples/cpp-kernels scan
+#   bfa -C examples/cpp-kernels go --port --focus kernels.kern.close_pairs
+# The C++ pack reads CXX and CXXFLAGS from the Makefile: kernels are verified
+# against the project's own compiler at its own flags.
+
+[project]
+name = "cpp-kernels"
+language = "cpp"
+
+[[workload]]
+name = "batch"
+run = ["make", "-s", "run"]          # stdout ("checksum …") must stay identical
+warmup = 1
+timeout = "120s"
+
+[checks]
+build = ["make", "-s", "all"]
+test = ["make", "-s", "test"]
+
+[proof]
+runs = 7
+max_runs = 21
+min_gain = "3%"
+max_memory_growth = "15%"
+planted_bugs = 3
+
+[native]
+enabled = true
+min_level = "V3"
+
+[native.search]
+generations = 2
+beam_width = 2
+max_candidates = 10
+finalists = 2
+
+[ai]
+provider = "none"
+
+# n <= 0 never terminates in the original, so the developer restricts the
+# domain. The boundary glue sends anything outside it to the original code.
+[[kernel]]
+function = "kernels.kern.collatz_steps"
+[kernel.domain.n]
+min = 1
+max = 65536
+
+# eps is a distance: the kernel is only used for eps >= 0 (a negative eps
+# runs the original, which finds no pairs).
+[[kernel]]
+function = "kernels.kern.close_pairs"
+[kernel.domain.eps]
+min = 0.0

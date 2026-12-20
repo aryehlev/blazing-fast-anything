@@ -1,0 +1,17 @@
+{
+  "name": "c",
+  "display": "C",
+  "fence": "c",
+  "exts": ["c"],
+  "comment": "//",
+  "script": "bfa_adapter.py",
+  "runtime": ["cc", "--version"],
+  "port_build": ["python3", "bfa_native/build.py"],
+  "workloads": [],
+  "markers": ["Makefile", "compile_commands.json", "CMakeLists.txt", "meson.build", "configure.ac"],
+  "about": [
+    "C99 and later, parsed by clang (`clang` on PATH, or BFA_CLANG); build settings from compile_commands.json, the Makefile, or CC/CFLAGS",
+    "arrays are a pointer followed by its length (`const double *xs, size_t n`); the reference is the project's own compiler at the project's flags",
+    "a port adds `bfa:native` blocks to the source and a header that bfa_native/build.py (python3) writes: the kernel compiles into the project's own build"
+  ]
+}
