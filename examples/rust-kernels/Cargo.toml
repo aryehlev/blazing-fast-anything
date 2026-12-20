@@ -1,0 +1,12 @@
+[package]
+name = "rust-kernels"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "workload"
+path = "src/main.rs"
+
+# A project of its own (not a member of the BFA repository's workspace).
+[workspace]

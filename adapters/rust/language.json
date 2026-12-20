@@ -1,0 +1,19 @@
+{
+  "name": "rust",
+  "display": "Rust",
+  "fence": "rust",
+  "exts": ["rs"],
+  "script": "bfa_adapter.py",
+  "runtime": ["rustc", "--version"],
+  "port_build": ["cargo", "build", "--release"],
+  "workloads": ["src/main.rs"],
+  "run": ["cargo", "run", "--release", "--quiet"],
+  "tests": ["cargo", "test", "--quiet"],
+  "markers": ["Cargo.toml"],
+  "comment": "//",
+  "about": [
+    "Rust 2015-2024 crates with a library target: free functions over f64, i64, i32, usize, bool and slices",
+    "the runner is a crate BFA generates and builds with cargo; it calls the library's pub functions",
+    "a port adds a block to each ported function that assembles kernel and glue with global_asm! (no C, no build.rs)"
+  ]
+}
