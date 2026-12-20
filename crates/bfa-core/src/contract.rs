@@ -51,11 +51,47 @@ pub struct Param {
 }
 
 /// A number in a domain bound: integers stay exact.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Num {
     Int(i64),
     Float(f64),
+}
+
+/// By hand rather than `#[serde(untagged)]`: with serde_json's
+/// `arbitrary_precision`, a buffered untagged number arrives as a map, and a
+/// float bound such as `min = 0.0` failed to parse in the guard harness.
+impl<'de> Deserialize<'de> for Num {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Num, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Num;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a number")
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Num, E> {
+                Ok(Num::Int(v))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Num, E> {
+                i64::try_from(v).map(Num::Int).map_err(|_| E::custom(format!("{v} is out of the int64 range")))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Num, E> {
+                Ok(Num::Float(v))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Num, E> {
+                if let Ok(i) = v.parse::<i64>() {
+                    return Ok(Num::Int(i));
+                }
+                v.parse::<f64>().map(Num::Float).map_err(|_| E::custom(format!("{v:?} is not a number")))
+            }
+            // serde_json with arbitrary_precision: {"$serde_json::private::Number": "1.5"}.
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Num, A::Error> {
+                let (_, text): (String, String) = m.next_entry()?.ok_or_else(|| serde::de::Error::custom("empty map is not a number"))?;
+                self.visit_str(&text)
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 impl Num {
@@ -493,5 +529,22 @@ mod tests {
         let mut b = sample();
         b.compare.float_ulps = 1;
         assert_ne!(a.hash(), b.hash());
+    }
+
+    #[test]
+    fn domain_bounds_parse_as_ints_and_floats_through_buffering() {
+        // An untagged enum around ParamDomain buffers its content: the
+        // guard harness reads contracts this way.
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Wrap {
+            D(ParamDomain),
+        }
+        for (text, min, max) in [(r#"{"min": 0.0, "max": 2.5}"#, Num::Float(0.0), Num::Float(2.5)), (r#"{"min": -3, "max": 7}"#, Num::Int(-3), Num::Int(7))] {
+            let Wrap::D(d) = serde_json::from_str::<Wrap>(text).unwrap();
+            assert_eq!((d.min, d.max), (Some(min), Some(max)), "{text}");
+            let d: ParamDomain = serde_json::from_str(text).unwrap();
+            assert_eq!((d.min, d.max), (Some(min), Some(max)), "{text}");
+        }
     }
 }

@@ -13,8 +13,12 @@ code of its own checkout, so a replay compares two real installations, not
 two functions in one process. Candidate kernels first run in a separate
 guard-page harness process, and only then inside an adapter.
 
-The built-in Python adapter (`adapters/python/`) is the reference
-implementation. To use a custom adapter, set `[project] language = "<command line>"`.
+The built-in adapters are language packs, one directory per language under
+`adapters/` (`python/`, `ruby/`, ...), embedded in the `bfa` binary;
+[LANGUAGES.md](LANGUAGES.md) explains how to write one. Packs whose code runs
+in another runtime share `adapters/common/bfa_host.py`, which implements
+this protocol on top of a small runner process in that runtime. To use an
+adapter that is not built in, set `[project] language = "<command line>"`.
 
 ## Values
 
@@ -119,7 +123,8 @@ bugs).
 | `load_corpus` | `id`, `contract`, `cases` | `{cases: n}` |
 | `execute` | `function`, `impl`, `corpus`, `timeout_ms` | `{outcomes}` |
 | `bench` | `function`, `impl`, `corpus`, `inner` | `{ns}` |
-| `port_files` | — | `{files: {"__init__.py", "build.py"}, hook}`: the runtime, build script and import hook a port patch ships in `bfa_native/` |
+| `port_files` | — | `{files: {name: text}, hook, build}`: the runtime and build script a port patch ships in `bfa_native/` (Python: `__init__.py`, `build.py`), the hook text, and which file is the build script |
+| `port_hook` | `text`, `hook`, `contract`, `file` | `{text}`: the source file with the hook for this kernel placed (adapters with the `port_hook` capability; called once per ported function, so it must be idempotent). Without the `scope` capability, removing every `bfa:native` block and the blank line before each must give back the original file |
 
 For `execute` and `bench`, `impl` is `{"kind": "reference"}` or
 `{"kind": "native", "lib": "/path/ext.so", "ext": "ext_name"}`.
