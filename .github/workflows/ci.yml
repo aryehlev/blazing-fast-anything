@@ -34,6 +34,9 @@ jobs:
         with:
           go-version: "1.24"
           cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Rust
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -44,6 +47,7 @@ jobs:
           python3 --version
           ruby --version
           go version
+          node --version
           (clang --version || cc --version) | head -1
           if [ "$(uname)" = Darwin ]; then
             sysctl -n machdep.cpu.brand_string
@@ -151,3 +155,22 @@ jobs:
           go build -o "$RUNNER_TEMP/gowl" .
           time "$RUNNER_TEMP/gowl"
           time BFA_DISABLE=1 "$RUNNER_TEMP/gowl"
+      - name: Port the JavaScript example on this machine and run it
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bfa="$PWD/target/release/bfa"
+          work="$RUNNER_TEMP/demo-js"
+          cp -R examples/javascript-kernels "$work"
+          export BFA_HOME="$RUNNER_TEMP/bfa-home-js"
+          cd "$work"
+          "$bfa" scan
+          "$bfa" go --port
+          "$bfa" apply --attempt a1
+          node bfa_native/build.js
+          node test/kernels.test.js
+          node -e 'require("./kernels"); const st = require("./bfa_native/bfa_native.js").status(); console.log(JSON.stringify(st)); if (!Object.keys(st).length || !Object.values(st).every((v) => v.state === "native")) { console.error("a kernel did not load"); process.exit(1); }'
+          diff <(node workload.js) <(BFA_DISABLE=1 node workload.js)
+          time node workload.js
+          time BFA_DISABLE=1 node workload.js
