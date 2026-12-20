@@ -1,0 +1,46 @@
+# Example: the hot paths of examples/python-kernels, in Java.
+#   bfa -C examples/java-kernels scan
+#   bfa -C examples/java-kernels go --port
+# After `bfa apply`: java bfa_native/Build.java, then run the workload again.
+
+[project]
+name = "java-kernels"
+language = "java"
+
+[[workload]]
+name = "bids"
+run = ["sh", "run.sh", "demo.Workload"]     # stdout ("checksum …") must stay identical
+warmup = 1
+timeout = "120s"
+
+[checks]
+build = ["sh", "run.sh"]                   # compiles into target/ before workloads and tests run
+test = ["sh", "-c", "mkdir -p target/test && javac -nowarn -encoding UTF-8 -d target/test $(find src test bfa_native -name '*.java' 2>/dev/null) && exec java -cp target/test demo.KernelsTest"]
+
+[proof]
+runs = 7
+max_runs = 21
+min_gain = "3%"
+max_memory_growth = "15%"
+planted_bugs = 3
+
+[native]
+enabled = true
+min_level = "V3"
+
+[native.search]
+generations = 2
+beam_width = 2
+max_candidates = 10
+finalists = 2
+
+[ai]
+provider = "none"
+
+# n <= 0 never terminates in the original, so the developer restricts the
+# domain. The boundary glue sends anything outside it to the Java code.
+[[kernel]]
+function = "demo.Kernels.collatzSteps"
+[kernel.domain.n]
+min = 1
+max = 65536

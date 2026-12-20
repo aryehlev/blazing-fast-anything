@@ -1,0 +1,19 @@
+{
+  "name": "java",
+  "display": "Java",
+  "fence": "java",
+  "exts": ["java"],
+  "script": "bfa_adapter.py",
+  "runtime": ["java", "--version"],
+  "port_build": ["java", "bfa_native/Build.java"],
+  "workloads": ["Workload.java", "Bench.java", "Benchmark.java", "Main.java"],
+  "run": ["java", "{}"],
+  "tests": ["mvn", "-q", "test"],
+  "markers": ["pom.xml", "build.gradle", "build.gradle.kts", ".java-version"],
+  "comment": "//",
+  "about": [
+    "Java 17+ (JDK with javac): static methods on int, long, double, boolean and their arrays (byte[] too), parsed and typed by javac's own tree API",
+    "boundary glue is JNI written in assembly; the port adds a nested BfaKernels class and a call at the top of each ported method",
+    "profiling (JDK Flight Recorder) and argument capture (a Java agent) run the workload command as written, through JAVA_TOOL_OPTIONS"
+  ]
+}
