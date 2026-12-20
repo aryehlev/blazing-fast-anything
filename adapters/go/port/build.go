@@ -198,6 +198,11 @@ func assembleImage(kernel, glue, ext, arch, osn, sources string) ([]byte, error)
 	}
 	argv = append(argv, "-o", lib)
 	argv = append(argv, objs...)
+	if osn == "macos" {
+		// As the lab links it: Apple's linker wants libSystem (here through
+		// libm) for any dylib; nothing in the kernel or glue binds to it.
+		argv = append(argv, "-lm")
+	}
 	if err := runTool(argv); err != nil {
 		return nil, err
 	}

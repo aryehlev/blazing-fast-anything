@@ -107,7 +107,7 @@ impl Project {
     /// Run and require `outcome`.
     pub fn expect(&self, args: &[&str], outcome: &str) -> J {
         let (ok, v, err) = self.bfa(args);
-        assert!(ok && v["outcome"] == outcome, "bfa {args:?}: expected {outcome}, got {}\n{}\n{err}", v["outcome"], text(&v));
+        assert!(ok && v["outcome"] == outcome, "bfa {args:?}: expected {outcome}, got {}: {}\n{}\n{err}", v["outcome"], v["summary"], text(&v));
         v
     }
 

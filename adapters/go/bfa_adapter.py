@@ -166,6 +166,11 @@ class GoAdapter(bfa_host.HostAdapter):
         self.parse_cache = (None, None)
         self.variants = {}
 
+    def initialize(self, root, state_dir=None, **kw):
+        # The go command resolves symlinks in its working directory (macOS:
+        # /var -> /private/var), and -overlay keys must match its paths.
+        return super().initialize(os.path.realpath(root), state_dir=state_dir, **kw)
+
     # -- tools
     def _cache(self, *parts):
         d = os.path.join(self.state_dir or os.path.join(self.root, ".bfa"), "go", *parts)
