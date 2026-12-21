@@ -313,9 +313,10 @@ pub struct Outcome {
 impl Outcome {
     pub fn from_json(j: &J) -> Result<Outcome> {
         let o = j.as_object().ok_or_else(|| anyhow!("outcome must be an object"))?;
-        let get = |k: &str| o.get(k).cloned().unwrap_or(J::Null);
+        // Borrowed, not cloned: `ret` and `mut` can hold large arrays.
+        let get = |k: &str| o.get(k).unwrap_or(&J::Null);
         Ok(Outcome {
-            ret: Value::from_json(&get("ret"))?,
+            ret: Value::from_json(get("ret"))?,
             mutated: match get("mut") {
                 J::Array(a) => a.iter().map(Value::from_json).collect::<Result<_>>()?,
                 J::Null => vec![],

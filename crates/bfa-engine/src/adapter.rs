@@ -309,13 +309,26 @@ impl Adapter {
     }
 
     pub fn call(&mut self, method: &str, params: J, timeout: Duration) -> Result<J, RpcError> {
+        self.call_with(method, &params, timeout)
+    }
+
+    /// `call` with borrowed parameters of any serializable type. Nothing is
+    /// copied into an intermediate JSON value on the way out (`json!` copies
+    /// what it is given, and a replay corpus of large arrays is big).
+    pub fn call_with<P: serde::Serialize>(&mut self, method: &str, params: &P, timeout: Duration) -> Result<J, RpcError> {
+        #[derive(serde::Serialize)]
+        struct Request<'a, P> {
+            jsonrpc: &'static str,
+            id: u64,
+            method: &'a str,
+            params: &'a P,
+        }
         if self.child.is_none() {
             return Err(RpcError::Crashed("adapter is not running".into()));
         }
         self.next_id += 1;
         let id = self.next_id;
-        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let line = serde_json::to_string(&req).expect("request serializes") + "\n";
+        let line = serde_json::to_string(&Request { jsonrpc: "2.0", id, method, params }).expect("request serializes") + "\n";
         let write_ok = self.stdin.as_mut().is_some_and(|s| s.write_all(line.as_bytes()).and_then(|_| s.flush()).is_ok());
         if !write_ok {
             let status = self.reap();

@@ -16,6 +16,7 @@
 // the project's own modules as they are loaded, times them (self and total)
 // or samples their arguments, and writes the result when the process exits.
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -95,18 +96,37 @@ function safeString(v) {
 }
 
 // An argument as the declared representation, for a captured call (null: not representable).
-function encAs(v, rep) {
+function accepts(v, rep) {
   switch (rep) {
-    case 'number': return typeof v === 'number' ? { f: f2hex(v) } : null;
-    case 'boolean': return typeof v === 'boolean' ? v : null;
-    case 'Float64Array': return v instanceof Float64Array ? Array.from(v, (x) => ({ f: f2hex(x) })) : null;
-    case 'Int32Array': return v instanceof Int32Array ? Array.from(v) : null;
-    case 'Uint8Array':
-      return v instanceof Uint8Array ? { b: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('hex') } : null;
-    case 'Array':
-      return Array.isArray(v) && v.every((x) => typeof x === 'number') ? v.map((x) => ({ f: f2hex(x) })) : null;
+    case 'number': return typeof v === 'number';
+    case 'boolean': return typeof v === 'boolean';
+    case 'Float64Array': return v instanceof Float64Array;
+    case 'Int32Array': return v instanceof Int32Array;
+    case 'Uint8Array': return v instanceof Uint8Array;
+    case 'Array': return Array.isArray(v) && v.every((x) => typeof x === 'number');
+    default: return false;
+  }
+}
+
+function encAs(v, rep) {
+  if (!accepts(v, rep)) return null;
+  switch (rep) {
+    case 'number': return { f: f2hex(v) };
+    case 'boolean': return v;
+    case 'Float64Array': return Array.from(v, (x) => ({ f: f2hex(x) }));
+    case 'Int32Array': return Array.from(v);
+    case 'Uint8Array': return { b: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('hex') };
+    case 'Array': return v.map((x) => ({ f: f2hex(x) }));
     default: return null;
   }
+}
+
+// The exact bytes of an accepted argument, for the distinct-call hash.
+function argBytes(v, rep) {
+  if (ArrayBuffer.isView(v)) return Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+  if (rep === 'Array') return Buffer.from(Float64Array.from(v).buffer);
+  if (typeof v === 'number') return Buffer.from(Float64Array.of(v).buffer);
+  return Buffer.from(String(v));
 }
 
 function sizeOf(v) {
@@ -397,24 +417,33 @@ function preload() {
     samples[f] = []; seen[f] = 0; skipped[f] = 0; distinct[f] = new Set();
   }
 
+  // Every accepted call is counted and hashed; only a call that takes a
+  // reservoir slot is encoded. Encoding every call of a hot function with
+  // large arrays costs far more than the workload, and keeping each encoding
+  // as a set key held gigabytes.
   function sample(id, args) {
     const s = spec.specs[id];
-    if (args.length < s.reprs.length || args.slice(0, s.reprs.length).reduce((n, a) => n + sizeOf(a), 0) > spec.maxElems) {
-      skipped[id]++;
-      return;
-    }
-    const e = s.reprs.map((rep, i) => encAs(args[i], rep));
-    if (e.some((x) => x === null)) {
+    if (args.length < s.reprs.length || args.slice(0, s.reprs.length).reduce((n, a) => n + sizeOf(a), 0) > spec.maxElems ||
+        !s.reprs.every((rep, i) => accepts(args[i], rep))) {
       skipped[id]++;
       return;
     }
     seen[id]++;
-    if (distinct[id].size < 100000) distinct[id].add(JSON.stringify(e));
-    if (samples[id].length < spec.limit) samples[id].push(e);
-    else {
-      const j = Math.floor(rand() * seen[id]);
-      if (j < spec.limit) samples[id][j] = e;
+    if (distinct[id].size < 100000) {
+      const h = crypto.createHash('sha1');
+      s.reprs.forEach((rep, i) => {
+        const b = argBytes(args[i], rep);
+        h.update(`${rep}:${b.length}:`);
+        h.update(b);
+      });
+      distinct[id].add(h.digest('base64'));
     }
+    let j = samples[id].length;
+    if (j >= spec.limit) {
+      j = Math.floor(rand() * seen[id]);
+      if (j >= spec.limit) return;
+    }
+    samples[id][j] = s.reprs.map((rep, i) => encAs(args[i], rep));
   }
 
   function wrap(id, orig, file, name) {

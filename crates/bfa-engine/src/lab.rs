@@ -201,9 +201,14 @@ impl Lab {
         if ks.loaded.get(id) == Some(&self.adapter.generation) {
             return Ok(());
         }
-        let cases: Vec<J> = ks.corpora[id].iter().map(|c| J::Array(c.iter().map(Value::to_json).collect())).collect();
-        let params = json!({"id": id, "contract": ks.contract, "cases": cases});
-        self.call("load_corpus", params, 300)?;
+        #[derive(serde::Serialize)]
+        struct Params<'a> {
+            id: &'a str,
+            contract: &'a Contract,
+            cases: Vec<Vec<J>>,
+        }
+        let cases = ks.corpora[id].iter().map(|c| c.iter().map(Value::to_json).collect()).collect();
+        self.adapter.call_with("load_corpus", &Params { id, contract: &ks.contract, cases }, Duration::from_secs(300))?;
         ks.loaded.insert(id.to_string(), self.adapter.generation);
         Ok(())
     }
@@ -329,7 +334,7 @@ impl Lab {
         if !lanes.is_empty() {
             self.add_corpus(&mut ks, "lanes", lanes);
         }
-        ks.captured = captured.into_iter().filter(|c| case_fits(&c_for_fit, c)).collect();
+        ks.captured = within_budget(captured.into_iter().filter(|c| case_fits(&c_for_fit, c)), case_elems, CAPTURED_ELEMS);
         let bench: Vec<Case> = if self.cfg.native.bench.use_captured && ks.captured.len() >= 4 {
             ks.captured.clone()
         } else {
@@ -1010,6 +1015,64 @@ pub fn case_to_replay(c: &Contract, case: &Case) -> Vec<J> {
         .collect()
 }
 
+/// Elements of captured calls the lab keeps per kernel, over all arguments.
+/// A corpus is held several times over (the cases, their encodings for the
+/// adapter, the outcomes of every implementation run on them), so captures
+/// of large arrays must be bounded: a few hundred calls of 10,000 floats
+/// each took the engine past 5 GB.
+const CAPTURED_ELEMS: usize = 1 << 19;
+/// Elements of captured calls stored per function for replay.
+pub const REPLAY_ELEMS: usize = 1 << 19;
+/// Elements of fuzzed variants of captured calls added to a replay.
+pub const GENERATED_ELEMS: usize = 1 << 18;
+/// Elements of the larger corpus that tells equivalent planted bugs from a
+/// thin replay.
+pub const PROBE_ELEMS: usize = 1 << 19;
+
+/// Values in a case, counting each element of a sequence and each eight
+/// bytes of a byte string.
+pub fn case_elems(case: &Case) -> usize {
+    fn n(v: &Value) -> usize {
+        match v {
+            Value::List(xs) | Value::Tuple(xs) => 1 + xs.iter().map(n).sum::<usize>(),
+            Value::Bytes(b) | Value::ByteArray(b) => 1 + b.len() / 8,
+            _ => 1,
+        }
+    }
+    case.iter().map(n).sum()
+}
+
+/// `case_elems` for a case in the adapter encoding (each value is a JSON
+/// scalar, an array, or a small tagged object such as `{"f": <bits>}` or
+/// `{"b": "<hex>"}`).
+pub fn json_case_elems(case: &[J]) -> usize {
+    fn n(v: &J) -> usize {
+        match v {
+            J::Array(xs) => 1 + xs.iter().map(n).sum::<usize>(),
+            J::Object(m) => m.values().map(n).sum::<usize>().max(1),
+            J::String(s) => 1 + s.len() / 16,
+            _ => 1,
+        }
+    }
+    case.iter().map(n).sum()
+}
+
+/// The items, in order, whose sizes fit in `budget` in total (an item that
+/// does not fit is skipped; smaller ones after it may still be kept).
+pub fn within_budget<T>(items: impl IntoIterator<Item = T>, size: impl Fn(&T) -> usize, mut budget: usize) -> Vec<T> {
+    items
+        .into_iter()
+        .filter(|c| {
+            let n = size(c);
+            let keep = n <= budget;
+            if keep {
+                budget -= n;
+            }
+            keep
+        })
+        .collect()
+}
+
 /// Captured values usable by the typed lab corpus (contract types only
 /// cover scalars, lists and bytes).
 fn case_fits(c: &Contract, case: &Case) -> bool {
@@ -1041,9 +1104,27 @@ pub fn declared_assumptions(src: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn parses_declared_assumptions() {
         let src = "/* bfa:assumes dev.domain.xs, inferred.pure */\nint x;\n// bfa:assumes lang.py.floor_div\n";
         assert_eq!(super::declared_assumptions(src), vec!["dev.domain.xs", "inferred.pure", "lang.py.floor_div"]);
+    }
+
+    #[test]
+    fn captured_cases_are_bounded_by_elements() {
+        let case = |n: usize| -> Case { vec![Value::List(vec![Value::Float(1.0); n]), Value::Float(0.5)] };
+        assert_eq!(case_elems(&case(10)), 12);
+        let kept = within_budget([case(10), case(100), case(5), case(1)], case_elems, 30);
+        assert_eq!(kept.iter().map(case_elems).collect::<Vec<_>>(), vec![12, 7, 3]);
+        assert!(within_budget([case(1 << 20)], case_elems, CAPTURED_ELEMS).is_empty());
+        // The adapter encoding counts the same way.
+        let enc = |c: &Case| c.iter().map(Value::to_json).collect::<Vec<J>>();
+        for n in [0, 1, 10, 1000] {
+            assert_eq!(json_case_elems(&enc(&case(n))), case_elems(&case(n)));
+        }
+        let bytes: Case = vec![Value::Bytes(vec![7; 800])];
+        assert_eq!(json_case_elems(&enc(&bytes)), case_elems(&bytes));
     }
 }

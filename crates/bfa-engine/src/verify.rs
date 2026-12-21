@@ -21,7 +21,7 @@
 
 use crate::adapter::{adapter_command, Adapter};
 use crate::config::{Config, Workload};
-use crate::lab::{case_to_replay, finish_contract, Lab};
+use crate::lab::{case_elems, case_to_replay, finish_contract, Lab, GENERATED_ELEMS, PROBE_ELEMS};
 use crate::model::{now, Attempt, Evidence, NativeEvidence, Session};
 use crate::port;
 use crate::proc::{self, RunOut};
@@ -56,11 +56,25 @@ impl Replayer {
     }
 
     pub fn call(&mut self, method: &str, params: J, secs: u64) -> Result<J> {
-        let r = self.adapter.call(method, params, Duration::from_secs(secs)).map_err(|e| anyhow!("{method}: {e}"));
+        self.call_with(method, &params, secs)
+    }
+
+    fn call_with<P: serde::Serialize>(&mut self, method: &str, params: &P, secs: u64) -> Result<J> {
+        let r = self.adapter.call_with(method, params, Duration::from_secs(secs)).map_err(|e| anyhow!("{method}: {e}"));
         if r.is_err() && !self.adapter.alive() {
             let _ = self.adapter.restart();
         }
         r
+    }
+
+    /// Loads a replay corpus without copying it.
+    pub fn load_cases(&mut self, id: &str, cases: &[Vec<J>]) -> Result<J> {
+        #[derive(serde::Serialize)]
+        struct Params<'a> {
+            id: &'a str,
+            cases: &'a [Vec<J>],
+        }
+        self.call_with("load_cases", &Params { id, cases }, 300)
     }
 
     pub fn run(&mut self, function: &str, id: &str, n: usize, imp: J, timeout_ms: u64) -> Result<(Vec<Outcome>, J)> {
@@ -353,15 +367,21 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
             for function in &attempt.focus {
                 let t = Instant::now();
                 let cases = store.load_cases(&sid, function).unwrap_or_default();
-                let mut all: Vec<Vec<J>> = cases.visible.clone();
-                all.extend(cases.held_out.iter().cloned());
+                let (nv, nh) = (cases.visible.len(), cases.held_out.len());
+                let mut all: Vec<Vec<J>> = cases.visible;
+                all.extend(cases.held_out);
                 let seeds = decode_cases(&all);
                 let mut rng = Rng::derive(cfg.proof.seed, function);
                 let mut generated = vec![];
                 if !seeds.is_empty() {
+                    let mut budget = GENERATED_ELEMS;
                     for i in 0..cfg.proof.fuzz {
                         let m = mutate_case(&seeds[i % seeds.len()], &mut rng);
-                        generated.push(m.iter().map(Value::to_json).collect::<Vec<J>>());
+                        let n = case_elems(&m);
+                        if n <= budget {
+                            budget -= n;
+                            generated.push(m.iter().map(Value::to_json).collect::<Vec<J>>());
+                        }
                     }
                 }
                 // Contract-typed edge and random cases, when the function has a
@@ -374,7 +394,7 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                     v.extend(g.corpus(200, Mode::Random { max_len: cfg.native.lab.max_len }));
                     typed = v.iter().map(|case| case_to_replay(c, case)).collect();
                 }
-                let (nv, nh, ng, nt) = (cases.visible.len(), cases.held_out.len(), generated.len(), typed.len());
+                let (ng, nt) = (generated.len(), typed.len());
                 all.extend(generated);
                 all.extend(typed);
                 if all.is_empty() {
@@ -396,7 +416,7 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                 let tmo = cfg.proof.case_timeout_ms;
                 let cur = json!({"kind": "current"});
                 // The original first: cases where it does not finish are dropped.
-                orig_rep.call("load_cases", json!({"id": id, "cases": all}), 300)?;
+                orig_rep.load_cases(&id, &all)?;
                 let (mut o, _) = orig_rep.run(function, &id, all.len(), cur.clone(), tmo)?;
                 let mut kinds: Vec<&str> = (0..all.len()).map(origin).collect();
                 let hung = o.iter().filter(|x| x.timeout).count();
@@ -407,10 +427,10 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                     let mut k = keep.iter();
                     kinds.retain(|_| *k.next().unwrap());
                     o.retain(|x| !x.timeout);
-                    orig_rep.call("load_cases", json!({"id": id, "cases": all}), 300)?;
+                    orig_rep.load_cases(&id, &all)?;
                 }
                 for r in [&mut ctrl_rep, &mut trial_rep] {
-                    r.call("load_cases", json!({"id": id, "cases": all}), 300)?;
+                    r.load_cases(&id, &all)?;
                 }
                 let (c, _) = ctrl_rep.run(function, &id, all.len(), cur.clone(), tmo)?;
                 let (tr, native) = match trial_rep.run(function, &id, all.len(), cur.clone(), tmo) {
@@ -497,7 +517,7 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                         if probe.is_none() {
                             let cases = probe_cases(cfg, function, contract.as_ref(), &seeds);
                             let pid = format!("{id}-probe");
-                            orig_rep.call("load_cases", json!({"id": pid, "cases": cases}), 300)?;
+                            orig_rep.load_cases(&pid, &cases)?;
                             let (po, _) = orig_rep.run(function, &pid, cases.len(), json!({"kind": "current"}), tmo)?;
                             probe = Some((pid, po));
                         }
@@ -686,12 +706,17 @@ fn probe_cases(cfg: &Config, function: &str, contract: Option<&bfa_core::Contrac
         out.extend(v.iter().map(|case| case_to_replay(c, case)));
     }
     if !seeds.is_empty() {
+        let mut budget = PROBE_ELEMS;
         for i in 0..(cfg.proof.fuzz * 8).max(256) {
             let mut m = mutate_case(&seeds[i % seeds.len()], &mut rng);
             if i % 3 == 0 {
                 m = mutate_case(&m, &mut rng);
             }
-            out.push(m.iter().map(Value::to_json).collect());
+            let n = case_elems(&m);
+            if n <= budget {
+                budget -= n;
+                out.push(m.iter().map(Value::to_json).collect());
+            }
         }
     }
     out

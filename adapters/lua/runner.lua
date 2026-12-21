@@ -268,6 +268,52 @@ local function size_of(v, limit)
   return s
 end
 
+-- A key for the distinct-call count. Small arguments are keyed by their exact
+-- encoding. Large ones are keyed by a sketch (length plus about 34 evenly
+-- spaced elements), because encoding every argument of every call costs far
+-- more than the workload when a hot function takes large arrays, and keeping
+-- those encodings as keys held gigabytes. The count is a statistic: a sketch
+-- can merge two calls that differ only in unsampled elements.
+local function sketch(v, depth)
+  local t = type(v)
+  if t == "number" then
+    return math.type(v) == "integer" and string.format("%d", v) or string.format("%a", v)
+  end
+  if t == "string" then
+    if #v <= 64 then return #v .. ":" .. v end
+    return #v .. ":" .. v:sub(1, 32) .. v:sub(-32)
+  end
+  if t ~= "table" then return t .. ":" .. tostring(v) end
+  local n = rawlen(v)
+  if depth >= 2 then return "{" .. n end
+  local parts = {"{" .. n}
+  for i = 1, n, math.max(1, n // 32) do parts[#parts + 1] = sketch(rawget(v, i), depth + 1) end
+  if n > 0 then
+    parts[#parts + 1] = sketch(rawget(v, n), depth + 1)
+  else
+    local m = 0
+    for k, x in next, v do
+      parts[#parts + 1] = sketch(k, depth + 1) .. "=" .. sketch(x, depth + 1)
+      m = m + 1
+      if m == 32 then break end
+    end
+  end
+  return table.concat(parts, ",")
+end
+
+local function call_key(args, nparams)
+  local size = 0
+  for i = 1, nparams do size = size + size_of(args[i], 257) end
+  if size <= 256 then
+    local e = {}
+    for i = 1, nparams do e[i] = enc(args[i]) end
+    return encode(arr(e, nparams))
+  end
+  local parts = {}
+  for i = 1, nparams do parts[i] = sketch(args[i], 0) end
+  return "~" .. table.concat(parts, "|")
+end
+
 local function copy(v)
   if type(v) ~= "table" then return v end
   local out = {}
@@ -753,30 +799,40 @@ function M.capture(p)
     state = state * 6364136223846793005 + 1442695040888963407
     return ((state >> 33) & 0x7FFFFFFF) % n
   end
+  local function note(f, args, nparams)
+    if ndistinct[f] < 100000 then
+      local key = call_key(args, nparams)
+      if not distinct[f][key] then distinct[f][key] = true; ndistinct[f] = ndistinct[f] + 1 end
+    end
+  end
+  -- Only a call that takes a reservoir slot is measured in full, encoded and
+  -- checked; the others are counted. Until one call is accepted every call is
+  -- checked, so a function no call of which is replayable is all skipped.
   local function record(f, nparams, get)
-    local args, size = {}, 0
+    local args, rough = {}, 0
     for i = 1, nparams do
       local v = get(i)
-      size = size + size_of(v, max_elems + 1)
       args[i] = v
+      if type(v) == "table" then rough = rough + rawlen(v) end
     end
+    if rough > max_elems then skipped[f] = skipped[f] + 1; return end
+    local n = seen[f] + 1
+    local j = n <= limit and n or rand(n) + 1
+    if j > limit then
+      seen[f] = n
+      note(f, args, nparams)
+      return
+    end
+    local size = 0
+    for i = 1, nparams do size = size + size_of(args[i], max_elems + 1) end
     if size > max_elems then skipped[f] = skipped[f] + 1; return end
     local e = {}
     for i = 1, nparams do e[i] = enc(args[i]) end
     e = arr(e, nparams)
     if not replayable(e) then skipped[f] = skipped[f] + 1; return end
-    seen[f] = seen[f] + 1
-    if ndistinct[f] < 100000 then
-      local key = encode(e)
-      if not distinct[f][key] then distinct[f][key] = true; ndistinct[f] = ndistinct[f] + 1 end
-    end
-    local s = samples[f]
-    if #s < limit then
-      s[#s + 1] = e
-    else
-      local j = rand(seen[f])
-      if j < limit then s[j + 1] = e end
-    end
+    seen[f] = n
+    note(f, args, nparams)
+    samples[f][j] = e
   end
   -- 1. wrappers around the functions (cheap), when the workload requires their modules
   local restore = wrap_targets(targets, function(id, ...)

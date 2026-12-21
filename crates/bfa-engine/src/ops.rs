@@ -530,7 +530,7 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
             p["limit"] = json!(cfg.proof.replay_limit);
             p["general"] = json!(true);
             p["seed"] = json!(cfg.proof.seed);
-            let r = match rep.call("capture", p, 3600) {
+            let mut r = match rep.call("capture", p, 3600) {
                 Ok(r) => r,
                 Err(e) => {
                     s.notes.push(format!("capture failed for workload {}: {e:#}", w.name));
@@ -538,19 +538,25 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
                 }
             };
             for t in &mut targets {
-                let samples: Vec<Vec<J>> = r["samples"][&t.function].as_array().into_iter().flatten().filter_map(|c| c.as_array().cloned()).collect();
+                // Moved, not cloned: a parsed sample of large arrays is big.
+                let samples = match r.get_mut("samples").and_then(|m| m.get_mut(&t.function)).map(J::take) {
+                    Some(J::Array(cs)) => cs.into_iter().filter_map(|c| if let J::Array(a) = c { Some(a) } else { None }).collect(),
+                    _ => Vec::new(),
+                };
                 let mut cases = cx.store.load_cases(&id, &t.function).unwrap_or(Cases { function: t.function.clone(), ..Default::default() });
                 let mut all: Vec<Vec<J>> = cases.visible.drain(..).chain(cases.held_out.drain(..)).collect();
                 all.extend(samples);
                 all.truncate(cfg.proof.replay_limit);
+                let mut all = crate::lab::within_budget(all, |c| crate::lab::json_case_elems(c), crate::lab::REPLAY_ELEMS);
                 let mut idx: Vec<usize> = (0..all.len()).collect();
                 Rng::derive(cfg.proof.seed, &t.function).shuffle(&mut idx);
                 let n_hold = ((all.len() as f64) * cfg.proof.held_out.0).round() as usize;
                 for (k, i) in idx.iter().enumerate() {
+                    let case = std::mem::take(&mut all[*i]);
                     if k < n_hold {
-                        cases.held_out.push(all[*i].clone());
+                        cases.held_out.push(case);
                     } else {
-                        cases.visible.push(all[*i].clone());
+                        cases.visible.push(case);
                     }
                 }
                 t.captured = cases.visible.len();
