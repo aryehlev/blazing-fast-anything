@@ -27,6 +27,11 @@ examples/ruby-kernels/       an example project with bfa.toml, workload, tests
 crates/bfa-cli/tests/lang_ruby.rs   the end-to-end test of the pack
 ```
 
+The other packs follow the same layout: `go`, `javascript` (Node.js), `lua`
+(5.4), `rust`, `c` and `cpp` (sharing `common/cfamily/`), and `java`. Each
+adapter's docstring says how it runs code, what its front-end accepts, and
+how its port reaches the kernel; the README's Languages table sums them up.
+
 ## Working on a pack
 
 Set `BFA_ADAPTERS_DIR` to an `adapters/` directory and `bfa` reads the packs
@@ -119,6 +124,13 @@ crate for Rust), started once per session and rebuilt when sources change.
 The harness may be written in the host language (it is test scaffolding,
 not shipped code), or for C, in Python calling a shared library with ctypes.
 
+`capture` sees every call of a hot function, and a hot function can take
+large arrays thousands of times. Encode only the calls that take a
+reservoir slot, and count distinct calls by a hash (or, where hashing every
+element is too slow, a sketch), never by keeping each call's encoding: the
+Lua and JavaScript runners first did that and needed minutes and gigabytes
+for a workload that ran in a second.
+
 ## The front-end
 
 The shared lowering reads a restricted, annotated Python function and
@@ -198,6 +210,26 @@ each ported function that tries the kernel first and falls through to the
 original body, plus at most one block where declarations go (imports, an
 `extern` block). The build may generate code into `bfa_native/_build/`, but
 the source must still build and run correctly when `_build/` does not exist.
+
+## macOS
+
+The macOS runners caught what Linux could not:
+
+* The temporary directory `/var/...` is a symlink to `/private/var/...`.
+  Tools that resolve their working directory (go, cargo, javac, clang)
+  report paths that no longer match ones built from the unresolved root:
+  resolve the project root with `os.path.realpath` in `initialize` (see
+  `go/bfa_adapter.py`), and test once with the project and `BFA_HOME` under
+  a symlinked directory.
+* Apple's linker needs libSystem for any shared library: link the port as
+  the lab does, `cc -shared <ldflags> ... -o out -lm`, never with
+  `-nostdlib` alone (extensions loaded by an interpreter add
+  `-undefined dynamic_lookup`).
+* Homebrew moves faster than Linux distributions (its `lua` is 5.5, its PHP
+  is newer than Ubuntu's): check the runtime's version and decline clearly,
+  and pin the version a pack targets in CI.
+* Apple clang vectorizes loops that GCC at -O2 leaves scalar, so C and C++
+  examples show their gain with Homebrew GCC there.
 
 ## Tests and examples
 
