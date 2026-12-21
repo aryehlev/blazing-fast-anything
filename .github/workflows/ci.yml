@@ -37,9 +37,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
       - name: Lua
         run: |
-          if [ "$(uname)" = Darwin ]; then brew install lua; else sudo apt-get install -y -qq lua5.4; fi
+          # The Lua pack targets Lua 5.4 (Homebrew's `lua` is 5.5 now).
+          if [ "$(uname)" = Darwin ]; then
+            brew install lua@5.4
+            echo "$(brew --prefix lua@5.4)/bin" >> "$GITHUB_PATH"
+            export PATH="$(brew --prefix lua@5.4)/bin:$PATH"
+          else
+            sudo apt-get install -y -qq lua5.4
+          fi
           lua -v
       - name: Rust
         run: |
@@ -52,6 +63,7 @@ jobs:
           ruby --version
           go version
           node --version
+          java --version
           (clang --version || cc --version) | head -1
           if [ "$(uname)" = Darwin ]; then
             sysctl -n machdep.cpu.brand_string
@@ -197,3 +209,137 @@ jobs:
           diff <(lua workload.lua) <(BFA_DISABLE=1 lua workload.lua)
           time lua workload.lua
           time BFA_DISABLE=1 lua workload.lua
+      - name: Port the Rust example on this machine and run it
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bfa="$PWD/target/release/bfa"
+          work="$RUNNER_TEMP/demo-rust"
+          cp -R examples/rust-kernels "$work"
+          export BFA_HOME="$RUNNER_TEMP/bfa-home-rust"
+          unset CARGO_TARGET_DIR
+          cd "$work"
+          "$bfa" scan
+          "$bfa" go --port --focus kernels.close_pairs
+          "$bfa" apply --attempt a1
+          cargo test --release --quiet
+          mkdir -p examples
+          cat > examples/bfa_status.rs <<'RS'
+          use rust_kernels::kernels;
+          fn main() {
+              let xs: Vec<f64> = (0..300).map(|i| i as f64 * 0.001).collect();
+              kernels::close_pairs(&xs, 0.0015);
+              let mut n = 0;
+              for (f, state, calls, fallbacks) in kernels::bfa_native::status() {
+                  println!("{f} {state} calls={calls} fallbacks={fallbacks}");
+                  assert_eq!(state, "native", "{f} did not load");
+                  n += 1;
+              }
+              assert!(n > 0, "no kernels");
+          }
+          RS
+          cargo run --release --quiet --example bfa_status
+          diff <(./target/release/workload) <(BFA_DISABLE=1 ./target/release/workload)
+          time ./target/release/workload
+          time BFA_DISABLE=1 ./target/release/workload
+      - name: Port the C example on this machine and run it
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # On macOS, Apple clang already vectorizes the example's loops: build with Homebrew GCC.
+          if [ "$(uname)" = Darwin ]; then
+            for v in 15 14 13 12 0; do [ "$v" = 0 ] && { brew install gcc; v=$(ls "$(brew --prefix)"/bin | sed -n 's/^gcc-\([0-9][0-9]*\)$/\1/p' | sort -n | tail -1); }; command -v gcc-$v >/dev/null && break; done
+            export CC=gcc-$v
+          fi
+          bfa="$PWD/target/release/bfa"
+          work="$RUNNER_TEMP/demo-c"
+          cp -R examples/c-kernels "$work"
+          export BFA_HOME="$RUNNER_TEMP/bfa-home-c"
+          cd "$work"
+          "$bfa" scan
+          "$bfa" go --port --focus kernels.close_pairs
+          "$bfa" apply --attempt a1
+          python3 bfa_native/build.py
+          make -s all
+          make -s test
+          printf '%s\n' '#include <stdio.h>' '#include "kernels.h"' 'void bfa_stats_bfa_kernels_close_pairs(long long o[3]);' \
+            'int main(void){double xs[300];long long st[3];for(int i=0;i<300;i++)xs[i]=i*0.001;' \
+            'size_t a=close_pairs(xs,300,0.0015),b=close_pairs(xs,300,-1.0);bfa_stats_bfa_kernels_close_pairs(st);' \
+            'printf("%zu %zu calls=%lld fallbacks=%lld state=%lld\n",a,b,st[0],st[1],st[2]);return 0;}' > "$RUNNER_TEMP/probe.c"
+          ${CC:-cc} -O2 -I. -o "$RUNNER_TEMP/probe-c" "$RUNNER_TEMP/probe.c" kernels.c
+          "$RUNNER_TEMP/probe-c"
+          test "$("$RUNNER_TEMP/probe-c")" = "299 0 calls=2 fallbacks=1 state=1"
+          diff <(make -s run) <(BFA_DISABLE=1 make -s run)
+          time make -s run
+          time BFA_DISABLE=1 make -s run
+      - name: Port the C++ example on this machine and run it
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(uname)" = Darwin ]; then
+            for v in 15 14 13 12 0; do [ "$v" = 0 ] && { brew install gcc; v=$(ls "$(brew --prefix)"/bin | sed -n 's/^g++-\([0-9][0-9]*\)$/\1/p' | sort -n | tail -1); }; command -v g++-$v >/dev/null && break; done
+            export CXX=g++-$v
+          else
+            export CXX=g++
+          fi
+          bfa="$PWD/target/release/bfa"
+          work="$RUNNER_TEMP/demo-cpp"
+          cp -R examples/cpp-kernels "$work"
+          export BFA_HOME="$RUNNER_TEMP/bfa-home-cpp"
+          cd "$work"
+          "$bfa" scan
+          "$bfa" go --port --focus kernels.kern.close_pairs
+          "$bfa" apply --attempt a1
+          python3 bfa_native/build.py
+          make -s all
+          make -s test
+          printf '%s\n' '#include <cstdio>' '#include <vector>' '#include "kernels.hpp"' \
+            'extern "C" void bfa_stats_bfa_kernels_kern_close_pairs(long long out[3]);' \
+            'int main(){std::vector<double> xs(300);long long st[3];for(int i=0;i<300;i++)xs[i]=i*0.001;' \
+            'std::size_t a=kern::close_pairs(xs,0.0015),b=kern::close_pairs(xs,-1.0);bfa_stats_bfa_kernels_kern_close_pairs(st);' \
+            'std::printf("%zu %zu calls=%lld fallbacks=%lld state=%lld\n",a,b,st[0],st[1],st[2]);return 0;}' > "$RUNNER_TEMP/probe.cpp"
+          $CXX -O2 -std=c++20 -I. -o "$RUNNER_TEMP/probe-cpp" "$RUNNER_TEMP/probe.cpp" kernels.cpp
+          "$RUNNER_TEMP/probe-cpp"
+          test "$("$RUNNER_TEMP/probe-cpp")" = "299 0 calls=2 fallbacks=1 state=1"
+          diff <(make -s run) <(BFA_DISABLE=1 make -s run)
+          time make -s run
+          time BFA_DISABLE=1 make -s run
+      - name: Port the Java example on this machine and run it
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bfa="$PWD/target/release/bfa"
+          work="$RUNNER_TEMP/demo-java"
+          cp -R examples/java-kernels "$work"
+          export BFA_HOME="$RUNNER_TEMP/bfa-home-java"
+          cd "$work"
+          "$bfa" scan
+          "$bfa" go --port --focus demo.Kernels.closePairs
+          "$bfa" apply --attempt a1
+          java bfa_native/Build.java
+          sh run.sh
+          mkdir -p target/test
+          javac -nowarn -encoding UTF-8 -d target/test $(find src test bfa_native -name '*.java')
+          java -cp target/test demo.KernelsTest
+          probe="$RUNNER_TEMP/probe-java"
+          mkdir -p "$probe"
+          cat > "$probe/Probe.java" <<'JAVA'
+          public class Probe {
+              public static void main(String[] a) throws Exception {
+                  double[] xs = {1.0, 1.0005, 2.0, 1.0002};
+                  System.out.println("pairs " + demo.Kernels.closePairs(xs, 0.001));
+                  String st = String.valueOf(Class.forName("bfa_native.BfaNative").getMethod("status").invoke(null));
+                  System.out.println(st);
+                  if (!st.contains("\"state\": \"native\"")) throw new AssertionError("the kernel did not load");
+              }
+          }
+          JAVA
+          javac -cp target/classes -d "$probe" "$probe/Probe.java"
+          java -cp "target/classes:$probe" Probe
+          diff <(sh run.sh demo.Workload) <(BFA_DISABLE=1 sh run.sh demo.Workload)
+          time sh run.sh demo.Workload
+          time BFA_DISABLE=1 sh run.sh demo.Workload

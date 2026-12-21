@@ -12,13 +12,7 @@ use std::process::Command;
 /// `cargo ARGS` in the project, building into `target` (outside the
 /// project, whose tree the test compares); returns stdout.
 fn cargo(p: &Project, target: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
-    let out = Command::new("cargo")
-        .args(args)
-        .current_dir(&p.dir)
-        .env("CARGO_TARGET_DIR", target)
-        .envs(env.iter().copied())
-        .output()
-        .unwrap();
+    let out = Command::new("cargo").args(args).current_dir(&p.dir).env("CARGO_TARGET_DIR", target).envs(env.iter().copied()).output().unwrap();
     assert!(out.status.success(), "cargo {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).to_string()
 }

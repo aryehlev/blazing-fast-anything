@@ -65,6 +65,30 @@ so it shipped, needing `avx avx2`; no assembly edit was clearly faster than
 the kernel it edits. The whole program gains less because the rest of it is
 still Python.)
 
+## Languages
+
+The engine knows no language. A language is a pack under `adapters/<name>/`
+([docs/LANGUAGES.md](docs/LANGUAGES.md)); every pack lowers a function to
+the same kernel assembly, and its boundary glue is generated assembly too.
+No port ships a kernel or glue in C, C++ or Rust: the host language only
+declares and calls them.
+
+| Language | The kernel enters the program through | Example, workload verified at V4 |
+|---|---|---|
+| Python | a CPython extension written in assembly | `examples/python-kernels`, 1.96x |
+| Ruby | a Ruby extension written in assembly | `examples/ruby-kernels`, 2.3x |
+| Go | images mapped at start-up and called by Go assembly (no cgo) | `examples/go-kernels`, about 4.5x |
+| JavaScript (Node.js) | a Node-API addon written in assembly | `examples/javascript-kernels`, 3.4x |
+| Lua 5.4 | a Lua module written in assembly | `examples/lua-kernels`, 15x |
+| Rust | `global_asm!` in the crate itself (no build script) | `examples/rust-kernels`, 1.55x |
+| C | a generated header holding the assembly, included by the source (no build-file change) | `examples/c-kernels`, 4.9x |
+| C++ | the same header, with `std::vector` and `std::span` parameters | `examples/cpp-kernels`, 4.7x |
+| Java | JNI written in assembly, loaded by a generated runtime class | `examples/java-kernels`, 2.2x |
+
+Figures are one run each on a shared 4-core VM; CI ports every example on
+Linux (x86-64 and AArch64) and macOS (Apple Silicon and Intel). What each
+pack can lower, and what it declines, is listed in its adapter's docstring.
+
 ## Use it in Claude Code
 
 Install the binary, then the plugin:
@@ -513,11 +537,12 @@ Briefs and prompts never contain the held-out calls.
 
 ## Limits
 
-* Python is the only built-in language. Workloads in any language are timed
-  and their output compared, and `--profile-command` can rank functions, but
-  replay and ports need an adapter ([docs/ADAPTER_PROTOCOL.md](docs/ADAPTER_PROTOCOL.md)).
-* Native ports cover numeric and byte kernels: lists of int or float, bytes,
-  bytearray, and int, float or bool scalars.
+* Ports and replay need a language pack ([Languages](#languages)). For any
+  other language, workloads are timed and their output compared, and
+  `--profile-command` can rank functions.
+* Native ports cover numeric and byte kernels: arrays of integers or floats
+  (lists, slices, typed arrays, tables: whatever the language has), byte
+  strings, and integer, float or boolean scalars.
 * The assembly search is shallow. It covers loop alignment and the swaps of
   adjacent independent instructions in the innermost loop (x86-64 only), plus
   whatever a configured model writes. It is not a superoptimizer.
@@ -570,9 +595,11 @@ Briefs and prompts never contain the held-out calls.
 crates/bfa-core     trusted core: values, contracts, generators, comparison, statistics, verdict, levels
 crates/bfa-engine   sessions/store, scan, verify, go, port packaging, native lab, adapters, AI, MCP, reports, tune
 crates/bfa-cli      the `bfa` binary and end-to-end tests
+adapters/common     shared by every pack: the assembly writer, the lowering, the adapter host, glue helpers, planted bugs
 adapters/python     Python adapter: profiling, capture, replay, planted bugs, recipes, lowering, glue, port runtime
-examples/           python-kernels (port), python-dedupe (same-language), c-tune (build flags)
-docs/               PLAN.md, ADAPTER_PROTOCOL.md, CONTRACTS.md
+adapters/<lang>     the other language packs (ruby, go, javascript, lua, rust, c, cpp, java; C and C++ share common/cfamily)
+examples/           python-kernels (port), python-dedupe (same-language), c-tune (build flags), <lang>-kernels
+docs/               PLAN.md, ADAPTER_PROTOCOL.md, CONTRACTS.md, LANGUAGES.md
 .claude-plugin/     Claude Code plugin manifest and marketplace
 skills/             the plugin's skills: profile, optimize, port, verify
 .mcp.json           starts `bfa mcp` for the plugin (and for Claude Code opened in this repo)

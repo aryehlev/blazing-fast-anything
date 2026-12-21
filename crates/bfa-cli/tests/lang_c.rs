@@ -13,7 +13,7 @@ use std::process::Command;
 /// The project's files without build output (`make` writes `_build/`, the
 /// port build `bfa_native/_build/`).
 fn sources(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    tree(dir).into_iter().filter(|(k, _)| !k.split(|c| c == '/' || c == '\\').any(|part| part == "_build")).collect()
+    tree(dir).into_iter().filter(|(k, _)| !k.split(['/', '\\']).any(|part| part == "_build")).collect()
 }
 
 fn run_env(dir: &Path, cmd: &str, args: &[&str], env: &[(&str, &str)]) -> String {
