@@ -73,7 +73,6 @@ EXACT53 = 1 << 53
 INT64_MIN, INT64_MAX = -(1 << 63), (1 << 63) - 1
 SIGN = 1 << 63
 MAX_INT_ARGS = {"x86_64": 6, "aarch64": 8}
-UNROLL = 2  # vector registers per iteration: elements per iteration = UNROLL * lanes
 WRAP = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.BitAnd: "and", ast.BitOr: "or", ast.BitXor: "xor"}
 
 CMP = {"Eq": "eq", "NotEq": "ne", "Lt": "lt", "LtE": "le", "Gt": "gt", "GtE": "ge"}
@@ -971,7 +970,7 @@ class Lowerer:
         return f.vcmp("ne", self.vexpr(node, L, k, lane, loads), f.vzero())
 
     def vector_loop(self, s, k, hi, sp, counter):
-        """Run the loop's first elements, UNROLL vector registers at a time,
+        """Run the loop's first elements, `Target.unroll` vector registers at a time,
         advancing the counter k; the scalar loop that follows does the rest.
         False (and nothing emitted) when the loop is not of a supported form."""
         L = self.vector_shape(s, sp, counter)
@@ -979,7 +978,7 @@ class Lowerer:
             return False
         f = self.f
         width = self.t.lanes
-        step = UNROLL * width
+        step = self.t.unroll * width
         skip = f.label()
         if sp is None:
             f.bri("lt", hi, 0, skip)  # k >= 0: the loop does not run
@@ -994,10 +993,10 @@ class Lowerer:
         else:
             self.vinvariants(L.target, L)
         lim = f.alui("sub", hi, step)
-        acc = [f.vzero() for _ in range(UNROLL)] if L.count else None
+        acc = [f.vzero() for _ in range(self.t.unroll)] if L.count else None
         top = f.label()
         f.place(top)
-        for lane in range(UNROLL):  # one vector register of `width` elements each
+        for lane in range(self.t.unroll):  # one vector register of `width` elements each
             loads = {}
             if L.count:
                 f.vint("sub", acc[lane], self.vpred(body.test, L, k, lane, loads), d=acc[lane])

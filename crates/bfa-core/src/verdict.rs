@@ -237,6 +237,15 @@ impl Timing {
         }
     }
 
+    /// Peak memory the trial used beyond the original's, in KiB (0 when it
+    /// used less or was not measured).
+    pub fn memory_growth_kb(&self) -> u64 {
+        match (self.memory_original_kb, self.memory_trial_kb) {
+            (Some(a), Some(b)) => b.saturating_sub(a),
+            _ => 0,
+        }
+    }
+
     pub fn describe(&self) -> String {
         format!(
             "{:.2}x [95% CI {:.2}x–{:.2}x] vs bar {:.2}x (noise {:.1}%), {} runs: {:.4}s → {:.4}s",
@@ -296,6 +305,11 @@ pub fn level_from_checks(checks: &[Check]) -> Option<Level> {
 }
 
 /// The verdict. Pure: the same evidence always gives the same decision.
+/// Memory growth below this many KiB never rejects a change, whatever its
+/// share: loading a native library costs a fixed few hundred KiB, which is
+/// more than `max_memory_growth` of a small interpreter's peak.
+pub const MEMORY_SLACK_KB: u64 = 2048;
+
 pub fn conclude(checks: &[Check], planted: Option<&Planted>, timings: &[Timing], max_memory_growth: f64) -> Conclusion {
     let level = level_from_checks(checks);
     let mut reasons = vec![];
@@ -320,7 +334,7 @@ pub fn conclude(checks: &[Check], planted: Option<&Planted>, timings: &[Timing],
             reasons.push(format!("workload {} is slower: {}", t.workload, t.describe()));
         }
         if let Some(g) = t.memory_growth() {
-            if g > max_memory_growth {
+            if g > max_memory_growth && t.memory_growth_kb() > MEMORY_SLACK_KB {
                 reasons.push(format!("workload {} peak memory grew {:.0}% (limit {:.0}%)", t.workload, g * 100.0, max_memory_growth * 100.0));
             }
         }
@@ -434,8 +448,13 @@ mod tests {
     #[test]
     fn memory_budget() {
         let mut t = timing(1.5, 0.02);
-        t.memory_trial_kb = Some(2000);
-        assert_eq!(conclude(&ok_checks(), None, &[t], 0.15).decision, Decision::Rejected);
+        t.memory_original_kb = Some(20_000);
+        t.memory_trial_kb = Some(40_000);
+        assert_eq!(conclude(&ok_checks(), None, &[t.clone()], 0.15).decision, Decision::Rejected);
+        // A small process: growth over the share but under the slack is allowed.
+        t.memory_original_kb = Some(3_500);
+        t.memory_trial_kb = Some(4_100);
+        assert_eq!(conclude(&ok_checks(), None, &[t], 0.15).decision, Decision::Verified);
     }
 
     #[test]

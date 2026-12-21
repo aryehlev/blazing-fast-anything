@@ -54,6 +54,10 @@ fn rust_port_is_verified_applied_and_undone() {
     assert!(t.contains("kernels.close_pairs") && t.contains("port (exact lowering)"), "{t}");
 
     let (ok, go, err) = p.bfa(&["go", "--port", "--focus", "kernels.close_pairs"]);
+    if compiler_already_as_fast(&go) {
+        assert_eq!(tree(&p.dir), before, "a run that found nothing faster changed the project");
+        return;
+    }
     assert!(ok && go["outcome"] == "verified", "go --port: {}\n{}\n{err}", go["outcome"], text(&go));
     let attempt = go["attempt"].as_str().unwrap().to_string();
     assert!(go["summary"].as_str().unwrap().contains("verified at V4"), "{}", go["summary"]);

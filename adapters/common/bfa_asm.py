@@ -97,6 +97,13 @@ class Target:
         return 4 if self.avx2 else 2
 
     @property
+    def unroll(self):
+        """Vector registers a vector loop works on per iteration. AArch64 has
+        32 of them (x86-64 has 16), so it runs four independent lanes groups
+        where x86-64 runs two."""
+        return 4 if self.arch == "aarch64" else 2
+
+    @property
     def macho(self):
         return self.os == "macos"
 
@@ -482,6 +489,27 @@ def optimize(f):
     """Use immediates for operands that are constants, drop dead definitions,
     fold `t = op(...); v = t` into `v = op(...)`, and move loop-invariant
     work out of loops."""
+    if f.m.t.arch == "aarch64":
+        # |a - b| is one instruction, FABD, which the architecture defines as
+        # FPAbs(FPSub(a, b)): the same single rounding, so the same bits.
+        defs, uses = {}, {}
+        for ins in f.code:
+            d, u = _defs_uses(ins)
+            for v in d:
+                defs[v.n] = defs.get(v.n, 0) + 1
+            for v in u:
+                if isinstance(v, V):
+                    uses[v.n] = uses.get(v.n, 0) + 1
+        code = []
+        for ins in f.code:
+            prev = code[-1] if code else None
+            if ins[0] in ("fun", "vfun") and ins[1] == "abs" and len(ins) == 4 and prev is not None \
+                    and prev[0] == ("fop" if ins[0] == "fun" else "vfop") and prev[1] == "sub" \
+                    and prev[2].n == ins[3].n and defs.get(prev[2].n) == 1 and uses.get(prev[2].n) == 1:
+                code[-1] = (prev[0], "abd", ins[2], prev[3], prev[4])
+                continue
+            code.append(ins)
+        f.code = code
     if f.m.t.arch == "x86_64":
         # abs/neg are a bitwise and/xor with a sign mask: make the mask its
         # own value so that a loop computes it once
@@ -1807,9 +1835,23 @@ class _ARM(_Writer):
     def b16(r):
         return "v" + r[1:] + ".16b"
 
+    # x16 = base + 8*index, kept while nothing could have changed it: the
+    # loads of one unrolled vector iteration share it.
+    addr = None
+
+    def w(self, s):
+        # Only an instruction whose first operand is a SIMD&FP register
+        # (and that does not write back an address) leaves x0-x30 as they were.
+        first = s.partition("\t")[2].split(",")[0].strip()
+        if not (first[:1] in ("v", "q", "d") and first[1:2].isdigit()) or "!" in s or "]," in s:
+            self.addr = None
+        self.out.append("\t" + s)
+
     def vaddr(self, base, index, disp):
         rb, ri = self.src(base, "x16"), self.src(index, "x17")
-        self.w(f"add\tx16, {rb}, {ri}, lsl #3")
+        if self.addr != (rb, ri):
+            self.w(f"add\tx16, {rb}, {ri}, lsl #3")
+            self.addr = (rb, ri) if "x16" not in (rb, ri) else None
         return f"[x16, #{disp}]" if disp else "[x16]"
 
     def op_vld(self, d, base, index, disp):
@@ -1947,6 +1989,7 @@ class _ARM(_Writer):
         self.w(f"b\t{self.lab(L)}")
 
     def op_label(self, L):
+        self.addr = None
         self.out.append(f"{self.lab(L)}:")
 
     SIZE = {"i64": 8, "u32": 4, "i32": 4, "u8": 1, "f64": 8}

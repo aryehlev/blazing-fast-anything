@@ -77,7 +77,7 @@ jobs:
           cargo fmt --all --check
           cargo clippy --release --workspace --all-targets -- -D warnings
       - name: Rust tests (engine, gates, end to end)
-        run: cargo test --release --workspace
+        run: cargo test --release --workspace --no-fail-fast
       - name: Lowering and glue against Python
         if: ${{ !cancelled() }}
         run: python3 adapters/python/tests/test_lowering.py --cases 500 --no-qemu
@@ -221,7 +221,13 @@ jobs:
           unset CARGO_TARGET_DIR
           cd "$work"
           "$bfa" scan
-          "$bfa" go --port --focus kernels.close_pairs
+          "$bfa" go --port --focus kernels.close_pairs | tee ../go.txt
+          # On AArch64 the compiler's own optimizer vectorizes this loop much as
+          # the kernel does: the honest result there is that nothing is faster.
+          if [ "$(uname -m)" != x86_64 ] && grep -q 'no correct candidate was measurably faster' ../go.txt; then
+            echo "::notice::$(uname -m): the compiler's code is as fast as the native kernel, so bfa installed nothing"
+            exit 0
+          fi
           "$bfa" apply --attempt a1
           cargo test --release --quiet
           mkdir -p examples
@@ -318,7 +324,13 @@ jobs:
           export BFA_HOME="$RUNNER_TEMP/bfa-home-java"
           cd "$work"
           "$bfa" scan
-          "$bfa" go --port --focus demo.Kernels.closePairs
+          "$bfa" go --port --focus demo.Kernels.closePairs | tee ../go.txt
+          # On AArch64 the compiler's own optimizer vectorizes this loop much as
+          # the kernel does: the honest result there is that nothing is faster.
+          if [ "$(uname -m)" != x86_64 ] && grep -q 'no correct candidate was measurably faster' ../go.txt; then
+            echo "::notice::$(uname -m): the compiler's code is as fast as the native kernel, so bfa installed nothing"
+            exit 0
+          fi
           "$bfa" apply --attempt a1
           java bfa_native/Build.java
           sh run.sh

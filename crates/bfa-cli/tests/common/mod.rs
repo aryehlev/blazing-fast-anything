@@ -141,3 +141,20 @@ pub fn attempt_ids(v: &J) -> Vec<(String, String)> {
         .map(|a| a.iter().map(|x| (x["id"].as_str().unwrap().to_string(), x["decision"].as_str().unwrap().to_string())).collect())
         .unwrap_or_default()
 }
+
+/// On AArch64 the optimizer of a compiled language (LLVM for Rust, C2 for
+/// Java) vectorizes the examples' counting loop much as the native kernel
+/// does, so the lab can honestly find nothing faster; bfa must then install
+/// nothing. True when `go` is that outcome on such a CPU (the caller checks
+/// the project is untouched), false when the test should go on as usual.
+pub fn compiler_already_as_fast(go: &J) -> bool {
+    let t = text(go);
+    let same = cfg!(target_arch = "aarch64")
+        && go["outcome"] == "needs-input"
+        && go.get("attempt").is_none_or(J::is_null)
+        && t.contains("no correct candidate was measurably faster than the original");
+    if same {
+        eprintln!("on this CPU the compiler's own code is as fast as the native kernel; nothing was installed:\n{t}");
+    }
+    same
+}

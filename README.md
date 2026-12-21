@@ -411,7 +411,8 @@ in order:
 
 1. **rejected**: any check failed, or a required check did not run;
 2. **rejected**: the change is not measurably faster than the bar, a
-   workload got slower, or memory grew more than `max_memory_growth`;
+   workload got slower, or peak memory grew more than `max_memory_growth`
+   (and by more than 2 MiB, about what loading a native library costs);
 3. **inconclusive**: the evidence is thin (an unclear check, an uncaught
    planted bug, or no passing correctness check);
 4. **verified**: otherwise.
