@@ -1,0 +1,18 @@
+{
+  "name": "r",
+  "display": "R",
+  "fence": "r",
+  "exts": ["R", "r"],
+  "script": "bfa_adapter.py",
+  "runtime": ["Rscript", "--version"],
+  "port_build": ["Rscript", "bfa_native/build.R"],
+  "workloads": ["workload.R", "bench.R", "benchmark.R", "main.R"],
+  "run": ["Rscript", "{}"],
+  "tests": ["Rscript", "test/test_kernels.R"],
+  "markers": ["DESCRIPTION", ".Rprofile", "renv.lock"],
+  "about": [
+    "R 4.x functions typed by a leading stopifnot() (`stopifnot(is.double(xs), is.double(floor), length(floor) == 1L)`)",
+    "boundary glue is a set of .Call routines written in assembly against R's C API; base functions are re-checked on every call",
+    "profiling (Rprof) and argument capture run the workload in process (`Rscript script.R ...`)"
+  ]
+}
