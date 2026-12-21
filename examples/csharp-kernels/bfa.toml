@@ -1,0 +1,55 @@
+# Example: the hot paths of examples/go-kernels, in C#.
+#   bfa -C examples/csharp-kernels scan
+#   bfa -C examples/csharp-kernels go --port
+
+[project]
+name = "csharp-kernels"
+language = "csharp"
+exclude = ["**/bin/**", "**/obj/**"]   # build output: never part of a snapshot
+
+[[workload]]
+name = "bids"
+run = ["dotnet", "run", "-c", "Release"]   # stdout ("checksum …") must stay identical
+warmup = 1
+timeout = "300s"
+env = { DOTNET_CLI_TELEMETRY_OPTOUT = "1", DOTNET_NOLOGO = "1", MSBUILDDISABLENODEREUSE = "1" }
+
+[checks]
+build = ["dotnet", "build", "-c", "Release", "-nologo", "-v:q", "-nodeReuse:false", "-p:UseSharedCompilation=false"]
+test = ["dotnet", "run", "--project", "test", "-c", "Release"]
+
+[proof]
+runs = 7
+max_runs = 21
+min_gain = "3%"
+max_memory_growth = "15%"
+planted_bugs = 3
+
+[native]
+enabled = true
+min_level = "V3"
+
+[native.search]
+generations = 2
+beam_width = 2
+max_candidates = 10
+finalists = 2
+
+[ai]
+provider = "none"
+
+# n <= 0 never terminates in the original, so the developer restricts the
+# domain. The boundary glue sends anything outside it to the original C#.
+[[kernel]]
+function = "BidKernels.Kernels.CollatzSteps"
+[kernel.domain.n]
+min = 1
+max = 65536
+
+# eps is a distance: the developer declares it non-negative. A negative or
+# NaN eps goes to the original C# (which then counts nothing).
+[[kernel]]
+function = "BidKernels.Kernels.ClosePairs"
+[kernel.domain.eps]
+min = 0.0
+allow_nan = false
