@@ -1,0 +1,194 @@
+# Native kernels for this project, generated and verified by BlazinglyFastAnything.
+#
+# Each kernel in kernels.json replaces one R function, assigned at the top
+# level of a file. The kernel is the verified assembly in
+# kernels/<symbol>/kernel.s; the boundary glue (glue.s, also assembly) is a
+# set of .Call routines that use only R's C API. They check the arguments'
+# types exactly and, for any input the kernel does not handle (or when a base
+# function the original calls has been masked), give NULL, and the wrapper
+# installed here calls the original function. Behaviour is unchanged; only
+# speed differs.
+#
+#     Rscript bfa_native/build.R     # assemble and link (clang, cc or gcc as driver)
+#     BFA_DISABLE=1                  # run the original R everywhere
+#
+# A kernel runs only on the platform it was verified for, and only if this
+# CPU has every instruction-set extension its assembly may use (kernels.json
+# `target`). Otherwise, or if a kernel is not built or fails to load, or the
+# function is no longer the verified definition, the function stays R.
+#
+# The hook at the end of each ported file sources this file into its own
+# environment (kept in options("bfa.native")) and calls install(). This file
+# reads _build/kernels.R (written by build.R, used only while kernels.json is
+# what it was built from) and parses no JSON. CPU extensions come from
+# /proc/cpuinfo on Linux and from `sysctl` on macOS.
+
+DARWIN_X86 <- c(pni = "SSE3", ssse3 = "SSSE3", sse4_1 = "SSE4.1", sse4_2 = "SSE4.2", popcnt = "POPCNT",
+                cx16 = "CX16", lahf_lm = "LAHF", movbe = "MOVBE", avx = "AVX1.0", avx2 = "AVX2", fma = "FMA",
+                f16c = "F16C", bmi1 = "BMI1", bmi2 = "BMI2", abm = "LZCNT", avx512f = "AVX512F",
+                avx512dq = "AVX512DQ", avx512bw = "AVX512BW", avx512vl = "AVX512VL", avx512cd = "AVX512CD",
+                avx512ifma = "AVX512IFMA", avx512vbmi = "AVX512VBMI", aes = "AES", pclmulqdq = "PCLMULQDQ",
+                sha_ni = "SHA", adx = "ADX", rdrand = "RDRAND", rdseed = "RDSEED", `3dnowprefetch` = "PREFETCHW")
+DARWIN_ARM <- c(asimddp = "arm.FEAT_DotProd", asimdhp = "arm.FEAT_FP16", fphp = "arm.FEAT_FP16",
+                i8mm = "arm.FEAT_I8MM", bf16 = "arm.FEAT_BF16", asimdrdm = "arm.FEAT_RDM", crc32 = "arm.FEAT_CRC32",
+                atomics = "arm.FEAT_LSE", aes = "arm.FEAT_AES", pmull = "arm.FEAT_PMULL", sha1 = "arm.FEAT_SHA1",
+                sha2 = "arm.FEAT_SHA256", lrcpc = "arm.FEAT_LRCPC", sha3 = "arm.FEAT_SHA3",
+                sha512 = "arm.FEAT_SHA512", jscvt = "arm.FEAT_JSCVT", fcma = "arm.FEAT_FCMA",
+                frint = "arm.FEAT_FRINTTS", sve = "arm.FEAT_SVE", sve2 = "arm.FEAT_SVE2")
+DEPARSE <- c("keepInteger", "hexNumeric", "keepNA")
+
+status <- list()
+glues <- list()
+originals <- list()
+cpu <- NULL
+built <- NULL
+
+here_arch <- function() {
+  a <- tolower(R.version$arch)
+  if (a %in% c("x86_64", "amd64", "x64")) "x86_64" else if (a %in% c("aarch64", "arm64")) "aarch64" else a
+}
+
+here_os <- function() {
+  s <- Sys.info()[["sysname"]]
+  if (identical(s, "Darwin")) "macos" else if (identical(s, "Linux")) "linux" else tolower(s)
+}
+
+sysctl <- function(name) {
+  out <- tryCatch(suppressWarnings(system2("/usr/sbin/sysctl", c("-n", name), stdout = TRUE, stderr = FALSE)),
+                  error = function(e) character(0))
+  if (!is.null(attr(out, "status"))) character(0) else out
+}
+
+# The extensions this CPU has, under /proc/cpuinfo's names.
+cpu_features <- function() {
+  if (here_os() == "linux") {
+    lines <- tryCatch(readLines("/proc/cpuinfo", warn = FALSE), error = function(e) character(0))
+    flags <- grep("^(flags|Features)\\s*:", lines, value = TRUE)[1L]
+    if (is.na(flags)) return(character(0))
+    return(strsplit(trimws(sub("^[^:]*:", "", flags)), "\\s+")[[1L]])
+  }
+  if (here_os() == "macos") {
+    if (here_arch() == "x86_64") {
+      words <- toupper(unlist(strsplit(c(sysctl("machdep.cpu.features"), sysctl("machdep.cpu.leaf7_features"),
+                                         sysctl("machdep.cpu.extfeatures")), "\\s+")))
+      return(names(DARWIN_X86)[DARWIN_X86 %in% words])
+    }
+    have <- vapply(DARWIN_ARM, function(n) identical(sysctl(paste0("hw.optional.", n)), "1"), TRUE)
+    return(unique(names(DARWIN_ARM)[have]))
+  }
+  character(0)
+}
+
+# What this machine lacks to run a kernel built for `target` (NULL: nothing).
+lacking <- function(target) {
+  if (!identical(target$arch, here_arch()) || !identical(target$os, here_os())) {
+    return(paste0(target$arch, "/", target$os, " (this is ", here_arch(), "/", here_os(), ")"))
+  }
+  need <- unlist(target$features)
+  if (!length(need)) return(NULL)
+  if (is.null(cpu)) cpu <<- cpu_features()
+  miss <- setdiff(need, cpu)
+  if (length(miss)) miss else NULL
+}
+
+manifest <- function() {
+  if (!is.null(built)) return(built)
+  dir <- file.path(root, "bfa_native")
+  path <- file.path(dir, "_build", "kernels.R")
+  if (!file.exists(path)) return(list())
+  b <- tryCatch(dget(path), error = function(e) NULL)
+  json <- unname(tools::md5sum(file.path(dir, "kernels.json")))
+  if (!is.list(b) || !identical(b$source, json)) return(list())  # rebuild: Rscript bfa_native/build.R
+  built <<- b$kernels
+  built
+}
+
+# An R wrapper with the original's formals: the kernel through the glue,
+# the original whenever the glue gives NULL. The glue forces the arguments.
+wrapper <- function(name, orig, call_addr) {
+  e <- new.env(parent = baseenv())
+  assign(name, orig, envir = e)
+  params <- names(formals(orig))
+  syms <- lapply(params, as.name)
+  fallback <- as.call(c(list(as.name(name)), syms))
+  miss <- Reduce(function(a, b) call("||", a, b), lapply(syms, function(s) call("missing", s)))
+  native <- call(".Call", call_addr, quote(environment()))
+  body <- bquote({
+    if (.(miss)) return(.(fallback))
+    r <- .(native)
+    if (is.null(r)) .(fallback) else r
+  })
+  w <- function() NULL
+  formals(w) <- formals(orig)
+  body(w) <- body
+  environment(w) <- e
+  w
+}
+
+install_one <- function(k, env) {
+  fn <- k$`function`
+  name <- k$qualname
+  orig <- get0(name, envir = env, inherits = FALSE)
+  if (!is.function(orig) || is.primitive(orig)) {
+    status[[fn]] <<- list(state = "missing")
+    return(invisible())
+  }
+  def <- tryCatch(eval(str2lang(paste(k$def, collapse = "\n")), baseenv()), error = function(e) NULL)
+  # keep.source = TRUE (interactive R) leaves srcref attributes in the body
+  plain <- tryCatch(utils::removeSource(orig), error = function(e) orig)
+  if (is.null(def) || !identical(plain, def, ignore.environment = TRUE)) {
+    status[[fn]] <<- list(state = "changed: not the verified definition")
+    return(invisible())
+  }
+  miss <- lacking(k$target)
+  if (!is.null(miss)) {
+    status[[fn]] <<- list(state = "unsupported-cpu", missing = as.list(miss))
+    return(invisible())
+  }
+  lib <- file.path(root, "bfa_native", "_build", paste0(k$ext, ".so"))
+  if (!file.exists(lib)) {
+    status[[fn]] <<- list(state = "not built", ext = k$ext)
+    return(invisible())
+  }
+  dll <- tryCatch(dyn.load(lib, local = TRUE, now = TRUE), error = function(e) e)
+  if (inherits(dll, "error")) {
+    status[[fn]] <<- list(state = paste("load failed:", conditionMessage(dll)), ext = k$ext)
+    return(invisible())
+  }
+  addr <- function(n) getNativeSymbolInfo(n, dll)$address
+  ok <- tryCatch(isTRUE(.Call(addr("bfa_glue_bind"), environment(orig))), error = function(e) FALSE)
+  if (!ok) {
+    status[[fn]] <<- list(state = "not bound", ext = k$ext)
+    return(invisible())
+  }
+  assign(name, wrapper(name, orig, addr("bfa_glue_call")), envir = env)
+  glues[[fn]] <<- addr("bfa_glue_stats")
+  originals[[fn]] <<- orig
+  status[[fn]] <<- list(state = "native", ext = k$ext)
+  invisible()
+}
+
+# Called by the hook at the end of each ported file, with the environment
+# the file is evaluated in.
+install <- function(file, env) {
+  if (identical(Sys.getenv("BFA_DISABLE"), "1") || .Platform$OS.type != "unix") return(invisible())
+  for (k in manifest()) {
+    if (identical(k$file, file)) tryCatch(install_one(k, env), error = function(e) NULL)
+  }
+  invisible()
+}
+
+# Per function id (file.name, as in kernels.json): state ("native", "not built", ...) and, for native ones, the
+# calls the wrapper made and how many ran the original.
+status_of <- function() {
+  out <- status
+  for (fn in names(glues)) {
+    s <- .Call(glues[[fn]])
+    out[[fn]]$calls <- s[1L]
+    out[[fn]]$fallbacks <- s[2L]
+  }
+  out
+}
+
+# The original R function a kernel replaced, by function id (NULL if none).
+original <- function(fn) originals[[fn]]
