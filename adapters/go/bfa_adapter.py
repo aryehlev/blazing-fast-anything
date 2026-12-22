@@ -99,9 +99,9 @@ def language_facts(params, returns, go_types):
     if any("f64" in t for t in types):
         add("lang.go.float_binary64",
             "float64 is IEEE-754 binary64, one rounding per operation. The Go compiler may fuse x*y + z into "
-            "one FMA instruction where the CPU has one: it does on arm64 (not on amd64, Go 1.24), so a "
-            "function where a product feeds an addition is not lowered for arm64. Division by zero gives "
-            "Inf or NaN. Results must be bit-identical, including -0.0 and NaN.")
+            "one FMA instruction: it does on arm64, and on amd64 with GOAMD64=v3 or later since Go 1.25. A "
+            "function where a product feeds an addition is not lowered where this project's compiler does so. "
+            "Division by zero gives Inf or NaN. Results must be bit-identical, including -0.0 and NaN.")
     if any(t.startswith(("slice", "mut_slice")) for t in types):
         add("lang.go.index_panic",
             "Indexing outside a slice panics. Native code returns BFA_FALLBACK for any index outside the "
@@ -326,13 +326,20 @@ class GoAdapter(bfa_host.HostAdapter):
         rel_root = os.path.relpath(self.root, data.get("modroot") or self.root).replace(os.sep, "/")
         return data["module"] + ("" if rel_root == "." else "/" + rel_root) + "/" + PORT_DIR
 
+    def _fuses(self, arch):
+        """Whether the Go compiler makes one operation, with one rounding, of x*y + z. The runner, built as the
+        project is, says so for this machine; elsewhere the compiler's defaults count."""
+        hello = self.runner.hello or {}
+        return hello["fuses"] if arch == hello.get("arch") else arch == "aarch64"
+
     def _lower(self, contract, target):
         a = contract["adapter"]
-        if target.arch == "aarch64" and a.get("fused_line"):
+        if a.get("fused_line") and self._fuses(target.arch):
+            where = "on arm64" if target.arch == "aarch64" else "with GOAMD64=v3 or later"
             raise bfa_lower.Unsupported(
-                f"line {a['fused_line'][0]}: on arm64 the Go compiler fuses a float64 product and an addition into "
+                f"line {a['fused_line'][0]}: {where} the Go compiler fuses a float64 product and an addition into "
                 "one FMA instruction (one rounding); the kernel would round twice. Write float64(x*y) + z to "
-                "make Go round the product, or keep this function in Go on arm64")
+                "make Go round the product, or keep this function in Go there")
         return super()._lower(contract, target)
 
     def make_glue(self, contract, ext_name, target):
@@ -675,11 +682,13 @@ class GoAdapter(bfa_host.HostAdapter):
         src = "bfa_src_" + re.sub(r"\W", "_", base[:-3])
         if src != "bfa_src_" + base[:-3]:
             src += "_" + hashlib.sha1(base.encode()).hexdigest()[:6]
-        decl = (f"var {var} = bfa_native.Load({json.dumps(contract['function'])}, {json.dumps(contract['symbol'])}, "
-                f"{src})")
+        load = "LoadRounding" if a.get("fused_line") else "Load"
+        decl = (f"var {var} = bfa_native.{load}({json.dumps(contract['function'])}, "
+                f"{json.dumps(contract['symbol'])}, {src})")
         begin_top = [k for k, line in enumerate(lines) if line.startswith(BEGIN)]
-        if decl in lines:
-            pass    # ported before
+        before = [k for k, line in enumerate(lines) if line.startswith(f"var {var} = bfa_native.")]
+        if before:
+            lines[before[0]] = decl
         elif begin_top:
             k = begin_top[0]
             while not lines[k].startswith(END):

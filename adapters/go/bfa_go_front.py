@@ -17,9 +17,11 @@ How Go differs from Python where it matters, and what the translation does:
 * `/` and `%` truncate (`_bfa_tdiv`, `_bfa_tmod`); a zero divisor panics in
   Go, so the kernel falls back. MinInt64 / -1 wraps in Go: the kernel
   falls back there too.
-* float64 `/` is IEEE (x/0 is ±Inf or NaN): `_bfa_fdiv`. On arm64 the Go
-  compiler fuses `x*y + z` into one FMA instruction (one rounding); a
-  function where a product flows into an addition is not lowered there.
+* float64 `/` is IEEE (x/0 is ±Inf or NaN): `_bfa_fdiv`. On arm64, and on
+  amd64 with GOAMD64=v3 or later (since Go 1.25), the Go compiler fuses
+  `x*y + z` into one FMA instruction (one rounding), also when the product
+  went through a variable or a slice element first; a function where a
+  product flows into an addition is not lowered there.
 * An index outside the slice panics: `xs[_bfa_ix(i)]` falls back; a loop
   counter known to lie in range indexes directly.
 * Shifts: `x << k` wraps (constant k) or falls back when bits are lost; a
@@ -361,24 +363,52 @@ class Translator:
 
     def find_products(self, body):
         """The variables that may hold a product, however it reaches them (`p := a * b`, `var p = a * b`,
-        `p *= a`, `p = -q`, `p = q`): Go fuses across statements, so the fusion check follows them."""
-        pairs = []
+        `p *= a`, `p = -q`, `p = q`), and the elements (`xs[i] = a * b`, `xs[i] *= a`): Go fuses across
+        statements, so the fusion check follows them."""
+        self.locate(body)
+        pairs = []      # (a variable's id or an IndexExpr, what is assigned; None: a product)
         for n in walk(body):
             k = n.get("k")
             if k == "AssignStmt" and n["tok"] in ("=", ":=") and len(n["lhs"]) == len(n["rhs"]):
-                pairs += [((unparen(t).get("obj") or {}).get("id"), r) for t, r in zip(n["lhs"], n["rhs"])
-                          if unparen(t).get("k") == "Ident"]
-            elif k == "AssignStmt" and n["tok"] == "*=" and unparen(n["lhs"][0]).get("k") == "Ident":
-                t = unparen(n["lhs"][0])
-                if self.gotype(t) == "float64":
-                    self.products.add((t.get("obj") or {}).get("id"))
+                pairs += [(self.holder(t), r) for t, r in zip(n["lhs"], n["rhs"])]
+            elif k == "AssignStmt" and n["tok"] == "*=" and self.gotype(n["lhs"][0]) == "float64":
+                pairs.append((self.holder(n["lhs"][0]), None))
             elif k == "ValueSpec" and len(n.get("values") or []) == len(n["names"]):
                 pairs += [(nm["id"], r) for nm, r in zip(n["names"], n["values"])]
         while True:
-            new = {i for i, r in pairs if i and i not in self.products and self.is_product(r)}
+            new = {h for h, r in pairs if h and h not in self.products and (r is None or self.is_product(r))}
             if not new:
                 return
             self.products |= new
+
+    def locate(self, body):
+        """For each IndexExpr: the innermost loop it is in, and the number of its statement in the order they run.
+        A value stored in an element reaches a later read of it only within one pass of that loop."""
+        count = 0
+
+        def visit(n, loop, stmt):
+            nonlocal count
+            if isinstance(n, list):
+                for x in n:
+                    visit(x, loop, stmt)
+            elif isinstance(n, dict):
+                k = n.get("k") or ""
+                if k.endswith("Stmt"):
+                    count += 1
+                    stmt = count
+                if k == "IndexExpr":
+                    self.places[id(n)] = (loop, stmt)
+                inner = id(n) if k in ("ForStmt", "RangeStmt") else loop
+                for key in sorted(n, key=lambda key: {"init": 0, "post": 2}.get(key, 1)):
+                    visit(n[key], loop if key == "init" else inner, stmt)
+        visit(body, None, 0)
+
+    def holder(self, e):
+        """What an assignment to e fills: a variable's id, or (slice, loop, statement) for an element."""
+        e = unparen(e)
+        if e.get("k") == "IndexExpr" and self.seq_param(e["x"]):
+            return self.seq_param(e["x"]), *self.places[id(e)]
+        return (e.get("obj") or {}).get("id") if e.get("k") == "Ident" else None
 
     def is_product(self, e):
         e = unparen(e)
@@ -388,9 +418,10 @@ class Translator:
             return True
         if e["k"] == "UnaryExpr" and e["op"] == "-":
             return self.is_product(e["x"])
-        if e["k"] == "Ident" and (e.get("obj") or {}).get("id") in self.products:
-            return True
-        return False
+        if e["k"] == "IndexExpr" and self.seq_param(e["x"]):
+            name, loop, stmt = self.holder(e)
+            return any(isinstance(p, tuple) and p[:2] == (name, loop) and p[2] < stmt for p in self.products)
+        return e["k"] == "Ident" and self.holder(e) in self.products
 
     def seq_param(self, e):
         e = unparen(e)
@@ -869,7 +900,7 @@ def translate(fn):
     params = []
     gotypes = {}
     tr = Translator(fn, gotypes)
-    tr.products = set()
+    tr.products, tr.places = set(), {}
     for p in fn.get("params") or []:
         if not p["name"] or p["name"] == "_":
             raise Unsupported("unnamed parameters are not supported")

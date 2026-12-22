@@ -244,12 +244,33 @@ func Machine() (string, string) {
 // Load returns the kernel for function (nil: run the Go code) and records why.
 // source is the text of the file the function is in.
 func Load(function, symbol, source string) *Kernel {
+	return record(function, symbol, source, false)
+}
+
+// LoadRounding is Load for a kernel that adds a product after rounding it, as
+// the Go code did when the kernel was verified. Where the compiler fuses the
+// two in this build, the function runs as written.
+func LoadRounding(function, symbol, source string) *Kernel {
+	return record(function, symbol, source, true)
+}
+
+func record(function, symbol, source string, rounding bool) *Kernel {
 	mu.Lock()
 	defer mu.Unlock()
-	st := load(function, symbol, source)
+	st := load(function, symbol, source, rounding)
 	status[function] = st
 	return st.k
 }
+
+// Fuses: whether the compiler makes one operation, with one rounding, of
+// x*y + z in this build: on arm64, and on amd64 with GOAMD64=v3 or later since
+// Go 1.25. The product below is 1 - 2^-60, which rounds to 1.
+func Fuses() bool {
+	return mulAdd(1+0x1p-30, 1-0x1p-30, -1) != 0
+}
+
+//go:noinline
+func mulAdd(x, y, z float64) float64 { return x*y + z }
 
 // unedited: every hook of this function in source is in a copy of the function
 // that reads as it did when the kernel was verified.
@@ -259,7 +280,7 @@ func unedited(source, function, name string) bool {
 	return hooks > 0 && hooks == strings.Count(source, "\n"+function)
 }
 
-func load(function, symbol, source string) *state {
+func load(function, symbol, source string, rounding bool) *state {
 	if os.Getenv("BFA_DISABLE") == "1" {
 		return &state{State: "disabled (BFA_DISABLE=1)"}
 	}
@@ -288,6 +309,9 @@ func load(function, symbol, source string) *state {
 		}
 		if text, err := files.ReadFile(e.Dir + "/function.txt"); err != nil || !unedited(source, string(text), e.Name) {
 			return &state{State: "edited since its kernel was verified: runs as written"}
+		}
+		if rounding && Fuses() {
+			return &state{State: "this build fuses x*y + z into one operation (GOAMD64=v3): runs as written"}
 		}
 		if lack := lacking(e.Target.Features); len(lack) > 0 {
 			return &state{State: "unsupported-cpu", Missing: lack}

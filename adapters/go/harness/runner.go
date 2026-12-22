@@ -621,7 +621,9 @@ func (r *runner) dispatch(id int64, method string, p map[string]interface{}) (re
 	}()
 	switch method {
 	case "hello":
-		return map[string]interface{}{"runtime": "go", "version": strings.TrimPrefix(runtime.Version(), "go")}, nil
+		arch, _ := bn.Machine()
+		return map[string]interface{}{"runtime": "go", "version": strings.TrimPrefix(runtime.Version(), "go"),
+			"arch": arch, "fuses": bn.Fuses()}, nil
 	case "load_corpus":
 		return r.loadCorpus(p)
 	case "drop":
