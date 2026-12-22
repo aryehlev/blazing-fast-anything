@@ -327,7 +327,7 @@ class Translator:
             return e.raw, e.text != e.raw
         return e.text, False
 
-    def x_BinaryOperator(self, op):
+    def x_Binary(self, op):
         if op.get("user") or op.get("lifted"):
             self.fail(op, "user-defined or nullable operators are not supported")
         kind = op["op"]
@@ -435,7 +435,7 @@ class Translator:
         iv = (min(ai[0], 0), max(ai[1], 0))
         return E(f"({a.text} >> {cnt})", t, iv)
 
-    def x_UnaryOperator(self, op):
+    def x_Unary(self, op):
         if op.get("user") or op.get("lifted"):
             self.fail(op, "user-defined or nullable operators are not supported")
         kind = op["op"]
@@ -820,7 +820,7 @@ class Translator:
         d = before[0]["decls"][0]
         if d["t"] not in ("int", "long") or d.get("init") is None:
             return None
-        if not cond or cond.get("k") != "BinaryOperator" or cond.get("op") not in ("LessThan", "LessThanOrEqual") \
+        if not cond or cond.get("k") != "Binary" or cond.get("op") not in ("LessThan", "LessThanOrEqual") \
                 or cond.get("user"):
             return None
         left = unconv(cond["l"])

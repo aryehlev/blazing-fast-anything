@@ -642,10 +642,18 @@ namespace BfaRunner
             return a;
         }
 
+        /// Two kinds have two names each, and which one ToString gives differs between .NET versions.
+        static string Name(OperationKind k) => k switch
+        {
+            OperationKind.Binary => "Binary",
+            OperationKind.Unary => "Unary",
+            _ => k.ToString(),
+        };
+
         public JsonNode Op(IOperation op)
         {
             if (op == null) return null;
-            var j = new JsonObject { ["k"] = op.Kind.ToString(), ["line"] = Ids.Line(op.Syntax) };
+            var j = new JsonObject { ["k"] = Name(op.Kind), ["line"] = Ids.Line(op.Syntax) };
             if (op.Type != null) j["t"] = TypeName(op.Type);
             if (op.ConstantValue.HasValue) j["c"] = Const(op.ConstantValue.Value);
             if (op.IsImplicit) j["implicit"] = true;
