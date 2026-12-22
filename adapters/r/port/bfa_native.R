@@ -18,7 +18,8 @@
 # function is no longer the verified definition, the function stays R.
 #
 # The hook at the end of each ported file sources this file into its own
-# environment (kept in options("bfa.native")) and calls install(). This file
+# environment (kept in options("bfa.native")) and calls install(). A ported
+# function that is sent to a worker process does so there. This file
 # reads _build/kernels.R (written by build.R, used only while kernels.json is
 # what it was built from) and parses no JSON. CPU extensions come from
 # /proc/cpuinfo on Linux and from `sysctl` on macOS.
@@ -38,6 +39,7 @@ DARWIN_ARM <- c(asimddp = "arm.FEAT_DotProd", asimdhp = "arm.FEAT_FP16", fphp = 
 DEPARSE <- c("keepInteger", "hexNumeric", "keepNA")
 
 status <- list()
+calls <- new.env(parent = emptyenv())
 glues <- list()
 originals <- list()
 cpu <- NULL
@@ -103,26 +105,98 @@ manifest <- function() {
   built
 }
 
+# What a wrapper finds its kernel by, in `calls`: the function's name and its verified definition. An address is
+# no use to it: a wrapper may be sent to another process, or saved in a workspace or a package, and called there.
+token_of <- function(k) paste(c(k$`function`, k$def), collapse = "\n")
+
+# The first call in a process that has not loaded the port in the folder `root`: loads it, and gives the address of
+# the kernel `token` stands for, or FALSE (the original runs). It goes where the wrappers go, so it uses nothing
+# else of this file. A package remembers the folder it was installed from, which may be one in /tmp that is long
+# gone: nothing is loaded from where anyone but this user and root could have put it.
+load_port <- function(root, token) {
+  key <- paste0("bfa.native:", root)
+  rt <- getOption(key)
+  if (is.null(rt)) {
+    rt <- list(calls = new.env(parent = emptyenv()))
+    tryCatch({
+      dir <- at <- file.path(root, "bfa_native", "_build")
+      me <- file.info(tempdir())$uid
+      repeat {
+        i <- file.info(at)
+        mode <- as.integer(i$mode)  # 2: anyone may write there; 512 (sticky): but not replace what is another's
+        if (!isTRUE(i$uid %in% c(0L, me)) || bitwAnd(mode, 514L) == 2L || normalizePath(dir) != dir) break
+        if (dirname(at) == at) {
+          port <- new.env(parent = baseenv())
+          port$root <- root
+          if (Sys.getenv("BFA_DISABLE") != "1") {
+            sys.source(file.path(root, "bfa_native", "bfa_native.R"), envir = port, keep.source = FALSE)
+            rt <- port
+          }
+          break
+        }
+        at <- dirname(at)
+      }
+    }, error = function(e) NULL)
+    options(structure(list(rt), names = key))
+    if (is.environment(rt)) options(bfa.native = getOption("bfa.native", rt))
+  }
+  call <- if (is.environment(rt)) tryCatch(rt$load_again(token), error = function(e) NULL)
+  if (is.null(call)) call <- FALSE
+  assign(token, call, envir = rt$calls)
+  call
+}
+
 # An R wrapper with the original's formals: the kernel through the glue,
 # the original whenever the glue gives NULL. The glue forces the arguments.
-wrapper <- function(name, orig, call_addr) {
+wrapper <- function(name, orig, token) {
   e <- new.env(parent = baseenv())
   assign(name, orig, envir = e)
-  params <- names(formals(orig))
-  syms <- lapply(params, as.name)
+  e$.bfa_load <- load_port
+  environment(e$.bfa_load) <- baseenv()
+  syms <- lapply(names(formals(orig)), as.name)
   fallback <- as.call(c(list(as.name(name)), syms))
   miss <- Reduce(function(a, b) call("||", a, b), lapply(syms, function(s) call("missing", s)))
-  native <- call(".Call", call_addr, quote(environment()))
   body <- bquote({
     if (.(miss)) return(.(fallback))
-    r <- .(native)
-    if (is.null(r)) .(fallback) else r
+    .bfa <- getOption(.(paste0("bfa.native:", root)))$calls[[.(token)]]
+    if (is.null(.bfa)) .bfa <- .bfa_load(.(root), .(token))
+    if (is.logical(.bfa)) return(.(fallback))
+    .bfa <- .Call(.bfa, environment(), .(environment(orig)))
+    if (is.null(.bfa)) .(fallback) else .bfa
   })
   w <- function() NULL
   formals(w) <- formals(orig)
   body(w) <- body
   environment(w) <- e
   w
+}
+
+# The address that runs the kernel `k` in this process; NULL, and why in `status`, if there is none.
+load_one <- function(k) {
+  fn <- k$`function`
+  miss <- lacking(k$target)
+  if (!is.null(miss)) {
+    status[[fn]] <<- list(state = "unsupported-cpu", missing = as.list(miss))
+    return(NULL)
+  }
+  lib <- file.path(root, "bfa_native", "_build", paste0(k$ext, ".so"))
+  if (!file.exists(lib)) {
+    status[[fn]] <<- list(state = "not built", ext = k$ext)
+    return(NULL)
+  }
+  dll <- tryCatch(dyn.load(lib, local = TRUE, now = TRUE), error = function(e) e)
+  if (inherits(dll, "error")) {
+    status[[fn]] <<- list(state = paste("load failed:", conditionMessage(dll)), ext = k$ext)
+    return(NULL)
+  }
+  addr <- function(n) getNativeSymbolInfo(n, dll)$address
+  if (!tryCatch(isTRUE(.Call(addr("bfa_glue_bind"))), error = function(e) FALSE)) {
+    status[[fn]] <<- list(state = "not bound", ext = k$ext)
+    return(NULL)
+  }
+  glues[[fn]] <<- addr("bfa_glue_stats")
+  status[[fn]] <<- list(state = "native", ext = k$ext)
+  assign(token_of(k), addr("bfa_glue_call"), envir = calls)
 }
 
 install_one <- function(k, env) {
@@ -140,32 +214,16 @@ install_one <- function(k, env) {
     status[[fn]] <<- list(state = "changed: not the verified definition")
     return(invisible())
   }
-  miss <- lacking(k$target)
-  if (!is.null(miss)) {
-    status[[fn]] <<- list(state = "unsupported-cpu", missing = as.list(miss))
-    return(invisible())
-  }
-  lib <- file.path(root, "bfa_native", "_build", paste0(k$ext, ".so"))
-  if (!file.exists(lib)) {
-    status[[fn]] <<- list(state = "not built", ext = k$ext)
-    return(invisible())
-  }
-  dll <- tryCatch(dyn.load(lib, local = TRUE, now = TRUE), error = function(e) e)
-  if (inherits(dll, "error")) {
-    status[[fn]] <<- list(state = paste("load failed:", conditionMessage(dll)), ext = k$ext)
-    return(invisible())
-  }
-  addr <- function(n) getNativeSymbolInfo(n, dll)$address
-  ok <- tryCatch(isTRUE(.Call(addr("bfa_glue_bind"), environment(orig))), error = function(e) FALSE)
-  if (!ok) {
-    status[[fn]] <<- list(state = "not bound", ext = k$ext)
-    return(invisible())
-  }
-  assign(name, wrapper(name, orig, addr("bfa_glue_call")), envir = env)
-  glues[[fn]] <<- addr("bfa_glue_stats")
+  if (is.null(load_one(k))) return(invisible())
+  assign(name, wrapper(name, orig, token_of(k)), envir = env)
   originals[[fn]] <<- orig
-  status[[fn]] <<- list(state = "native", ext = k$ext)
   invisible()
+}
+
+# The address for a wrapper that another process made, or NULL.
+load_again <- function(token) {
+  for (k in manifest()) if (identical(token_of(k), token)) return(load_one(k))
+  NULL
 }
 
 # Called by the hook at the end of each ported file, with the environment

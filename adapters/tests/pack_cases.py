@@ -886,7 +886,7 @@ package demo;
 import java.util.Arrays;
 
 public final class Main {
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         int[] xs = {1, 2, 3, 4, 5};
         System.out.println("bonus " + Kernels.bonus(xs) + " scaled " + Kernels.scaled(new double[] {1, 2.5}));
         System.out.println("total " + Kernels.total(xs) + " " + Kernels.totalAll(xs));
@@ -1287,9 +1287,46 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[dependencies]
+more-packs = { path = "crates/more" }
+
 [workspace]
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+
+[workspace.lints.rust]
+missing_docs = "deny"
 ''',
         ".cargo/config.toml": "[build]\nrustflags = [\"--cfg\", \"packs\"]\n",
+        # a member with its own library, and one that does not build here: the runner leaves it out
+        "crates/more/Cargo.toml": '''\
+[package]
+name = "more-packs"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+''',
+        "crates/more/src/lib.rs": '''\
+//! A member of the workspace.
+
+const SCALE: i64 = 5;
+
+/// Its ids start with the library's name.
+pub fn scaled_sum(xs: &[i64]) -> i64 {
+    let mut total = 0i64;
+    for &x in xs {
+        total = total.wrapping_add(x.wrapping_mul(SCALE));
+    }
+    total
+}
+''',
+        "crates/elsewhere/Cargo.toml": "[package]\nname = \"elsewhere\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
+        "crates/elsewhere/src/lib.rs": "compile_error!(\"not for this system\");\n",
         "src/lib.rs": '''\
 pub mod kernels;
 
@@ -1372,6 +1409,7 @@ fn main() {
     let xs = [1i64, 2, 3, 4, 5];
     println!("bonus {} scaled {} stepped {}", kernels::bonus(&xs), kernels::scaled(&[1.0, 2.5]), kernels::stepped(&xs));
     println!("total {} {}", kernels::total(&xs), kernels::total_all(&xs));
+    println!("scaled_sum {}", more_packs::scaled_sum(&xs));
     let mut a = [6i64, 0];
     println!("moving {} {:?}", kernels::moving_bound(&mut a), a);
     std::panic::set_hook(Box::new(|_| {}));
@@ -1384,12 +1422,722 @@ fn main() {
 }
 ''',
     },
-    "native": ["kernels." + f for f in ("bonus", "scaled", "stepped", "total", "total_all", "moving_bound", "gives_up")],
+    "native": ["more_packs.scaled_sum"] + ["kernels." + f for f in (
+        "bonus", "scaled", "stepped", "total", "total_all", "moving_bound", "gives_up")],
     "edits": [
+        edit("a constant of a member", "crates/more/src/lib.rs", "SCALE: i64 = 5;", "SCALE: i64 = 6;",
+             ["more_packs.scaled_sum"]),
         edit("a line above", "src/kernels.rs", "const BONUS: i64 = 3;", "// One line more.\nconst BONUS: i64 = 3;"),
         edit("a constant", "src/kernels.rs", "BONUS: i64 = 3;", "BONUS: i64 = 4;", ["kernels.bonus"]),
         edit("a float constant", "src/kernels.rs", "RATE: f64 = 0.5;", "RATE: f64 = 0.25;", ["kernels.scaled"]),
         edit("a constant step", "src/kernels.rs", "STEP: usize = 2;", "STEP: usize = 3;", ["kernels.stepped"]),
         edit("a body", "src/kernels.rs", "    let mut acc = 0i64;\n", "    let mut acc = 100i64;\n", ["kernels.total"]),
     ],
+}
+
+
+# Two libraries that differ in a constant (@K@: 3 and 4) and are ported one by one, in the folders lib.3 and lib.4,
+# and the program beside them that uses both. `run`: how, where RECIPES does not say it. Their names are as equal as
+# the language allows.
+LIBRARIES = {}
+
+LIBRARIES["python"] = {
+    "library": {"kernels.py": '''\
+def bonus(xs: list[int]) -> int:
+    total = 0
+    for x in xs:
+        total += x * @K@
+    return total
+'''},
+    "app": {"main.py": '''\
+import importlib.util
+import os
+import sys
+
+sys.setdlopenflags(sys.getdlopenflags() | os.RTLD_GLOBAL)  # as some programs load their extensions
+
+
+def load(lib):
+    spec = importlib.util.spec_from_file_location(f"kernels{lib}", f"../lib.{lib}/kernels.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+print("bonus", load(3).bonus([1, 2, 3]), load(4).bonus([1, 2, 3]))
+for name, module in list(sys.modules.items()):
+    if name.startswith("bfa:") and name.endswith(".bfa_native"):
+        for f, s in module.status().items():
+            print("BFA", f, s.get("calls", 0), s.get("fallbacks", 0), s["state"])
+'''},
+}
+
+LIBRARIES["ruby"] = {
+    "library": {"kernels.rb": '''\
+module Kernels@K@
+  #: (Array[Integer]) -> Integer
+  def self.bonus(xs)
+    total = 0
+    xs.each { |x| total += x * @K@ }
+    total
+  end
+end
+'''},
+    "app": {"main.rb": '''\
+require_relative "../lib.3/kernels"
+require_relative "../lib.4/kernels"
+
+puts "bonus #{Kernels3.bonus([1, 2, 3])} #{Kernels4.bonus([1, 2, 3])}"
+BfaNative.status.each { |f, s| puts "BFA #{f} #{s["calls"].to_i} #{s["fallbacks"].to_i} #{s["state"]}" }
+'''},
+}
+
+LIBRARIES["javascript"] = {
+    "library": {"kernels.js": '''\
+/**
+ * @param {Float64Array} xs
+ * @returns {number}
+ */
+function bonus(xs) {
+  let total = 0;
+  for (let i = 0; i < xs.length; i++) total += xs[i] * @K@;
+  return total;
+}
+
+module.exports = { bonus };
+'''},
+    "app": {"main.js": '''\
+const [one, two] = [3, 4].map((k) => require(`../lib.${k}/kernels.js`));
+const xs = Float64Array.of(1, 2, 3);
+console.log('bonus', one.bonus(xs), two.bonus(xs));
+for (const k of [3, 4]) {
+  const { status } = require(`../lib.${k}/bfa_native/bfa_native.js`);
+  for (const [f, s] of Object.entries(status())) console.log('BFA', f, s.calls || 0, s.fallbacks || 0, s.state);
+}
+'''},
+}
+
+LIBRARIES["lua"] = {
+    "library": {"kernels.lua": '''\
+local M = {}
+
+---@param xs integer[]
+---@return integer
+function M.bonus(xs)
+  local total = 0
+  for i = 1, #xs do
+    total = total + xs[i] * @K@
+  end
+  return total
+end
+
+return M
+'''},
+    "app": {"main.lua": '''\
+local one, two = dofile("../lib.3/kernels.lua"), dofile("../lib.4/kernels.lua")
+print("bonus", one.bonus({1, 2, 3}), two.bonus({1, 2, 3}))
+for name, bfa in pairs(package.loaded) do
+  if name:find("^bfa_native:") then
+    for f, s in pairs(bfa.status()) do
+      print("BFA " .. f .. " " .. (s.calls or 0) .. " " .. (s.fallbacks or 0) .. " " .. s.state)
+    end
+  end
+end
+'''},
+}
+
+LIBRARIES["php"] = {
+    "library": {"kernels.php": '''\
+<?php
+
+declare(strict_types=1);
+
+namespace Lib@K@;
+
+/** @param int[] $xs */
+function bonus(array $xs): int
+{
+    $total = 0;
+    foreach ($xs as $x) {
+        $total += $x * @K@;
+    }
+    return $total;
+}
+'''},
+    "app": {"main.php": '''\
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/../lib.3/kernels.php';
+require __DIR__ . '/../lib.4/kernels.php';
+
+echo 'bonus ', Lib3\\bonus([1, 2, 3]), ' ', Lib4\\bonus([1, 2, 3]), "\\n";
+foreach (BfaNative::status() as $f => $s) {
+    echo "BFA $f ", $s["calls"] ?? 0, " ", $s["fallbacks"] ?? 0, " ", $s["state"], "\\n";
+}
+'''},
+}
+
+LIBRARIES["r"] = {
+    "library": {"kernels.R": '''\
+bonus <- function(xs) {
+  stopifnot(is.integer(xs))
+  total <- 0L
+  for (x in xs) total <- total + x * @K@L
+  total
+}
+'''},
+    "app": {"main.R": '''\
+one <- new.env()
+two <- new.env()
+sys.source("../lib.3/kernels.R", one)
+source("../lib.4/kernels.R", two)
+xs <- c(1L, 2L, 3L)
+cat("bonus", one$bonus(xs), two$bonus(xs), "\\n")
+for (name in grep("^bfa.native:", names(options()), value = TRUE)) {
+  st <- getOption(name)$status_of()
+  for (f in names(st)) cat("BFA", f, max(0, st[[f]]$calls), max(0, st[[f]]$fallbacks), st[[f]]$state, "\\n")
+}
+'''},
+}
+
+LIBRARIES["go"] = {
+    "library": {
+        "go.mod": "module example.com/lib@K@\n\ngo 1.21\n",
+        "kernels.go": '''\
+package kernels
+
+func BonusOf(xs []int64) int64 {
+	var total int64
+	for _, x := range xs {
+		total += x * @K@
+	}
+	return total
+}
+'''},
+    "app": {
+        "go.mod": '''\
+module example.com/app
+
+go 1.21
+
+require (
+	example.com/lib3 v0.0.0
+	example.com/lib4 v0.0.0
+)
+
+replace (
+	example.com/lib3 => ../lib.3
+	example.com/lib4 => ../lib.4
+)
+''',
+        "main.go": '''\
+package main
+
+import (
+	"fmt"
+
+	one "example.com/lib3"
+	native1 "example.com/lib3/bfa_native"
+	two "example.com/lib4"
+	native2 "example.com/lib4/bfa_native"
+)
+
+func main() {
+	xs := []int64{1, 2, 3}
+	fmt.Println("bonus", one.BonusOf(xs), two.BonusOf(xs))
+	for _, status := range []map[string]map[string]interface{}{native1.Status(), native2.Status()} {
+		for f, s := range status {
+			fmt.Println("BFA", f, s["calls"], s["fallbacks"], s["state"])
+		}
+	}
+}
+'''},
+}
+
+LIBRARIES["java"] = {
+    "library": {"src/lib@K@/Kernels.java": '''\
+package lib@K@;
+
+public final class Kernels {
+    public static long bonus(int[] xs) {
+        long total = 0;
+        for (int x : xs) {
+            total += (long) x * @K@;
+        }
+        return total;
+    }
+}
+'''},
+    "app": {"src/app/Main.java": '''\
+package app;
+
+public final class Main {
+    public static void main(String[] args) throws Exception {
+        int[] xs = {1, 2, 3};
+        System.out.println("bonus " + lib3.Kernels.bonus(xs) + " " + lib4.Kernels.bonus(xs));
+        for (String lib : new String[] {"lib3", "lib4"}) {
+            var runtime = Class.forName(lib + ".Kernels$BfaKernels").getDeclaredField("runtime");
+            runtime.setAccessible(true);
+            Class<?> found = (Class<?>) runtime.get(null);
+            System.out.println("BFA " + found.getMethod("status").invoke(null));
+        }
+    }
+}
+'''},
+    "run": "for d in ../lib.3 ../lib.4; do mkdir -p $d/target; javac -d $d/target $d/src/*/*.java; done; mkdir -p target; "
+           "javac -cp ../lib.3/target:../lib.4/target -d target src/app/Main.java; "
+           "java -cp ../lib.3/target:../lib.4/target:target app.Main",
+}
+
+_CSPROJ = '''\
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+@MORE@</Project>
+'''
+
+LIBRARIES["csharp"] = {
+    "library": {
+        "Lib@K@.csproj": _CSPROJ.replace("@MORE@", "  </PropertyGroup>\n"),
+        "Kernels.cs": '''\
+namespace Lib@K@;
+
+public static class Kernels
+{
+    public static long BonusOf(int[] xs)
+    {
+        long total = 0;
+        foreach (int x in xs)
+        {
+            total += (long)x * @K@;
+        }
+        return total;
+    }
+}
+'''},
+    "app": {
+        "app.csproj": _CSPROJ.replace("@MORE@", '''\
+    <OutputType>Exe</OutputType>
+    <RollForward>Major</RollForward>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../lib.3/Lib3.csproj" />
+    <ProjectReference Include="../lib.4/Lib4.csproj" />
+  </ItemGroup>
+'''),
+        "Program.cs": '''\
+using System.Reflection;
+
+int[] xs = { 1, 2, 3 };
+Console.WriteLine($"bonus {Lib3.Kernels.BonusOf(xs)} {Lib4.Kernels.BonusOf(xs)}");
+foreach (Type t in new[] { typeof(Lib3.Kernels), typeof(Lib4.Kernels) })
+{
+    var status = t.Assembly.GetType("BfaNative.Runtime")
+        .GetMethod("Status", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+    Console.WriteLine("BFA " + status.Invoke(null, null));
+}
+'''},
+}
+
+# Built with the warnings that strict projects turn into errors.
+for _lang, _ext, _cc, _extern in (("c", "c", "${CC:-cc}", ""), ("cpp", "cpp", "${CXX:-c++} -std=c++20 -Wold-style-cast", 'extern "C" ')):
+    LIBRARIES[_lang] = {
+        "library": {
+            f"kernels.{_ext}": '''\
+#include <stddef.h>
+
+static size_t bonus(const long *xs, size_t n) {
+    size_t total = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (xs[i] > 0) {
+            total += (i + 1) * @K@;
+        }
+    }
+    return total;
+}
+
+@EXTERN@size_t bonus_@K@(const long *xs, size_t n);
+@EXTERN@size_t bonus_@K@(const long *xs, size_t n) {
+    return bonus(xs, n);
+}
+'''.replace("@EXTERN@", _extern),
+            f"status.{_ext}": f'''\
+#include <stdio.h>
+#if __has_include("bfa_native/_build/kernels_{_ext}.h")
+#include "bfa_native/_build/kernels_{_ext}.h"
+{_extern}void status_@K@(void) {{
+    long long o[3] = {{0, 0, 0}};
+    bfa_stats_bfa_kernels_bonus(o);
+    printf("BFA kernels.bonus %lld %lld %s\\n", o[0], o[1], o[2] == 2 ? "disabled" : "native");
+}}
+#endif
+'''},
+        "app": {f"main.{_ext}": f'''\
+#include <stddef.h>
+#include <stdio.h>
+
+{_extern}size_t bonus_3(const long *xs, size_t n);
+{_extern}size_t bonus_4(const long *xs, size_t n);
+{_extern}void status_3(void);
+{_extern}void status_4(void);
+
+int main(void) {{
+    long xs[] = {{1, 2, 3}};
+    printf("bonus %zu %zu\\n", bonus_3(xs, 3), bonus_4(xs, 3));
+    status_3();
+    status_4();
+}}
+'''},
+        "run": f"{_cc} -O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Werror -o main.exe "
+               f"main.{_ext} ../lib.3/*.{_ext} ../lib.4/*.{_ext} -lm; ./main.exe",
+    }
+
+# Two versions of one crate.
+LIBRARIES["rust"] = {
+    "library": {
+        "Cargo.toml": '[package]\nname = "kern"\nversion = "0.@K@.0"\nedition = "2021"\npublish = false\n',
+        "src/lib.rs": "pub mod kernels;\n",
+        "src/kernels.rs": '''\
+pub fn bonus(xs: &[i64]) -> i64 {
+    let mut total = 0i64;
+    for &x in xs {
+        total = total.wrapping_add(x.wrapping_mul(@K@));
+    }
+    total
+}
+'''},
+    "app": {
+        "Cargo.toml": '''\
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+one = { package = "kern", path = "../lib.3" }
+two = { package = "kern", path = "../lib.4" }
+''',
+        "src/main.rs": '''\
+fn main() {
+    let xs = [1i64, 2, 3];
+    println!("bonus {} {}", one::kernels::bonus(&xs), two::kernels::bonus(&xs));
+    for (f, state, calls, fallbacks) in one::kernels::bfa_native::status() {
+        println!("BFA {f} {calls} {fallbacks} {state}");
+    }
+    for (f, state, calls, fallbacks) in two::kernels::bfa_native::status() {
+        println!("BFA {f} {calls} {fallbacks} {state}");
+    }
+}
+'''},
+}
+
+
+# One ported library (in the folder lib) that a program beside it loads twice, and then gives one copy other
+# constants, where the language can: every copy answers for itself. `want`: what the program prints.
+COPIES = {}
+CONSTANTS = ["18 18", "24 18", "18 24"]  # in copy 1 and copy 2: 3 and 3, 4 and 3, 3 and 4
+
+COPIES["python"] = {
+    "library": {"kernels.py": '''\
+BONUS = 3
+
+
+def bonus(xs: list[int]) -> int:
+    total = 0
+    for x in xs:
+        total += x * BONUS
+    return total
+'''},
+    "app": {"main.py": '''\
+import importlib.util
+import os
+import sys
+
+os.symlink("../lib", "link")
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+a, b = load("a", "../lib/kernels.py"), load("b", "link/kernels.py")
+for a.BONUS, b.BONUS in ((3, 3), (4, 3), (3, 4)):
+    print(a.bonus([1, 2, 3]), b.bonus([1, 2, 3]))
+for f, s in sys.modules["bfa_native"].status().items():
+    print("BFA", f, s["calls"], s["fallbacks"], s["state"])
+'''},
+    "want": CONSTANTS,
+}
+
+COPIES["ruby"] = {
+    "library": {"kernels.rb": '''\
+module Kernels
+  BONUS = 3
+
+  #: (Array[Integer]) -> Integer
+  def self.bonus(xs)
+    total = 0
+    xs.each { |x| total += x * BONUS }
+    total
+  end
+end
+'''},
+    "app": {"main.rb": '''\
+require_relative "../lib/kernels"
+one = Object.send(:remove_const, :Kernels)
+load File.expand_path("../lib/kernels.rb", __dir__)
+[[3, 3], [4, 3], [3, 4]].each do |ks|
+  [one, Kernels].zip(ks) do |m, k|
+    m.send(:remove_const, :BONUS)
+    m.const_set(:BONUS, k)
+  end
+  puts [one, Kernels].map { |m| m.bonus([1, 2, 3]) }.join(" ")
+end
+BfaNative.status.each { |f, s| puts "BFA #{f} #{s["calls"].to_i} #{s["fallbacks"].to_i} #{s["state"]}" }
+'''},
+    "want": CONSTANTS,
+}
+
+COPIES["lua"] = {
+    "library": {"kernels.lua": '''\
+local M = {}
+local BONUS = 3
+
+---@param xs integer[]
+---@return integer
+function M.bonus(xs)
+  local total = 0
+  for i = 1, #xs do
+    total = total + xs[i] * BONUS
+  end
+  return total
+end
+
+function M.set(k) BONUS = k end
+
+return M
+'''},
+    "app": {"main.lua": '''\
+local one, two = dofile("../lib/kernels.lua"), dofile("../lib/kernels.lua")
+for _, k in ipairs({{3, 3}, {4, 3}, {3, 4}}) do
+  one.set(k[1])
+  two.set(k[2])
+  print(one.bonus({1, 2, 3}) .. " " .. two.bonus({1, 2, 3}))
+end
+for f, s in pairs(require("bfa_native").status()) do
+  print("BFA " .. f .. " " .. (s.calls or 0) .. " " .. (s.fallbacks or 0) .. " " .. s.state)
+end
+'''},
+    "want": CONSTANTS,
+}
+
+COPIES["r"] = {
+    "library": {"kernels.R": '''\
+BONUS <- 3L
+
+bonus <- function(xs) {
+  stopifnot(is.integer(xs))
+  total <- 0L
+  for (x in xs) total <- total + x * BONUS
+  total
+}
+'''},
+    "app": {"main.R": '''\
+one <- new.env()
+two <- new.env()
+sys.source("../lib/kernels.R", one)
+sys.source("../lib/kernels.R", two)
+xs <- c(1L, 2L, 3L)
+for (k in list(c(3L, 3L), c(4L, 3L), c(3L, 4L))) {
+  one$BONUS <- k[1L]
+  two$BONUS <- k[2L]
+  cat(one$bonus(xs), " ", two$bonus(xs), "\\n", sep = "")
+}
+st <- getOption("bfa.native")$status_of()
+for (f in names(st)) cat("BFA", f, max(0, st[[f]]$calls), max(0, st[[f]]$fallbacks), st[[f]]$state, "\\n")
+'''},
+    "want": CONSTANTS,
+}
+
+COPIES["javascript"] = {
+    "library": {"kernels.js": '''\
+const BONUS = 3;
+
+/**
+ * @param {Float64Array} xs
+ * @returns {number}
+ */
+function bonus(xs) {
+  let total = 0;
+  for (let i = 0; i < xs.length; i++) total += xs[i] * BONUS;
+  return total;
+}
+
+module.exports = { bonus };
+'''},
+    "app": {"main.js": '''\
+const vm = require('vm');
+const file = require.resolve('../lib/kernels.js');
+const text = `(function (module, require, __filename) {${require('fs').readFileSync(file, 'utf8')}\\n})`;
+
+// Every copy in a context of its own, as test runners do it: errors are of the context's own classes.
+function load() {
+  const context = vm.createContext({});
+  const module = { exports: {} };
+  vm.runInContext(text, context)(module, require('module').createRequire(file), file);
+  return [module.exports.bonus, vm.runInContext('TypeError', context)];
+}
+
+const copies = [load(), load()];
+console.log(copies.map(([bonus]) => bonus(Float64Array.of(1, 2, 3))).join(' '));
+console.log(copies.map(([bonus, error]) => {
+  try {
+    return bonus(null);
+  } catch (e) {
+    return e instanceof error;
+  }
+}).join(' '));
+for (const [f, s] of Object.entries(require('../lib/bfa_native/bfa_native.js').status())) {
+  console.log('BFA', f, s.calls || 0, s.fallbacks || 0, s.state);
+}
+'''},
+    "want": ["18 18", "true true"],
+}
+
+
+# What a program does with functions other than calling them: ask what they are, send them to other processes,
+# save them. The program prints what it prints with the library as it was written.
+VALUES = {}
+
+VALUES["python"] = {
+    "library": {"kernels.py": '''\
+def bonus(xs: list[int], k: int) -> int:
+    """Each times k — the sum."""
+    total = 0
+    for x in xs:
+        total += x * k
+    return total
+'''},
+    "app": {"main.py": '''\
+import functools
+import inspect
+import multiprocessing
+import pickle
+import subprocess
+import sys
+
+sys.path.insert(0, "../lib")
+
+ELSEWHERE = """
+import pickle, sys
+sys.path.insert(0, "../lib")
+f = pickle.loads(bytes.fromhex(sys.argv[1]))
+print(f([1, 2, 3], 3), *(s["state"] for s in sys.modules["bfa_native"].status().values()))
+"""
+
+if __name__ == "__main__":
+    import kernels
+
+    f = kernels.bonus
+    print(f.__module__, f.__name__, f.__qualname__, list(inspect.signature(f).parameters), f.__doc__)
+    print(functools.partial(f, k=3)([1, 2, 3]), functools.wraps(f)(lambda: 0).__name__)
+    print(subprocess.run([sys.executable, "-c", ELSEWHERE, pickle.dumps(f).hex()], text=True, stdout=-1).stdout.strip())
+    for how in ("fork", "spawn"):
+        with multiprocessing.get_context(how).Pool(1) as pool:
+            print(pool.starmap(f, [([1], 3), ([2], 3)]))
+    for f, s in sys.modules["bfa_native"].status().items():
+        print("BFA", f, s["calls"], s["fallbacks"], s["state"])
+'''},
+    "want": ["kernels bonus bonus ['xs', 'k'] Each times k — the sum.", "18 bonus", "18 native", "[3, 6]", "[3, 6]"],
+}
+
+VALUES["ruby"] = {
+    "library": {"kernels.rb": '''\
+module Kernels
+  #: (Array[Integer], Integer) -> Integer
+  def self.bonus(xs, k)
+    total = 0
+    xs.each { |x| total += x * k }
+    total
+  end
+end
+'''},
+    "app": {"main.rb": '''\
+require_relative "../lib/kernels"
+f = Kernels.method(:bonus)
+puts [f.name, f.arity, f.parameters.map(&:first), f.to_proc.arity].join(" ")
+puts [f.curry[[1, 2, 3]][3], (f >> :-@.to_proc).call([1, 2, 3], 3), *[[1, 2, 3]].each.with_index(3).map(&f)].join(" ")
+begin
+  Kernels.bonus([1])
+rescue ArgumentError => e
+  puts e.message
+end
+BfaNative.status.each { |f, s| puts "BFA #{f} #{s["calls"].to_i} #{s["fallbacks"].to_i} #{s["state"]}" }
+'''},
+    "want": ["bonus 2 req req 2", "18 -18 18", "wrong number of arguments (given 1, expected 2)"],
+}
+
+VALUES["javascript"] = {
+    "library": {"kernels.js": '''\
+/**
+ * @param {Float64Array} xs
+ * @param {number} k
+ * @returns {number}
+ */
+function bonus(xs, k) {
+  let total = 0;
+  for (let i = 0; i < xs.length; i++) total += xs[i] * k;
+  return total;
+}
+bonus.unit = 'points';
+
+module.exports = { bonus, rename(unit) { bonus.unit = unit; } };
+'''},
+    "app": {"main.js": '''\
+const { bonus, rename } = require('../lib/kernels.js');
+const xs = Float64Array.of(1, 2, 3);
+console.log(bonus.name, bonus.length, bonus.unit, Object.keys(bonus).join());
+rename('cents');
+console.log(bonus.unit, bonus.call(null, xs, 3), bonus.bind(null, xs)(3));
+console.log(new Function(`return (${bonus})`)()(xs, 3));  // as those do who run a function in a worker
+for (const [f, s] of Object.entries(require('../lib/bfa_native/bfa_native.js').status())) {
+  console.log('BFA', f, s.calls || 0, s.fallbacks || 0, s.state);
+}
+'''},
+    "want": ["bonus 2 points unit", "cents 18 18", "18"],
+}
+
+VALUES["r"] = {
+    "library": {"kernels.R": '''\
+bonus <- function(xs, r) {
+  stopifnot(is.double(xs), is.double(r), length(r) == 1L)
+  total <- 0
+  for (x in xs) total <- total + x * r
+  total
+}
+'''},
+    "app": {"main.R": '''\
+source("../lib/kernels.R")
+xs <- c(1, 2, 3)
+state <- function() getOption("bfa.native")$status_of()[[1L]]$state
+cat(names(formals(bonus)), bonus(r = 3, xs = xs), do.call(bonus, list(xs, 3)), "\\n")
+cat(bonus(c(1, NA), 3), bonus(c(1, NaN), 3), bonus(xs, NaN), "\\n")
+cat(tryCatch(bonus(xs), error = conditionMessage), "\\n")
+cat(unserialize(serialize(bonus, NULL))(xs, 3), "\\n")
+save(bonus, xs, state, file = "saved.RData")
+file <- if (.Platform$OS.type == "windows") "Rscript.exe" else "Rscript"
+there <- c("-e", shQuote("load('saved.RData'); cat(bonus(xs, 3), state())"))
+cat(system2(file.path(R.home("bin"), file), there, stdout = TRUE), "\\n")
+st <- getOption("bfa.native")$status_of()
+for (f in names(st)) cat("BFA", f, max(0, st[[f]]$calls), max(0, st[[f]]$fallbacks), st[[f]]$state, "\\n")
+'''},
+    "want": ["xs r 18 18 ", "NA NaN NaN ", 'argument "r" is missing, with no default ', "18 ", "18 native "],
 }

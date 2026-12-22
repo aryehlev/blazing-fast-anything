@@ -16,6 +16,7 @@ local({
   }
   argv <- commandArgs(trailingOnly = TRUE)
   self <- sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE)[1L])
+  self <- gsub("~+~", " ", self, fixed = TRUE)  # Rscript's way to write a space
   if (is.na(self)) fail("run me as Rscript bfa_native/build.R")
   here <- normalizePath(dirname(self), mustWork = TRUE)
   root <- dirname(here)

@@ -18,12 +18,18 @@ copy is ported, and both must print the same:
 5. ported again as it is: not one byte changes;
 6. ported again after the edits: the kernels run, with the edited meaning.
 
+Then two libraries with the same names in them, ported one by one, meet in
+one program, and each runs its own kernels; one library is loaded twice in
+one program; and a program does with ported functions what programs do with
+functions other than calling them.
+
 A language whose tools are missing is skipped; with BFA_REQUIRE_TOOLS set, as
 in CI, it fails.
 """
 
 import argparse
 import concurrent.futures
+import glob
 import hashlib
 import json
 import os
@@ -41,7 +47,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PACKS = os.environ.get("BFA_ADAPTERS_DIR") or os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
-from pack_cases import CASES  # noqa: E402
+from pack_cases import CASES, COPIES, LIBRARIES, VALUES  # noqa: E402
 
 SHOWN = 12  # errors per language
 MACOS = sys.platform == "darwin"
@@ -151,26 +157,33 @@ def port(lang, root, state):
                 declined[f] = str(e)
                 continue
             info = c["adapter"]
-            file = info.get("file") or info["module"].replace(".", "/") + ".py"
+            file = info["file"]
             path = os.path.join(root, file)
             text = read(path)
+            target = {**TARGET, "features": []}
             if "port_hook" in a.info["capabilities"]:
-                r = a.call("port_hook", text=text, hook=files["hook"], contract=c, file=file)
+                r = a.call("port_hook", text=text, hook=files["hook"], contract=c, file=file, target=target)
                 text, function, more = r["text"], r.get("function", c["source"]), r.get("files") or {}
             else:
-                text, function, more = add_hook(text, files["hook"]), c["source"], {}
+                text, function, more = add_hook(text, files["hook"].replace("{up}", "../" * file.count("/"))), c["source"], {}
             write(path, text)
             d = os.path.join(native, "kernels", c["symbol"])
-            for name, t in {"kernel.s": low["source"], "glue.s": glue["source"], "function.txt": function,
+            kernel = low["source"]
+            if "static_kernel" in a.info["capabilities"]:
+                kernel = re.sub(rf"\s*\.globl\s+_?{c['symbol']}\n", "\n", kernel)
+            for name, t in {"kernel.s": kernel, "glue.s": glue["source"], "function.txt": function,
                             "contract.json": json.dumps(c, indent=2) + "\n", **more}.items():
                 write(os.path.join(d, name), t)
             entries.append({
                 "function": f, "module": info["module"], "qualname": info["qualname"], "file": file,
                 "symbol": c["symbol"], "ext": "_" + c["symbol"], "dir": "kernels/" + c["symbol"], "source": "kernel.s",
-                "provenance": "", "target": {**TARGET, "features": []},
+                "provenance": "", "target": target,
                 "contract_sha": hashlib.sha256(json.dumps(c, sort_keys=True).encode()).hexdigest()[:16]})
             done.append(f)
-        write(os.path.join(native, "kernels.json"), json.dumps({"version": 3, "kernels": entries}, indent=2) + "\n")
+        for d in glob.glob(os.path.join(native, "kernels", "*")):
+            if os.path.basename(d) not in {e["symbol"] for e in entries}:
+                shutil.rmtree(d)  # of a function that is ported again, edited
+        write(os.path.join(native, "kernels.json"), json.dumps({"version": 4, "kernels": entries}, indent=2) + "\n")
         return done, declined, elsewhere
     finally:
         a.close()
@@ -193,15 +206,14 @@ def cc(var="CC", default="cc"):
 
 
 def c_status(kernels):
-    """The counters are in the same program, unless the build left their kernels out."""
-    names = {k["function"]: "bfa_stats_" + k["ext"].lstrip("_") for k in kernels}
-    return "bfa_status();", """#include <stdio.h>
-#ifdef __cplusplus
-#define BFA_WEAK extern "C" __attribute__((weak))
-#else
-#define BFA_WEAK extern __attribute__((weak))
+    """The header the build step wrote names the counters, unless it left their kernels out."""
+    names = {k["function"]: k["symbol"] for k in kernels}
+    header = "bfa_native/_build/" + re.sub(r"\W", "_", kernels[0]["file"]) + ".h"
+    return "bfa_status();", f"""#include <stdio.h>
+#if __has_include("{header}")
+#include "{header}"
 #endif
-""" + "".join(f"BFA_WEAK void {s}(long long *);\n" for s in names.values()) + """
+""" + """
 static void bfa_show(const char *f, void (*stats)(long long *)) {
     long long o[3] = {0, 0, 0};
     if (stats) stats(o);
@@ -209,12 +221,24 @@ static void bfa_show(const char *f, void (*stats)(long long *)) {
 }
 
 static void bfa_status(void) {
-""" + "".join(f'    bfa_show("{f}", {s});\n' for f, s in names.items()) + "}\n\n"
+""" + "".join(f"""#ifdef BFA_NATIVE_{s}
+    bfa_show("{f}", bfa_stats_{s});
+#else
+    bfa_show("{f}", 0);
+#endif
+""" for f, s in names.items()) + "}\n\n"
 
 
 def java_run():
+    """As Maven and Gradle do it: bfa_native/ is not compiled with the project."""
     return ["sh", "-c", "rm -rf target && mkdir target && javac -nowarn -encoding UTF-8 -d target "
-                        "$(find . -name '*.java' ! -name '*Test.java') && exec java -cp target demo.Main"]
+                        "$(find src -name '*.java' ! -name '*Test.java') && exec java -cp target demo.Main"]
+
+
+JAVA_STATUS = '''var runtime = Class.forName("demo.Kernels$BfaKernels").getDeclaredField("runtime");
+        runtime.setAccessible(true);
+        Class<?> found = (Class<?>) runtime.get(null);
+        System.out.println("BFA " + (found == null ? "{}" : found.getMethod("status").invoke(null)));'''
 
 
 QUIET = {"DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1", "MSBUILDDISABLENODEREUSE": "1"}
@@ -241,13 +265,13 @@ RECIPES = {
            'for f, s := range bfa_native.Status() {\n\t\tfmt.Println("BFA", f, s["calls"], s["fallbacks"], s["state"])\n\t}',
            '\n\t"example.com/packs/bfa_native"'),
     "java": (["javac", "--version"], java_run(),
-             'System.out.println("BFA " + bfa_native.BfaNative.status());'),
+             JAVA_STATUS),
     "csharp": (["dotnet", "--version"], ["dotnet", "run", "-c", "Release"],
                'Console.WriteLine("BFA " + BfaNative.Runtime.Status());'),
     "c": (["clang", "--version"], None, c_status),
     "cpp": (["clang", "--version"], None, c_status),
     "rust": (["cargo", "--version"], ["cargo", "run", "--release", "--quiet"],
-             'for (f, state, calls, fallbacks) in kernels::bfa_native::status() '
+             'for (f, state, calls, fallbacks) in [kernels::bfa_native::status(), more_packs::bfa_native::status()].concat() '
              '{ println!("BFA {f} {calls} {fallbacks} {state}"); }'),
 }
 
@@ -264,21 +288,30 @@ def run(cmd, cwd, what, env=None):
 
 def output(lang, root, what, env=None):
     """Build and run the project: (what it prints, {function: (calls, fallbacks, state)})."""
+    said, states = parse(built_and_run(lang, root, what, env))
+    return said, dict(states)
+
+
+def built_and_run(lang, root, what, env):
     cmd = RECIPES[lang][1]
     if lang in ("c", "cpp"):
         exe = os.path.join(root, "main.exe")
         ext, comp = ("c", cc()) if lang == "c" else ("cpp", cc("CXX", "c++") + ["-std=c++20"])
-        weak = ["-Wl,-undefined,dynamic_lookup"] if MACOS else []
-        run(comp + ["-O2", "-o", exe, f"main.{ext}", f"kernels.{ext}", *weak, "-lm"], root, what, env)
+        run(comp + ["-O2", "-o", exe, f"main.{ext}", f"kernels.{ext}", "-lm"], root, what, env)
         cmd = [exe]
-    said, states = [], {}
-    for line in run(cmd, root, what, env).splitlines():
+    return run(cmd, root, what, env)
+
+
+def parse(out):
+    """What a program printed itself, and [(function, (calls, fallbacks, state))]."""
+    said, states = [], []
+    for line in out.splitlines():
         if line.startswith("BFA {"):
-            states = {f: (s.get("calls", 0), s.get("fallbacks", 0), s["state"]) for f, s in json.loads(line[4:]).items()}
+            states += [(f, (s.get("calls", 0), s.get("fallbacks", 0), s["state"])) for f, s in json.loads(line[4:]).items()]
         elif line.startswith("BFA "):
             _, f, calls, fallbacks, state = line.split(" ", 4)
-            states[f] = (*(int(float(x)) if re.fullmatch(r"[\d.e+]+", x) else 0 for x in (calls, fallbacks)),
-                         state.strip())
+            states.append((f, (*(int(float(x)) if re.fullmatch(r"[\d.e+]+", x) else 0 for x in (calls, fallbacks)),
+                               state.strip())))
         else:
             said.append(line)
     return said, states
@@ -323,7 +356,7 @@ class Pack:
         self.native, self.declined = set(self.case["native"]), dict(self.case.get("declined", {}))
         self.elsewhere = {arch: {} for arch in ARCHS}
         self.decline_on(self.case.get("declined_on", {}))
-        self.plain, self.ported = os.path.join(work, "plain"), os.path.join(work, "ported")
+        self.work, self.plain, self.ported = work, os.path.join(work, "plain"), os.path.join(work, "ported")
         self.state = os.path.join(work, "state")
         self.errors = []
 
@@ -354,11 +387,11 @@ class Pack:
             what = what[0](json.loads(read(os.path.join(self.ported, "bfa_native", "kernels.json")))["kernels"])
         self.materialize(self.ported, *what)
 
-    def build_step(self):
+    def build_step(self, root=None):
         # What `bfa apply` runs; Rust and others assemble the kernels in the project's own build.
         cmd = self.case.get("build")
         if cmd:
-            run([sys.executable if c == "python3" else c for c in cmd], self.ported, "the port's build step")
+            run([sys.executable if c == "python3" else c for c in cmd], root or self.ported, "the port's build step")
 
     def compare(self, what, own=(), off=False, env=None):
         """Both copies print the same. In the ported one, `own` functions run their own code and the
@@ -435,6 +468,31 @@ class Pack:
         self.port("ported again after the edits")
         self.build_step()
         self.compare("ported again after the edits")
+        what = "two ported libraries"
+        said, states = self.program(what, LIBRARIES[self.lang], {"lib.3": "3", "lib.4": "4"})
+        self.check([s.split() for s in said] == [["bonus", "18", "24"]], f"{what}: {said}, but should be bonus 18 24")
+        self.check([s for _, s in states] == [(1, 0, "native")] * 2, f"{what}: not every kernel runs: {states}")
+        for what, cases in ("one library loaded twice", COPIES), ("functions as values", VALUES):
+            if self.lang in cases:
+                of = cases[self.lang]
+                said, states = self.program(what, of, {"lib": ""})
+                self.check(said == of["want"], f"{what}: {said}, but should be {of['want']}")
+                self.check([s[2] for _, s in states] == ["native"], f"{what}: the kernel does not run: {states}")
+
+    def program(self, what, of, libraries):
+        """What the program `of["app"]` prints, beside the folders `libraries` ({name: K}) with `of["library"]`, ported."""
+        work = os.path.join(self.work, what)
+        for folder, k in libraries.items():
+            root = os.path.join(work, folder)
+            for file, text in of["library"].items():
+                write(os.path.join(root, file.replace("@K@", k)), text.replace("@K@", k))
+            done, declined, _ = port(self.lang, root, os.path.join(work, f"state of {folder}"))
+            self.check(len(done) == 1, f"{what}: ported {done}, declined {declined}")
+            self.build_step(root)
+        app = os.path.join(work, "app")
+        for file, text in of["app"].items():
+            write(os.path.join(app, file), text)
+        return parse(run(["sh", "-ec", of["run"]] if "run" in of else RECIPES[self.lang][1], app, what))
 
 
 def test(lang, keep=False):
@@ -442,7 +500,11 @@ def test(lang, keep=False):
     need = RECIPES[lang][0]
     if not shutil.which(need[0]) or subprocess.run(need, capture_output=True).returncode:
         return not os.environ.get("BFA_REQUIRE_TOOLS"), f"{lang}: skipped, `{' '.join(need)}` does not run"
-    work = tempfile.mkdtemp(prefix=f"bfa-packs-{lang}-")
+    base = None
+    if lang == "csharp":  # its runtime takes nothing from the path it was compiled in if that is below /tmp
+        base = os.path.join(os.path.expanduser("~"), ".cache")
+        os.makedirs(base, exist_ok=True)
+    work = tempfile.mkdtemp(prefix=f"bfa-packs-{lang}-", dir=base)
     t0 = time.time()
     p = Pack(lang, work)
     try:

@@ -51,7 +51,7 @@ fn php_port_is_verified_applied_and_undone() {
     let patch = text(&diff);
     assert!(
         patch.contains("bfa_native/kernels.json")
-            && patch.contains("\\BfaNative::install(__FILE__);")
+            && patch.contains("\\BfaNative::install(__FILE__, ")
             && patch.contains("null !== ($__bfa = \\_bfa_close_pairs($xs, $eps))"),
         "{patch}"
     );

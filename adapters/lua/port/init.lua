@@ -18,6 +18,9 @@
 -- Code that copied the function into a local before its module finished
 -- loading keeps calling the original.
 --
+-- Each ported project has a runtime of its own, even where one program uses
+-- several; require("bfa_native") gives the one that was loaded first.
+--
 -- Loading this reads _build/kernels.lua (written by build.lua, used only
 -- while kernels.json is byte for byte what it was built from) and parses no
 -- JSON; CPU extensions come from /proc/cpuinfo on Linux and from sysctl
@@ -230,5 +233,5 @@ function M.original(fn)
   return originals[fn]
 end
 
-package.loaded.bfa_native = M
+package.loaded.bfa_native = package.loaded.bfa_native or M
 return M

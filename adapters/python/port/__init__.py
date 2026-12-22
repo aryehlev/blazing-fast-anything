@@ -16,6 +16,9 @@ since compiles to other code, and runs that code until it is ported again.
 In either case, or if a kernel is not built or fails to load, the function
 stays Python.
 
+Each ported project has a runtime of its own, even where one program uses
+several; `import bfa_native` gives the one it finds first.
+
 Importing this costs next to nothing: it imports only importlib.machinery,
 reads the manifest from _build/_kernels.py (written by build.py, used only
 while kernels.json is byte-for-byte what it was built from), and asks for the
@@ -217,6 +220,9 @@ def install(module_file, g):
         if not _unedited(original, k["text"]):
             _status[fn] = {"state": "edited since its kernel was verified: runs as Python"}
             continue
+        if original.__dict__:
+            _status[fn] = {"state": "has attributes, which a native function cannot have: runs as Python"}
+            continue
         try:
             # Loading runs only the glue's init, which uses the baseline ISA.
             ext = _exts.get(k["ext"]) or _load(k["ext"], path)
@@ -229,7 +235,7 @@ def install(module_file, g):
             _status[fn] = {"state": "unsupported-cpu", "missing": missing}
             continue
         try:
-            ext.bind(original, g)
+            native = ext.bind(original, g)
         except RuntimeError as e:  # a module constant the kernel has built in
             _status[fn] = {"state": f"{e}: runs as Python"}
             continue
@@ -238,7 +244,7 @@ def install(module_file, g):
             continue
         _exts[k["ext"]] = ext
         _bound[k["ext"]] = id(g)
-        g[name] = ext.call
+        g[name] = native
         _status[fn] = {"state": "native", "ext": k["ext"]}
 
 
@@ -253,3 +259,8 @@ def status():
             d["calls"], d["fallbacks"] = ext.stats()
         out[fn] = d
     return out
+
+
+# The hooks import this module by the project's folder, others as bfa_native: both get one runtime.
+for _name in ("bfa_native", "bfa:" + _ROOT.replace(".", ":") + ".bfa_native"):
+    sys.modules.setdefault(_name, sys.modules[__name__])

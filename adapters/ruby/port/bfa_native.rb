@@ -19,7 +19,10 @@
 # is not built or fails to load, or a core method it relies on has been
 # redefined, the method stays Ruby.
 #
-# Loading this reads _build/kernels.rb (written by build.rb, used only while
+# A program may use several ported projects: they share this module, and each
+# hook says which bfa_native/ its kernels are in.
+#
+# Loading this reads _build/kernels.bin (written by build.rb, used only while
 # kernels.json is byte for byte what it was built from) and parses no JSON;
 # CPU extensions come from /proc/cpuinfo on Linux and from sysctl through the
 # kernel's own glue on macOS, without starting a process.
@@ -27,9 +30,6 @@
 require "rbconfig"
 
 module BfaNative
-  HERE = __dir__
-  ROOT = File.dirname(HERE)
-  BUILD = File.join(HERE, "_build")
   ARCH = {"x86_64" => "x86_64", "amd64" => "x86_64", "x64" => "x86_64", "aarch64" => "aarch64",
           "arm64" => "aarch64"}.freeze
   # macOS reports CPU features through sysctl, under other names: [cpuinfo name, macOS name]. x86-64
@@ -53,18 +53,19 @@ module BfaNative
     %w[sve2 arm.FEAT_SVE2]
   ].freeze
 
+  @manifests = {}
   @status = {}
-  @glues = {}
+  @bound = {}
   @features = nil
 
   class << self
-    # Replace the ported methods defined in `file`. Called from the hook
-    # block at the end of each ported file.
-    def install(file)
+    # Replace the methods of `file` that the bfa_native/ at `dir` has kernels
+    # for. Called from the hook block at the end of each ported file.
+    def install(file, dir)
       return if ENV["BFA_DISABLE"] == "1"
-      rel = File.expand_path(file).delete_prefix("#{ROOT}/")
-      kernels, current = manifest
-      kernels.each { |k| install_one(k, current) if k["file"] == rel }
+      rel = File.expand_path(file).delete_prefix("#{File.dirname(dir)}/")
+      kernels, current = @manifests[dir] ||= manifest(dir)
+      kernels.each { |k| install_one(k, dir, current) if k["file"] == rel }
     rescue StandardError, ScriptError
       nil
     end
@@ -74,25 +75,20 @@ module BfaNative
     def status
       @status.to_h do |fn, st|
         d = st.dup
-        glue = @glues[st["ext"]]
-        d["calls"], d["fallbacks"] = glue.stats if glue && st["state"] == "native"
+        d["calls"], d["fallbacks"] = @bound[fn][0].stats if st["state"] == "native"
         [fn, d]
       end
-    end
-
-    def library_path(ext)
-      File.join(BUILD, "#{ext}.#{RbConfig::CONFIG["DLEXT"]}")
     end
 
     private
 
     # [the kernels, whether _build/ was made from this kernels.json]
-    def manifest
-      text = File.binread(File.join(HERE, "kernels.json"))
-      built = File.join(BUILD, "kernels.rb")
+    def manifest(dir)
+      text = File.binread(File.join(dir, "kernels.json"))
+      built = File.join(dir, "_build", "kernels.bin")
       if File.exist?(built)
-        require built
-        return [BfaNative::Built::KERNELS, true] if BfaNative::Built::SOURCE.b == text
+        source, kernels = Marshal.load(File.binread(built))
+        return [kernels, true] if source == text
       end
       require "json"
       [JSON.parse(text)["kernels"], false]
@@ -184,7 +180,7 @@ module BfaNative
       end
     end
 
-    def install_one(k, current)
+    def install_one(k, dir, current)
       fn = k["function"]
       ext = k["ext"]
       owner, klass, name = begin
@@ -203,7 +199,7 @@ module BfaNative
       end
       lacking = missing((k["target"] || {}).merge("features" => []))
       return @status[fn] = {"state" => "unsupported-cpu", "missing" => lacking} unless lacking.empty?
-      path = library_path(ext)
+      path = File.join(dir, "_build", "#{ext}.#{RbConfig::CONFIG["DLEXT"]}")
       return @status[fn] = {"state" => "not built (run ruby bfa_native/build.rb)", "ext" => ext} unless current && File.exist?(path)
       unless unedited?(klass.instance_method(name), k["text"])
         return @status[fn] = {"state" => "edited since its kernel was verified: runs as Ruby"}
@@ -213,7 +209,8 @@ module BfaNative
       begin
         # Loading runs only the glue's Init, which uses the baseline ISA. A file
         # loaded again redefines its methods: they are bound again.
-        glue = @glues[ext] || (require path; Object.const_get("BfaGlue_#{ext}"))
+        require path
+        glue = Object.const_get("BfaGlue_#{ext}")
       rescue StandardError, ScriptError => e
         return @status[fn] = {"state" => "load failed: #{e.message}", "ext" => ext}
       end
@@ -223,6 +220,7 @@ module BfaNative
       verbose = $VERBOSE
       begin
         $VERBOSE = nil
+        release(fn, klass, name)
         klass.send(:alias_method, :"__bfa_orig_#{name}", name)
         glue.bind(klass, owner, klass.private_method_defined?(name, false))
       rescue StandardError => e
@@ -230,8 +228,16 @@ module BfaNative
       ensure
         $VERBOSE = verbose
       end
-      @glues[ext] = glue
+      @bound[fn] = [glue, klass, klass.instance_method(name)]
       @status[fn] = {"state" => "native", "ext" => ext}
+    end
+
+    # A kernel serves one copy of its method. When its file is loaded again for a new module (as code
+    # reloaders do), the older copy goes back to Ruby.
+    def release(fn, klass, name)
+      _, old, method = @bound.delete(fn)
+      return if old.nil? || old.equal?(klass) || (old.instance_method(name) rescue nil) != method
+      old.send(:alias_method, name, :"__bfa_orig_#{name}")
     end
   end
 end

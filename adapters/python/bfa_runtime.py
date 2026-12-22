@@ -2,7 +2,7 @@
 
 Loads native kernels built by BFA and installs them in place of the original
 Python functions. Each native kernel is a CPython extension module whose
-`call` entry point (written in assembly) checks argument types exactly,
+entry point (written in assembly) checks argument types exactly,
 converts them, runs the kernel and, whenever the kernel declines an input
 (`BFA_FALLBACK`), calls the original Python function with the untouched
 arguments. Behaviour is therefore identical to the original for every input;
@@ -30,10 +30,10 @@ def load_ext(ext_name, path):
 
 
 def bind(ext, original, module):
-    """Attach the reference implementation and its module globals (used for
-    fallback and for the constant / builtin-shadowing guards)."""
-    ext.bind(original, module.__dict__)
-    return ext.call
+    """The native function, with the reference implementation and its module
+    globals attached (used for fallback and for the constant /
+    builtin-shadowing guards)."""
+    return ext.bind(original, module.__dict__)
 
 
 def install(module_name, qualname, ext_name, path):

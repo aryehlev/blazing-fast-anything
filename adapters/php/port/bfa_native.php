@@ -60,30 +60,30 @@ final class BfaNative
         ['sve2', 'arm.FEAT_SVE2'],
     ];
 
-    private static ?array $kernels = null;
+    private static array $kernels = [];  // by the bfa_native/ they are in: a program may use several ported projects
     private static array $status = [];
     private static ?array $features = null;
     private static array $keep = [];
     private static array $probed = [];
 
-    /** Enable the kernels of the ported functions defined in $file (called by its hook block). */
-    public static function install(string $file): void
+    /** Enable the kernels the bfa_native/ at $dir has for the functions defined in $file (called by its hook block). */
+    public static function install(string $file, string $dir): void
     {
         if (getenv('BFA_DISABLE') === '1') {
             return;
         }
         try {
-            $root = realpath(dirname(__DIR__));
+            $dir = realpath($dir);
             $path = realpath($file);
-            if ($root === false || $path === false || !str_starts_with($path, $root . DIRECTORY_SEPARATOR)) {
+            if ($dir === false || $path === false || !str_starts_with($path, dirname($dir) . DIRECTORY_SEPARATOR)) {
                 return;
             }
-            $rel = str_replace(DIRECTORY_SEPARATOR, '/', substr($path, strlen($root) + 1));
+            $rel = str_replace(DIRECTORY_SEPARATOR, '/', substr($path, strlen(dirname($dir)) + 1));
             $source = null;
-            foreach (self::kernels() as $k) {
+            foreach (self::kernels($dir) as $k) {
                 if ($k['file'] === $rel && !isset(self::$status[$k['function']])) {
                     $source ??= str_replace("\r\n", "\n", (string)file_get_contents($path));
-                    self::$status[$k['function']] = self::enable($k, $source);
+                    self::$status[$k['function']] = self::enable($k, $source, $dir);
                 }
             }
         } catch (Throwable $e) {
@@ -105,27 +105,21 @@ final class BfaNative
         return $out;
     }
 
-    public static function library(string $ext): string
+    private static function kernels(string $dir): array
     {
-        return __DIR__ . '/_build/' . $ext . '.so';
-    }
-
-    private static function kernels(): array
-    {
-        if (self::$kernels !== null) {
-            return self::$kernels;
+        if (isset(self::$kernels[$dir])) {
+            return self::$kernels[$dir];
         }
-        $built = __DIR__ . '/_build/kernels.php';
-        $sha = sha1_file(__DIR__ . '/kernels.json');
+        $built = "$dir/_build/kernels.php";
         if (is_file($built)) {
             $m = include $built;
-            if (is_array($m) && ($m['source'] ?? null) === $sha) {
-                return self::$kernels = $m['kernels'];
+            if (is_array($m) && ($m['source'] ?? null) === sha1_file("$dir/kernels.json")) {
+                return self::$kernels[$dir] = $m['kernels'];
             }
         }
         // not built, or kernels.json changed since (without 'text', enable() turns nothing on)
-        $m = json_decode((string)file_get_contents(__DIR__ . '/kernels.json'), true);
-        return self::$kernels = $m['kernels'] ?? [];
+        $m = json_decode((string)file_get_contents("$dir/kernels.json"), true);
+        return self::$kernels[$dir] = $m['kernels'] ?? [];
     }
 
     /** Whether the function still reads as it did when its kernel was verified: every call of the kernel in
@@ -206,7 +200,7 @@ final class BfaNative
     }
 
     /** The kernel's state: "native" once its functions are registered and probed. */
-    private static function enable(array $k, string $source): array
+    private static function enable(array $k, string $source, string $dir): array
     {
         $ext = $k['ext'];
         $t = $k['target'] ?? [];
@@ -231,7 +225,7 @@ final class BfaNative
             return ['state' => 'edited since its kernel was verified: runs as PHP'];
         }
         if (!function_exists($ext)) {
-            $lib = self::library($ext);
+            $lib = "$dir/_build/$ext.so";
             if (!is_file($lib)) {
                 return ['state' => 'not built (run php bfa_native/build.php)', 'ext' => $ext];
             }

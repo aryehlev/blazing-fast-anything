@@ -12,6 +12,7 @@ import inspect
 import math
 import os
 import re
+import sys
 import textwrap
 
 # Builtins a kernel may call. Each is pure and has well-defined semantics the
@@ -70,7 +71,10 @@ def _ret_type(ann):
 
 
 def module_name_for(path, root):
-    rel = os.path.relpath(path, root)
+    """The module's name where the workload runs: its path in the deepest folder Python imports from
+    (`PYTHONPATH = "src"`: `src/pkg/mod.py` is `pkg.mod`)."""
+    rel = os.path.relpath(path, max((p for p in (root, *map(os.path.abspath, sys.path)) if path.startswith(p + os.sep)),
+                                    key=len, default=root))
     parts = rel[:-3].split(os.sep)
     if parts[-1] == "__init__":
         parts = parts[:-1]
@@ -131,6 +135,10 @@ def analyze(module, qualname, root):
         raise Unsupported(f"`{module.__name__}.{qualname}` is not a plain Python function")
     if "." in qualname or "<locals>" in fn_obj.__qualname__:
         raise Unsupported("only module-level functions are supported")
+    if fn_obj.__globals__ is not module.__dict__:
+        raise Unsupported(f"defined in another module, as {fn_obj.__module__}.{fn_obj.__qualname__}")
+    if vars(fn_obj):
+        raise Unsupported(f"it has attributes, which a native function cannot have: {', '.join(vars(fn_obj))}")
     try:
         src = textwrap.dedent(inspect.getsource(fn_obj))
     except (OSError, TypeError) as e:
@@ -249,6 +257,7 @@ def analyze(module, qualname, root):
         "adapter": {
             "module": module.__name__,
             "qualname": qualname,
+            "file": os.path.relpath(module.__file__, root),
             "kinds": kinds,
             "consts": {k: _const_json(v) for k, v in consts.items()},
             "builtins": sorted(used_builtins - {"True", "False", "None"}),
@@ -299,12 +308,12 @@ def language_facts(params, returns):
 def discover(root):
     """List top-level functions in the project with native eligibility."""
     out = []
-    skip_dirs = {".git", ".bfa", "__pycache__", "venv", ".venv", "node_modules", "build", "dist"}
+    skip_dirs = {".git", ".bfa", "bfa_native", "__pycache__", "venv", ".venv", "node_modules", "build", "dist"}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not d.startswith("."))
         for fname in sorted(filenames):
             if not fname.endswith(".py") or fname.startswith("test_") or fname.endswith("_test.py") \
-                    or fname in ("setup.py", "conftest.py", "bfa_native.py"):
+                    or fname in ("setup.py", "conftest.py"):
                 continue
             path = os.path.join(dirpath, fname)
             try:
@@ -314,7 +323,7 @@ def discover(root):
                 continue
             mod = module_name_for(path, root)
             for node in tree.body:
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name != "_bfa_native":
                     out.append({"function": f"{mod}.{node.name}", "file": os.path.relpath(path, root),
                                 "line": node.lineno})
     return out

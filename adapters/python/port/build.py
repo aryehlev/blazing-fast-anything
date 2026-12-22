@@ -65,7 +65,8 @@ def main(argv):
     cc = assembler()
     here = machine()
     suffix = importlib.machinery.EXTENSION_SUFFIXES[0]
-    ldextra = ["-undefined", "dynamic_lookup"] if sys.platform == "darwin" else []
+    # -Bsymbolic: each glue calls its own kernel, also in a program that loads extensions RTLD_GLOBAL.
+    ldextra = ["-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-Wl,-Bsymbolic"]
     built, skipped = 0, []
     for k in manifest["kernels"]:
         src_dir = os.path.join(HERE, k["dir"])
@@ -78,7 +79,7 @@ def main(argv):
         for name in (k["source"], "glue.s"):
             with open(os.path.join(src_dir, name), "rb") as fh:
                 h.update(fh.read())
-        h.update(json.dumps([cc, sys.version, suffix]).encode())
+        h.update(json.dumps([cc, ldextra, sys.version, suffix]).encode())
         stamp = out + ".stamp"
         if not force and os.path.exists(out) and os.path.exists(stamp) and open(stamp).read() == h.hexdigest():
             continue

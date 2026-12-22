@@ -16,13 +16,19 @@ stays) if they differ, e.g. on a free-threaded or ref-tracing build.
 3. enforces the developer-declared input domain (ranges, lengths, NaN/inf),
    so the native path only ever sees inputs inside the verified envelope;
 4. re-checks the module constants and builtin names the kernel relies on
-   (`bind` too: a kernel is for the values it was verified with);
+   (`bind` too: a kernel is for the values it was verified with, in one
+   copy of its module);
 5. calls the kernel and converts the result back;
 6. otherwise — or when the kernel returns BFA_FALLBACK — calls the original
    Python function with the untouched arguments (vectorcall, kwargs preserved).
 
 Mutable sequences are copied in and written back only on BFA_OK, so fallback
 is transactional.
+
+`bind(original, module_globals)` returns the function to install: `call`
+under the original's name, module, signature and docstring, so that it is
+pickled (sent to a worker process, say), inspected and wrapped as the
+original was.
 
 On macOS the module also has `sysctl(name: bytes) -> bytes | None`, the raw
 value of sysctlbyname(3): the port runtime reads the CPU's extensions with it,
@@ -48,8 +54,7 @@ class Unsupported(Exception):
 
 def build_flags():
     """Link flags for the extension (the glue needs no compile flags: it is assembly)."""
-    ldflags = ["-undefined", "dynamic_lookup"] if sys.platform == "darwin" else []
-    return {"ldflags": ldflags}
+    return {"ldflags": ["-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-Wl,-Bsymbolic"]}
 
 
 class Glue:
@@ -62,6 +67,7 @@ class Glue:
             "Uses only exported CPython functions and objects; PyInit checks the few object\n"
             "layouts it reads and refuses to load if this Python differs."))
         self.adapter = contract.get("adapter") or {}
+        self.name = self.adapter.get("qualname") or contract["function"].rsplit(".", 1)[-1]
         self.consts = sorted(self.adapter.get("consts", {}))
         self.builtins = self.adapter.get("builtins", [])
         self.domain = contract.get("domain") or {}
@@ -69,6 +75,7 @@ class Glue:
         m.zeros("original", 8)
         m.zeros("globals", 8)
         m.zeros("consts", 8 * max(1, len(self.consts)))
+        m.zeros("doc", 8)
         m.zeros("calls", 8)
         m.zeros("fallbacks", 8)
         if target.os == "macos":
@@ -422,14 +429,14 @@ class Glue:
         orig = f.load("i64", args)
         g = f.load("i64", args, disp=8)
         self.exact_type(g, self.ext_obj("PyDict_Type"), bad)
-        for name, v in (("original", orig), ("globals", g)):
-            f.call("Py_IncRef", [v])
-            slot = self.data(name)
-            old = f.load("i64", slot)
-            f.store("i64", slot, v)
-            f.call("Py_DecRef", [old])  # accepts NULL
-        for i, name in enumerate(self.consts):
-            v = f.call("PyDict_GetItemString", [g, self.cstr(name)], ret=I)
+        free, bound = f.label(), f.load("i64", self.data("globals"))
+        f.bri("eq", bound, 0, free)
+        f.br("eq", bound, g, free)
+        self.raise_("PyExc_RuntimeError", "another copy of this module has the kernel")
+        f.place(free)
+        found = []
+        for name in self.consts:
+            v = f.copy(f.call("PyDict_GetItemString", [g, self.cstr(name)], ret=I))
             ok, other = f.label(), f.label()
             f.bri("eq", v, 0, other)
             self.is_constant(v, self.adapter["consts"][name], other)
@@ -437,14 +444,47 @@ class Glue:
             f.place(other)
             self.raise_("PyExc_RuntimeError", f"`{name}` changed since the kernel was verified")
             f.place(ok)
-            f.call("Py_IncRef", [v])
-            slot = self.data("consts")
-            old = f.load("i64", slot, disp=8 * i)
-            f.store("i64", slot, v, disp=8 * i)
-            f.call("Py_DecRef", [old])
-        f.ret(self.none())
+            found.append(v)
+        fail, readable = f.label(), f.label()
+        text = self.docstring(orig, fail)
+        utf8 = f.call("PyUnicode_AsUTF8AndSize", [text, f.li(0)], ret=I)
+        f.bri("ne", utf8, 0, readable)
+        f.call("Py_DecRef", [text])
+        f.place(fail)
+        f.ret(f.li(0))
+        f.place(readable)
+        f.store("i64", self.data("method"), utf8, disp=24)  # ml_doc
+        for name, disp, v in [("original", 0, orig), ("globals", 0, g), ("doc", 0, text)] + [
+                ("consts", 8 * i, v) for i, v in enumerate(found)]:
+            if v is not text:  # that one is ours already
+                f.call("Py_IncRef", [v])
+            slot = self.data(name)
+            old = f.load("i64", slot, disp=disp)
+            f.store("i64", slot, v, disp=disp)
+            f.call("Py_DecRef", [old])  # accepts NULL
+        module = f.call("PyDict_GetItemString", [g, self.cstr("__name__")], ret=I)
+        f.ret(f.call("PyCFunction_NewEx", [self.data("method"), f.li(0), module], ret=I))
         f.place(bad)
         self.raise_("PyExc_TypeError", "bind(original, module_globals): expected a function and a dict")
+
+    def docstring(self, orig, fail):
+        """A new str: the line inspect.signature reads, and the docstring the original has now
+        (`python -OO` leaves it out)."""
+        f = self.f
+        line = f"{self.name}({', '.join(p['name'] for p in self.c['params'])})\n--\n\n"
+        joined = f.label()
+        doc = f.call("PyObject_GetAttrString", [orig, self.cstr("__doc__")], ret=I)
+        f.bri("eq", doc, 0, fail)
+        text = f.copy(f.call("PyUnicode_FromString", [self.cstr(line)], ret=I))
+        f.bri("eq", text, 0, joined)
+        f.br("ne", f.load("i64", doc, disp=8), self.ext_obj("PyUnicode_Type"), joined)
+        both = f.call("PyUnicode_Concat", [text, doc], ret=I)
+        f.call("Py_DecRef", [text])
+        f.mov(text, both)
+        f.place(joined)
+        f.call("Py_DecRef", [doc])
+        f.bri("eq", text, 0, fail)
+        return text
 
     def gen_stats(self):
         f = self.f = self.m.func("bfa_glue_stats", [I, I], ret=I)
@@ -534,7 +574,7 @@ class Glue:
         doc = f"Native BFA kernel for {self.c['function']} (falls back to the original)."
         methods = []
         table = [("call", "bfa_glue_call", METH_FASTCALL | METH_KEYWORDS, doc),
-                 ("bind", "bfa_glue_bind", METH_FASTCALL, "bind(original, module_globals)"),
+                 ("bind", "bfa_glue_bind", METH_FASTCALL, "bind(original, module_globals) -> the native function"),
                  ("stats", "bfa_glue_stats", METH_NOARGS, "(calls, fallbacks)")]
         if self.t.os == "macos":
             table.append(("sysctl", "bfa_glue_sysctl", METH_O, "sysctl(name: bytes) -> bytes | None"))
@@ -543,6 +583,9 @@ class Glue:
                         ("long", 0), ("addr", ("data", m.cstring(d)))]
         methods.append(("space", 32))
         m.table("methods", methods)
+        # The PyMethodDef of the function `bind` makes; its ml_doc comes from the original.
+        m.table("method", [("addr", ("data", m.cstring(self.name))), ("addr", ("func", "bfa_glue_call")),
+                           ("long", METH_FASTCALL | METH_KEYWORDS), ("long", 0), ("quad", 0)])
         # PyModuleDef: PyModuleDef_HEAD_INIT, m_name, m_doc, m_size, m_methods,
         # m_slots, m_traverse, m_clear, m_free
         m.table("moddef", [("quad", IMMORTAL), ("quad", 0), ("quad", 0), ("quad", 0), ("quad", 0),

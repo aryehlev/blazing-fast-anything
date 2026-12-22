@@ -48,7 +48,7 @@ fn ruby_port_is_verified_applied_and_undone() {
 
     let diff = p.expect(&["diff", "--attempt", &attempt], "ready");
     let patch = text(&diff);
-    assert!(patch.contains("bfa_native/kernels.json") && patch.contains("BfaNative.install(__FILE__)"), "{patch}");
+    assert!(patch.contains("bfa_native/kernels.json") && patch.contains("BfaNative.install(__FILE__, "), "{patch}");
     for f in [
         "bfa_native/bfa_native.rb",
         "bfa_native/build.rb",

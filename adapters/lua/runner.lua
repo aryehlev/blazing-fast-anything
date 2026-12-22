@@ -386,12 +386,18 @@ local function current(target)
   return t
 end
 
+-- The runtimes of the project's port: a hook names the project as the path of its file did.
+local function runtimes()
+  local out = {}
+  for _, r in ipairs({"", root .. "/", real_root .. "/"}) do out[#out + 1] = package.loaded["bfa_native:" .. r] end
+  return out
+end
+
 -- The original Lua function behind the current one (the port replaces it with a C closure).
 local function original(fn_id, target)
   local f = current(target)
   if type(f) == "function" and debug.getinfo(f, "S").what ~= "Lua" then
-    local bfa = package.loaded.bfa_native
-    if type(bfa) == "table" and bfa.original then f = bfa.original(fn_id) or f end
+    for _, bfa in ipairs(runtimes()) do f = bfa.original(fn_id) or f end
   end
   return f
 end
@@ -550,11 +556,11 @@ local function native_status()
   local f = io.open(root .. "/bfa_native/init.lua", "r")
   if not f then return {present = false, kernels = {}} end
   f:close()
-  local bfa = package.loaded.bfa_native
-  if type(bfa) == "table" and bfa.status then
-    return {present = true, imported = true, kernels = bfa.status()}
+  local kernels, all = {}, runtimes()
+  for _, bfa in ipairs(all) do
+    for fn, s in pairs(bfa.status()) do kernels[fn] = s end
   end
-  return {present = true, imported = false, kernels = {}}
+  return {present = true, imported = #all > 0, kernels = kernels}
 end
 
 function M.native_status()

@@ -402,26 +402,13 @@ local({
       list(ret = if (is.null(r$error)) J(jval(r$ret)) else NULL, mut = list(), error = r$error, fallback = FALSE)
     }
 
-    # The native wrapper the port installs (port/bfa_native.R), around `orig`:
-    # the glue forces the arguments; NULL from it means "run the original".
-    wrapper <- function(name, orig, call_addr) {
-      e <- new.env(parent = baseenv())
-      assign(name, orig, envir = e)
-      syms <- lapply(names(formals(orig)), as.name)
-      fallback <- as.call(c(list(as.name(name)), syms))
-      miss <- Reduce(function(a, b) call("||", a, b), lapply(syms, function(s) call("missing", s)))
-      native <- call(".Call", call_addr, quote(environment()))
-      body <- bquote({
-        if (.(miss)) return(.(fallback))
-        r <- .(native)
-        if (is.null(r)) .(fallback) else r
-      })
-      w <- function() NULL
-      formals(w) <- formals(orig)
-      body(w) <- body
-      environment(w) <- e
-      w
-    }
+    # Natives run through the port's own wrapper, so that what is measured is what a port runs.
+    lab <- new.env(parent = baseenv())
+    lab$root <- "the lab"
+    # Rscript writes a space in a path as "~+~".
+    here <- gsub("~+~", " ", sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE)[1L]), fixed = TRUE)
+    sys.source(file.path(dirname(here), "port", "bfa_native.R"), envir = lab, keep.source = FALSE)
+    options("bfa.native:the lab" = lab)
 
     natives <- new.env(parent = emptyenv())
     impl_fn <- function(fn, file, impl) {
@@ -434,10 +421,11 @@ local({
       if (!is.null(hit)) return(hit)
       dll <- dyn.load(impl$lib, local = TRUE, now = TRUE)
       sym <- function(n) getNativeSymbolInfo(n, dll)$address
-      ok <- .Call(sym("bfa_glue_bind"), environment(orig))
+      ok <- .Call(sym("bfa_glue_bind"))
       if (!isTRUE(ok)) stop("the glue refused to bind ", fn)
       stats <- sym("bfa_glue_stats")
-      hit <- list(f = wrapper(fn, orig, sym("bfa_glue_call")), stats = function() .Call(stats))
+      assign(key, sym("bfa_glue_call"), envir = lab$calls)
+      hit <- list(f = lab$wrapper(fn, orig, key), stats = function() .Call(stats))
       assign(key, hit, envir = natives)
       hit
     }
@@ -551,7 +539,7 @@ local({
       if (!file.exists(file.path(root, "bfa_native", "bfa_native.R"))) {
         return(list(present = FALSE, kernels = structure(list(), names = character(0))))
       }
-      rt <- getOption("bfa.native")
+      rt <- getOption(paste0("bfa.native:", normalizePath(root)))
       if (!is.environment(rt)) {
         return(list(present = TRUE, imported = FALSE, kernels = structure(list(), names = character(0))))
       }

@@ -222,10 +222,8 @@ class Adapter:
         if key not in self.impls:
             module, _ = self._resolve(function)
             ext = bfa_runtime.load_ext(impl["ext"], impl["lib"])
-            bfa_runtime.bind(ext, self._original(function), module)
-            self.impls[key] = ext
-        ext = self.impls[key]
-        return ext.call, ext
+            self.impls[key] = (bfa_runtime.bind(ext, self._original(function), module), ext)
+        return self.impls[key]
 
     def load_corpus(self, id, contract, cases, **_):
         types = [p["type"] for p in contract["params"]]
@@ -304,9 +302,14 @@ class Adapter:
                 gc.enable()
 
     # -- workload: profiling & input capture
-    def _run_workload(self, script=None, module=None, args=None):
-        saved_argv = sys.argv
+    def _run_workload(self, script=None, module=None, args=None, before=None):
+        """`before` is called once the workload's import path is in place."""
+        saved = sys.argv, list(sys.path)
         try:
+            if script:
+                sys.path.insert(0, os.path.dirname(os.path.join(self.root, script)))
+            if before:
+                before()
             with contextlib.redirect_stdout(io.StringIO()):
                 if module:
                     sys.argv = [module] + list(args or [])
@@ -314,13 +317,12 @@ class Adapter:
                 else:
                     path = os.path.join(self.root, script)
                     sys.argv = [path] + list(args or [])
-                    sys.path.insert(0, os.path.dirname(path))
                     runpy.run_path(path, run_name="__main__")
         except SystemExit as e:
             if e.code not in (None, 0):
                 raise RuntimeError(f"workload exited with status {e.code}")
         finally:
-            sys.argv = saved_argv
+            sys.argv, sys.path[:] = saved
 
     def _entry_file(self, script, module):
         if script:
@@ -354,7 +356,7 @@ class Adapter:
             mod = bfa_analysis.module_name_for(filename, self.root)
             base = os.path.basename(filename)
             portable = (os.path.abspath(filename) != entry and not base.startswith("test_")
-                        and not base.endswith("_test.py") and name != "<module>" and not name.startswith("<"))
+                        and not base.endswith("_test.py") and not name.startswith("<") and name != "_bfa_native")
             callers_out = sorted({f"{bfa_analysis.module_name_for(cf, self.root)}.{cn}"
                                   for (cf, _cl, cn) in callers if cf.startswith(self.root + os.sep)})
             funcs.append({"function": f"{mod}.{name}", "file": rel, "name": name, "line": line, "calls": nc,
@@ -380,10 +382,8 @@ class Adapter:
             return bfa_replay.size_of(v, max_elems + 1) if general else \
                 (len(v) if isinstance(v, (list, bytes, bytearray)) else 1)
 
-        for f in functions:
-            owner, attr, orig = self._lookup(f)
-
-            def wrapper(*a, __f=f, __orig=orig, **kw):
+        def record(f, owner, attr, orig):
+            def wrapper(*a, **kw):
                 ok = not kw and sum(size(x) for x in a) <= max_elems
                 e = None
                 if ok:
@@ -394,26 +394,45 @@ class Adapter:
                     if e is not None and general and not bfa_replay.replayable(e):
                         e = None
                 if e is None:
-                    skipped[__f] += 1
+                    skipped[f] += 1
                 else:
-                    seen[__f] += 1
-                    if len(distinct[__f]) < 100000:
-                        distinct[__f].add(hashlib.sha1(json.dumps(e, sort_keys=True).encode()).digest())
-                    if len(samples[__f]) < limit:
-                        samples[__f].append(e)
+                    seen[f] += 1
+                    if len(distinct[f]) < 100000:
+                        distinct[f].add(hashlib.sha1(json.dumps(e, sort_keys=True).encode()).digest())
+                    if len(samples[f]) < limit:
+                        samples[f].append(e)
                     else:
-                        j = rng.randrange(seen[__f])
+                        j = rng.randrange(seen[f])
                         if j < limit:
-                            samples[__f][j] = e
-                return __orig(*a, **kw)
+                            samples[f][j] = e
+                return orig(*a, **kw)
 
             functools.update_wrapper(wrapper, orig)
             setattr(owner, attr, wrapper)
             restore.append((owner, attr, orig))
+
+        def record_all():
+            failed = None
+            for f in functions:
+                try:
+                    name, qualname = self._split(f)
+                    module = importlib.import_module(name)
+                    record(f, *self._member(module, qualname))
+                except Exception as e:  # noqa: BLE001 - another workload's, perhaps
+                    failed = e
+                    continue
+                # A script imports what is next to it by another name: that is another copy of the module.
+                here = bfa_analysis.module_name_for(module.__file__, self.root)
+                if here != name:
+                    with contextlib.suppress(Exception):
+                        record(f, *self._member(importlib.import_module(here), qualname))
+            if failed and not restore:
+                raise failed
+
         try:
-            self._run_workload(script, module, args)
+            self._run_workload(script, module, args, record_all)
         finally:
-            for owner, attr, orig in restore:
+            for owner, attr, orig in reversed(restore):
                 setattr(owner, attr, orig)
         return {"samples": samples, "calls": seen, "skipped": skipped,
                 "distinct": {f: len(d) for f, d in distinct.items()}}
@@ -423,11 +442,14 @@ class Adapter:
         """(owner, attribute, current value) for module.qualname, where the
         qualname may be Class.method."""
         module_name, qualname = self._split(function)
-        owner = importlib.import_module(module_name)
-        parts = qualname.split(".")
-        for p in parts[:-1]:
-            owner = getattr(owner, p)
-        return owner, parts[-1], getattr(owner, parts[-1])
+        return self._member(importlib.import_module(module_name), qualname)
+
+    @staticmethod
+    def _member(owner, qualname):
+        *classes, name = qualname.split(".")
+        for c in classes:
+            owner = getattr(owner, c)
+        return owner, name, getattr(owner, name)
 
     def _split(self, function):
         """Longest importable module prefix of a dotted function id."""
@@ -495,15 +517,9 @@ class Adapter:
         return {"outcomes": out, "native": self.native_status().get("kernels", {}).get(function)}
 
     def native_status(self, **_):
-        mod = sys.modules.get("bfa_native")
-        if mod is None:
-            try:
-                if importlib.util.find_spec("bfa_native") is None:
-                    return {"present": False, "kernels": {}}
-            except (ImportError, ValueError):
-                return {"present": False, "kernels": {}}
-            return {"present": True, "imported": False, "kernels": {}}
-        return {"present": True, "imported": True, "kernels": mod.status()}
+        mod = sys.modules.get("bfa:" + self.root.replace(".", ":") + ".bfa_native")
+        return {"present": os.path.exists(os.path.join(self.root, "bfa_native", "kernels.json")),
+                "imported": mod is not None, "kernels": mod.status() if mod else {}}
 
     def plant(self, function, count=3, seed=0, **_):
         src = self.function_source(function)["source"]
@@ -530,16 +546,28 @@ class Adapter:
         return {"files": out, "hook": PORT_HOOK}
 
 
-PORT_HOOK = (
-    "# --- bfa:native (generated by BlazinglyFastAnything; delete this block to stop using native kernels) ---\n"
-    "try:\n"
-    "    import bfa_native as _bfa_native\n"
-    "except ImportError:\n"
-    "    _bfa_native = None\n"
-    "if _bfa_native is not None:\n"
-    "    _bfa_native.install(__file__, globals())\n"
-    "# --- end bfa:native ---\n"
-)
+# The runtime is imported from this project's bfa_native/, wherever Python imports the module from, and as a
+# submodule of a package named after the project (one word: a dot would name another package): a program may
+# use several ported projects.
+PORT_HOOK = '''\
+# --- bfa:native (generated by BlazinglyFastAnything; delete this block to stop using native kernels) ---
+def _bfa_native():
+    import importlib
+    import os
+    import sys
+    try:
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "{up}"))
+        port = type(sys)("bfa:" + root.replace(".", ":"))
+        port.__path__ = [root]
+        sys.modules.setdefault(port.__name__, port)
+        importlib.import_module(port.__name__ + ".bfa_native").install(__file__, globals())
+    except Exception:
+        pass  # the functions stay Python
+
+
+_bfa_native()
+# --- end bfa:native ---
+'''
 
 
 def serve():

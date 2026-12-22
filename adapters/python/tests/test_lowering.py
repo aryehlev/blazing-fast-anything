@@ -24,8 +24,10 @@ Needs a C compiler driver (cc/clang) only as assembler and linker.
 
 import ctypes
 import importlib
+import inspect
 import math
 import os
+import pickle
 import random
 import shutil
 import struct
@@ -81,8 +83,8 @@ def _runtime():
     if "bfa_port_runtime" not in sys.modules:
         spec = importlib.util.spec_from_file_location("bfa_port_runtime", os.path.join(HERE, "..", "port", "__init__.py"))
         mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod  # as an import does it
         spec.loader.exec_module(mod)
-        sys.modules["bfa_port_runtime"] = mod
     return sys.modules["bfa_port_runtime"]
 
 
@@ -596,6 +598,28 @@ def glue_guards():
             raise AssertionError("bind accepted a list as globals")
         except TypeError:
             pass
+        # What `bind` returns is the original to whoever asks: name, module, parameters, docstring.
+        fn = samples.sum_squares
+        counts = sys.getrefcount(fn), sys.getrefcount(samples.__dict__)
+        for doc in (None, "", "Squares, \u2014 summed.\n\n>>> 1\n", *["again"] * 100):
+            fn.__doc__ = doc
+            f = ext.bind(fn, samples.__dict__)
+            expect(f([1, 2, 3]) == 14 and f.__doc__ == (doc or None), f"docstring {doc!r}: {f.__doc__!r}")
+        fn.__doc__ = "\ud800"
+        try:
+            ext.bind(fn, samples.__dict__)
+            raise AssertionError("bind accepted a docstring that is not text")
+        except UnicodeEncodeError:
+            pass
+        fn.__doc__ = None
+        expect((sys.getrefcount(fn), sys.getrefcount(samples.__dict__)) == counts, "bind leaks references")
+        expect((f.__name__, f.__qualname__, f.__module__) == ("sum_squares", "sum_squares", "samples"), "its names")
+        expect(f.__doc__ == "again" and list(inspect.signature(f).parameters) == ["xs"], "its signature")
+        samples.sum_squares = f
+        try:
+            expect(pickle.loads(pickle.dumps(f)) is f, "pickled by its name")
+        finally:
+            samples.sum_squares = fn
         # A module constant that changes: the reference runs with the new value.
         ext = built("int_ops", tmp)
         before = ext.stats()

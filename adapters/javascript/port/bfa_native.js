@@ -163,6 +163,14 @@ function wrapNative(native, orig, nparams, lengths, names) {
   }
   Object.defineProperty(w, 'name', { value: orig.name });
   Object.defineProperty(w, 'length', { value: orig.length });
+  // What else a program sees of a function: its text (to run it in a worker, say), and what was attached to it.
+  w.prototype = orig.prototype;
+  Object.defineProperty(w, 'toString', { value: () => Function.prototype.toString.call(orig), writable: true });
+  for (const key of Reflect.ownKeys(orig)) {
+    if (['length', 'name', 'prototype', 'arguments', 'caller', 'toString'].includes(key)) continue;
+    const { enumerable } = Object.getOwnPropertyDescriptor(orig, key);
+    Object.defineProperty(w, key, { enumerable, get: () => orig[key], set: (v) => { orig[key] = v; } });
+  }
   return w;
 }
 

@@ -3,8 +3,7 @@
 The glue is a shared-object fragment written directly in assembly (through
 bfa_asm): no C source and no R headers. It calls only functions of R's C
 API (TYPEOF, ATTRIB, XLENGTH, DATAPTR_OR_NULL, Rf_eval, Rf_findFun,
-Rf_findVar, Rf_install, Rf_Scalar*, Rf_allocVector, REAL, R_PreserveObject)
-and reads R_NilValue, R_BaseEnv and R_UnboundValue; it never reads an R
+Rf_findVar, Rf_install, Rf_Scalar*, Rf_allocVector, REAL) and reads R_NilValue, R_BaseEnv and R_UnboundValue; it never reads an R
 object's memory layout, so it does not depend on how a given R version lays
 out its objects. Data is read through the pointer DATAPTR_OR_NULL returns
 (NULL for an ALTREP vector without one, such as a compact `1:n`: the
@@ -12,14 +11,14 @@ original runs).
 
 Entry points, all `.Call` routines found with getNativeSymbolInfo:
 
-    bfa_glue_bind(fenv) -> TRUE
-        remembers the environment of the original closure (where the
-        function's names are looked up) and the base functions those names
-        must keep resolving to.
-    bfa_glue_call(env) -> value, or NULL
+    bfa_glue_bind() -> TRUE
+        remembers the base functions the original's names must resolve to.
+    bfa_glue_call(env, fenv) -> value, or NULL
         `env` is the frame of the R wrapper (bfa_native.R), whose formals are
-        the original's. NULL means "run the original": the wrapper then calls
-        it with the same (lazily forced) arguments.
+        the original's, and `fenv` the original's environment, where its names
+        are looked up (a file may be loaded into several). NULL means "run the
+        original": the wrapper then calls it with the same (lazily forced)
+        arguments.
     bfa_glue_stats() -> c(calls, fallbacks)
 
 bfa_glue_call:
@@ -86,7 +85,7 @@ class Glue:
             "Calls only R's C API (no object layouts): .Call entry points bfa_glue_bind,\n"
             "bfa_glue_call (NULL: run the original R function) and bfa_glue_stats."))
         m = self.m
-        for name in ("calls", "fallbacks", "fenv"):
+        for name in ("calls", "fallbacks"):
             m.zeros(name, 8)
         self.names = self.deps + [p["name"] for p in self.params] + [n for n, _, _ in self.consts]
         m.zeros("syms", 8 * max(1, len(self.names)))
@@ -125,12 +124,11 @@ class Glue:
     # -- bfa_glue_call
     def gen_call(self):
         c = self.c
-        f = self.f = self.m.func("bfa_glue_call", [I], ret=I, exported=True)
-        env, = f.params
-        env = f.copy(env)
+        f = self.f = self.m.func("bfa_glue_call", [I, I], ret=I, exported=True)
+        env, fenv = f.params
+        env, fenv = f.copy(env), f.copy(fenv)
         fb = f.label()
-        fenv = f.copy(self.get("fenv"))
-        f.bri("eq", fenv, 0, fb)
+        f.bri("eq", self.get("syms"), 0, fb)  # not bound
         self.bump("calls")
         # 1. what the kernel compiled in
         for j, name in enumerate(self.deps):
@@ -252,16 +250,12 @@ class Glue:
 
     # -- bfa_glue_bind
     def gen_bind(self):
-        f = self.f = self.m.func("bfa_glue_bind", [I], ret=I, exported=True)
-        fenv, = f.params
-        fenv = f.copy(fenv)
-        self.api("R_PreserveObject", fenv, ret=None)
+        f = self.f = self.m.func("bfa_glue_bind", [], ret=I, exported=True)
         for j, name in enumerate(self.names):
             self.put("syms", self.api("Rf_install", self.cstr(name)), 8 * j)
         base = f.copy(self.rglobal("R_BaseEnv"))
         for j, name in enumerate(self.deps):
             self.put("base", self.api("Rf_findFun", self.sym(name), base), 8 * j)
-        self.put("fenv", fenv)
         f.ret(self.api("Rf_ScalarLogical", 1))
 
     # -- bfa_glue_stats
