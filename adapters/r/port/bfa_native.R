@@ -23,6 +23,10 @@
 # reads _build/kernels.R (written by build.R, used only while kernels.json is
 # what it was built from) and parses no JSON. CPU extensions come from
 # /proc/cpuinfo on Linux and from `sysctl` on macOS.
+#
+# All of this is part of the program's start, so R's just-in-time compiler is
+# off while kernels are installed: it is written in R, and takes longer to
+# compile these functions than they take to run.
 
 DARWIN_X86 <- c(pni = "SSE3", ssse3 = "SSSE3", sse4_1 = "SSE4.1", sse4_2 = "SSE4.2", popcnt = "POPCNT",
                 cx16 = "CX16", lahf_lm = "LAHF", movbe = "MOVBE", avx = "AVX1.0", avx2 = "AVX2", fma = "FMA",
@@ -96,12 +100,12 @@ lacking <- function(target) {
 manifest <- function() {
   if (!is.null(built)) return(built)
   dir <- file.path(root, "bfa_native")
-  path <- file.path(dir, "_build", "kernels.R")
-  if (!file.exists(path)) return(list())
-  b <- tryCatch(dget(path), error = function(e) NULL)
-  json <- unname(tools::md5sum(file.path(dir, "kernels.json")))
-  if (!is.list(b) || !identical(b$source, json)) return(list())  # rebuild: Rscript bfa_native/build.R
-  built <<- b$kernels
+  bytes <- function(path) tryCatch(suppressWarnings(readBin(path, "raw", file.size(path))), error = function(e) NULL)
+  json <- bytes(file.path(dir, "kernels.json"))
+  if (!length(json) || !identical(json, bytes(file.path(dir, "_build", "kernels.json")))) return(list())  # not built, or changed since
+  b <- tryCatch(dget(file.path(dir, "_build", "kernels.R")), error = function(e) NULL)
+  if (!is.list(b)) return(list())
+  built <<- b
   built
 }
 
@@ -220,19 +224,26 @@ install_one <- function(k, env) {
   invisible()
 }
 
-# The address for a wrapper that another process made, or NULL.
-load_again <- function(token) {
-  for (k in manifest()) if (identical(token_of(k), token)) return(load_one(k))
-  NULL
+# The value of `expr`, computed with the just-in-time compiler off (see the top of this file).
+interpreted <- function(expr) {
+  jit <- compiler::enableJIT(0L)
+  on.exit(compiler::enableJIT(jit))
+  expr
 }
+
+# The address for a wrapper that another process made, or NULL.
+load_again <- function(token) interpreted({
+  k <- Filter(function(k) identical(token_of(k), token), manifest())
+  if (length(k)) load_one(k[[1L]])
+})
 
 # Called by the hook at the end of each ported file, with the environment
 # the file is evaluated in.
 install <- function(file, env) {
   if (identical(Sys.getenv("BFA_DISABLE"), "1") || .Platform$OS.type != "unix") return(invisible())
-  for (k in manifest()) {
+  interpreted(for (k in manifest()) {
     if (identical(k$file, file)) tryCatch(install_one(k, env), error = function(e) NULL)
-  }
+  })
   invisible()
 }
 

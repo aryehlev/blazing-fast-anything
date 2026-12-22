@@ -242,6 +242,7 @@ JAVA_STATUS = '''var runtime = Class.forName("demo.Kernels$BfaKernels").getDecla
         System.out.println("BFA " + (found == null ? "{}" : found.getMethod("status").invoke(null)));'''
 
 
+# The runtimes of Java and C# have a few things of their own, because the platform's take tens of milliseconds to load.
 JAVA_SHA = """package bfa_native;
 import java.math.BigInteger;
 import java.security.MessageDigest;
@@ -258,6 +259,55 @@ class Sha {
     }
 }
 """
+CSHARP_OWN = r'''using System.Reflection;
+using System.Reflection.Emit;
+using System.Security.Cryptography;
+using System.Text.Json;
+using BfaNative;
+
+for (int n = 0; n < 300; n++)
+{
+    var data = new byte[n];
+    new Random(n).NextBytes(data);
+    Same(Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant(), Runtime.Sha256(data), $"SHA-256 of {n} bytes");
+}
+var known = new Dictionary<int, char>();
+foreach (var f in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
+{
+    var op = (OpCode)f.GetValue(null);
+    known[op.Size == 2 ? 256 + (op.Value & 0xff) : op.Value] = op.OperandType switch
+    {
+        OperandType.InlineNone => '0',
+        OperandType.ShortInlineBrTarget or OperandType.ShortInlineI or OperandType.ShortInlineVar => '1',
+        OperandType.InlineVar => '2',
+        OperandType.InlineI8 or OperandType.InlineR => '8',
+        OperandType.InlineSwitch => 'w',
+        OperandType.InlineField or OperandType.InlineMethod or OperandType.InlineTok or OperandType.InlineType => 'm',
+        OperandType.InlineString => 's',
+        OperandType.InlineSig => 'g',
+        _ => '4',
+    };
+}
+for (int op = 0; op < 512; op++)
+{
+    Same(known.GetValueOrDefault(op, '?'), op < Runtime.Operands.Length ? Runtime.Operands[op] : '?', $"what follows opcode {op}");
+}
+var text = @"{""a"": [1, -2.5e+3, true, null, ""é \""\\\/\b\f\n\r\t\u00e9\ud83d\ude00 ,:]}""], ""b"" : {""c"":[],""d"":{}, ""e"":""""}}";
+var got = (Dictionary<string, object>)new Runtime.Json(text).Value();
+var want = JsonDocument.Parse(text).RootElement;
+var a = (List<object>)got["a"];
+var b = (Dictionary<string, object>)got["b"];
+Same(5, a.Count, "a list");
+Same(null, a[0] ?? a[1] ?? a[2] ?? a[3], "what is no string");
+Same(want.GetProperty("a")[4].GetString(), a[4], "a string");
+Same(3, b.Count, "an object");
+Same(0, ((List<object>)b["c"]).Count + ((Dictionary<string, object>)b["d"]).Count + ((string)b["e"]).Length, "empty values");
+
+static void Same(object want, object got, string what)
+{
+    if (!Equals(want, got)) throw new Exception($"BfaNative.cs: {what}: {got}, not {want}");
+}
+'''
 QUIET = {"DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1", "MSBUILDDISABLENODEREUSE": "1"}
 # lang: (what it needs, how the project runs, what prints the state of its kernels[, code outside of main])
 RECIPES = {
@@ -495,10 +545,16 @@ class Pack:
                 said, states = self.program(what, of, {"lib": ""})
                 self.check(said == of["want"], f"{what}: {said}, but should be {of['want']}")
                 self.check([s[2] for _, s in states] == ["native"], f"{what}: the kernel does not run: {states}")
-        if self.lang == "java":     # which has a SHA-256 of its own: MessageDigest takes 40 ms to set up
-            write(os.path.join(self.work, "sha", "Sha.java"), JAVA_SHA)
-            shutil.copy(os.path.join(self.ported, "bfa_native", "BfaNative.java"), os.path.join(self.work, "sha"))
-            run(["sh", "-ec", "javac -d . *.java && java -cp . bfa_native.Sha"], os.path.join(self.work, "sha"), "SHA-256")
+        own = os.path.join(self.work, "own")
+        if self.lang == "java":
+            write(os.path.join(own, "Sha.java"), JAVA_SHA)
+            shutil.copy(os.path.join(self.ported, "bfa_native", "BfaNative.java"), own)
+            run(["sh", "-ec", "javac -d . *.java && java -cp . bfa_native.Sha"], own, "SHA-256")
+        if self.lang == "csharp":
+            write(os.path.join(own, "Own.cs"), CSHARP_OWN)
+            write(os.path.join(own, "own.csproj"), self.case["files"]["packs.csproj"])
+            shutil.copy(os.path.join(self.ported, "bfa_native", "BfaNative.cs"), own)
+            run(RECIPES["csharp"][1], own, "what the runtime has of its own")
 
     def program(self, what, of, libraries):
         """What the program `of["app"]` prints, beside the folders `libraries` ({name: K}) with `of["library"]`, ported."""

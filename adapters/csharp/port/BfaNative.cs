@@ -32,6 +32,10 @@
 // FALLBACK (an argument outside the declared domain, a null array, an
 // overflow C# would wrap or throw on, ...). Nothing here throws.
 //
+// All of this is part of the program's start, so it reads kernels.json and
+// hashes IL with a few lines of its own: .NET's JSON and SHA-256 take longer
+// to load than everything else here together.
+//
 // The project's SDK-style .csproj compiles this file by default (every .cs
 // file under the project directory). bfa_native/ is where the application says
 // ("BfaNative.Directory" in its runtimeconfig.json; in its .csproj:
@@ -47,14 +51,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
-using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
-#if NETCOREAPP3_0_OR_GREATER
-using System.Text.Json;
-#endif
 
 namespace BfaNative
 {
@@ -75,35 +74,8 @@ namespace BfaNative
         static Dictionary<string, Kernel> kernels;
         static string dir, manifestError;
         static readonly HashSet<Assembly> resolving = new HashSet<Assembly>();
+        static readonly Dictionary<Assembly, bool[]> traits = new Dictionary<Assembly, bool[]>();
         static string[] features;
-
-        // [cpuinfo name, macOS name]: x86-64 names are words of
-        // machdep.cpu.{features,leaf7_features,extfeatures}; AArch64 names are
-        // hw.optional.<name> keys set to 1.
-        static readonly string[,] DarwinX86 =
-        {
-            { "pni", "SSE3" }, { "ssse3", "SSSE3" }, { "sse4_1", "SSE4.1" }, { "sse4_2", "SSE4.2" },
-            { "popcnt", "POPCNT" }, { "cx16", "CX16" }, { "lahf_lm", "LAHF" }, { "movbe", "MOVBE" },
-            { "avx", "AVX1.0" }, { "avx2", "AVX2" }, { "fma", "FMA" }, { "f16c", "F16C" }, { "bmi1", "BMI1" },
-            { "bmi2", "BMI2" }, { "abm", "LZCNT" }, { "avx512f", "AVX512F" }, { "avx512dq", "AVX512DQ" },
-            { "avx512bw", "AVX512BW" }, { "avx512vl", "AVX512VL" }, { "avx512cd", "AVX512CD" },
-            { "avx512ifma", "AVX512IFMA" }, { "avx512vbmi", "AVX512VBMI" }, { "aes", "AES" },
-            { "pclmulqdq", "PCLMULQDQ" }, { "sha_ni", "SHA" }, { "adx", "ADX" }, { "rdrand", "RDRAND" },
-            { "rdseed", "RDSEED" }, { "3dnowprefetch", "PREFETCHW" },
-        };
-
-        static readonly string[,] DarwinArm =
-        {
-            { "asimddp", "arm.FEAT_DotProd" }, { "asimdhp", "arm.FEAT_FP16" }, { "fphp", "arm.FEAT_FP16" },
-            { "i8mm", "arm.FEAT_I8MM" }, { "bf16", "arm.FEAT_BF16" }, { "asimdrdm", "arm.FEAT_RDM" },
-            { "crc32", "armv8_crc32" }, { "crc32", "arm.FEAT_CRC32" }, { "atomics", "arm.FEAT_LSE" },
-            { "atomics", "armv8_1_atomics" }, { "aes", "arm.FEAT_AES" }, { "pmull", "arm.FEAT_PMULL" },
-            { "sha1", "arm.FEAT_SHA1" }, { "sha2", "arm.FEAT_SHA256" }, { "lrcpc", "arm.FEAT_LRCPC" },
-            { "sha3", "arm.FEAT_SHA3" }, { "sha3", "armv8_2_sha3" }, { "sha512", "arm.FEAT_SHA512" },
-            { "sha512", "armv8_2_sha512" }, { "jscvt", "arm.FEAT_JSCVT" }, { "fcma", "arm.FEAT_FCMA" },
-            { "fcma", "armv8_3_compnum" }, { "frint", "arm.FEAT_FRINTTS" }, { "sve", "arm.FEAT_SVE" },
-            { "sve2", "arm.FEAT_SVE2" },
-        };
 
         /// Whether the kernel of `function` runs (its P/Invoke in `holder` may be
         /// called); false: the C# code runs.
@@ -167,15 +139,12 @@ namespace BfaNative
 
         static bool BindLocked(string function, Type holder)
         {
+            if (Disabled())
+                return false;
             Load();
             Kernel k;
             if (kernels == null || !kernels.TryGetValue(function, out k))
                 return false;
-            if (Disabled())
-            {
-                k.State = "disabled (BFA_DISABLE=1)";
-                return false;
-            }
 #if NETCOREAPP3_0_OR_GREATER
             string arch, os;
             Machine(out arch, out os);
@@ -185,16 +154,15 @@ namespace BfaNative
                 k.Missing = new[] { k.Arch + "/" + k.Os + " (this is " + arch + "/" + os + ")" };
                 return false;
             }
-            var have = new HashSet<string>(Features());
-            var lack = new List<string>();
-            foreach (var f in k.Features)
-                if (!have.Contains(f))
-                    lack.Add(f);
-            if (lack.Count > 0)
+            if (k.Features.Length > 0)
             {
-                k.State = "unsupported-cpu";
-                k.Missing = lack.ToArray();
-                return false;
+                k.Missing = Array.FindAll(k.Features, f => Array.IndexOf(Features(), f) < 0);
+                if (k.Missing.Length > 0)
+                {
+                    k.State = "unsupported-cpu";
+                    return false;
+                }
+                k.Missing = null;
             }
             var lib = Path.Combine(dir, "_build", k.Ext + (os == "macos" ? ".dylib" : ".so"));
             if (!File.Exists(lib))
@@ -208,7 +176,21 @@ namespace BfaNative
                 return false;
             }
             var asm = holder.Assembly;
-            if (Editable(asm))
+            bool[] of;
+            if (!traits.TryGetValue(asm, out of))
+            {
+                of = new bool[2];
+                foreach (var a in asm.GetCustomAttributes(false))
+                {
+                    var d = a as DebuggableAttribute;
+                    of[0] |= d != null && (d.DebuggingFlags & DebuggableAttribute.DebuggingModes.EnableEditAndContinue) != 0;
+                    of[1] |= a.GetType().FullName == "System.Runtime.CompilerServices.DisableRuntimeMarshallingAttribute";
+                }
+                traits[asm] = of;
+            }
+            // Hot reload and edit and continue replace the code of running methods; a kernel once bound would stay.
+            if (of[0] && (Debugger.IsAttached || string.Equals(Environment.GetEnvironmentVariable("DOTNET_MODIFIABLE_ASSEMBLIES"),
+                    "debug", StringComparison.OrdinalIgnoreCase)))
             {
                 k.State = "code can change while it runs (hot reload or a debugger): runs as C#";
                 return false;
@@ -218,13 +200,10 @@ namespace BfaNative
                 k.State = "edited since its kernel was verified (or compiled to other IL): runs as C#";
                 return false;
             }
-            foreach (var a in asm.GetCustomAttributes(false))
+            if (of[1])
             {
-                if (a.GetType().FullName == "System.Runtime.CompilerServices.DisableRuntimeMarshallingAttribute")
-                {
-                    k.State = "runtime marshalling is disabled in this assembly";
-                    return false;
-                }
+                k.State = "runtime marshalling is disabled in this assembly";
+                return false;
             }
             IntPtr h;
             if (k.Lib == IntPtr.Zero)
@@ -293,15 +272,6 @@ namespace BfaNative
                 && File.ReadAllText(built + ".stamp") == File.ReadAllText(kernel) + File.ReadAllText(glue);
         }
 
-        /// Hot reload and edit and continue replace the code of running methods; a kernel once bound would stay.
-        static bool Editable(Assembly asm)
-        {
-            var d = asm.GetCustomAttribute<DebuggableAttribute>();
-            return d != null && (d.DebuggingFlags & DebuggableAttribute.DebuggingModes.EnableEditAndContinue) != 0
-                && (Debugger.IsAttached || string.Equals(Environment.GetEnvironmentVariable("DOTNET_MODIFIABLE_ASSEMBLIES"),
-                    "debug", StringComparison.OrdinalIgnoreCase));
-        }
-
         /// Whether every method that calls the kernel (the ported one, and any copy of it)
         /// has the code the library was verified for.
 #if NET5_0_OR_GREATER
@@ -333,38 +303,34 @@ namespace BfaNative
 
         const string NoIl = "a method whose code is not found, or not as it was, runs that code instead of its kernel";
 
-        static OpCode[] opcodes;
+        /// What follows each opcode: nothing (0), so many bytes (1, 2, 4, 8), the targets of a switch (w), or
+        /// the token of a member (m), a string (s) or a signature (g). The byte FE begins those from 256 on.
+        internal const string Operands =
+            "000000000000001111110000000000014848?00mmg011111111111114444444444444w00000000000000000000000000"
+            + "000000000000000mmmsmmm0??m0mmmmmmm0000000000mm0m0000000000000000000mmm?????????????00000000?????"
+            + "??m0??m?????????m0000000000004100???????????????????????00000000000000mm?2222220?0100mm00?0?m00";
+
+        const int Ldsfld = 0x7E;
 
         /// The instruction at `at`: its opcode, where its operand starts, and where the next one is.
-        static int Next(byte[] il, int at, out OpCode op, out int arg)
+        static int Next(byte[] il, int at, out int op, out int arg)
         {
-            if (opcodes == null)
+            op = il[at] == 0xFE ? 256 + il[at + 1] : il[at];
+            arg = at + (op < 256 ? 1 : 2);
+            switch (Operands[op])
             {
-                var table = new OpCode[512];
-                foreach (var f in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
-                {
-                    var o = (OpCode)f.GetValue(null);
-                    table[(o.Value & 0xff) + (o.Size == 2 ? 256 : 0)] = o;
-                }
-                opcodes = table;
-            }
-            op = il[at] == 0xFE ? opcodes[256 + il[at + 1]] : opcodes[il[at]];
-            arg = at + op.Size;
-            switch (op.OperandType)
-            {
-                case OperandType.InlineNone:
+                case '0':
                     return arg;
-                case OperandType.ShortInlineBrTarget:
-                case OperandType.ShortInlineI:
-                case OperandType.ShortInlineVar:
+                case '1':
                     return arg + 1;
-                case OperandType.InlineVar:
+                case '2':
                     return arg + 2;
-                case OperandType.InlineI8:
-                case OperandType.InlineR:
+                case '8':
                     return arg + 8;
-                case OperandType.InlineSwitch:
+                case 'w':
                     return arg + 4 + 4 * BitConverter.ToInt32(il, arg);
+                case '?':
+                    throw new BadImageFormatException();
                 default:
                     return arg + 4;
             }
@@ -372,11 +338,11 @@ namespace BfaNative
 
         static bool Reads(byte[] il, int field)
         {
-            OpCode op;
+            int op;
             for (int at = 0, arg; at < il.Length;)
             {
                 at = Next(il, at, out op, out arg);
-                if (op == OpCodes.Ldsfld && BitConverter.ToInt32(il, arg) == field)
+                if (op == Ldsfld && BitConverter.ToInt32(il, arg) == field)
                     return true;
             }
             return false;
@@ -399,25 +365,22 @@ namespace BfaNative
                     .Append(h.HandlerOffset).Append(' ').Append(h.HandlerLength).Append(' ')
                     .Append(h.Flags == ExceptionHandlingClauseOptions.Clause ? h.CatchType.ToString()
                         : h.Flags == ExceptionHandlingClauseOptions.Filter ? h.FilterOffset.ToString() : "");
-            OpCode op;
+            int op;
             for (int at = 0, arg, end; at < il.Length; at = end)
             {
                 end = Next(il, at, out op, out arg);
-                sb.Append('\n').Append(op.Name).Append(' ');
-                switch (op.OperandType)
+                sb.Append('\n').Append(op).Append(' ');
+                switch (Operands[op])
                 {
-                    case OperandType.InlineNone:
+                    case '0':
                         break;
-                    case OperandType.InlineField:
-                    case OperandType.InlineMethod:
-                    case OperandType.InlineTok:
-                    case OperandType.InlineType:
+                    case 'm':
                         sb.Append(Name(m.Module.ResolveMember(BitConverter.ToInt32(il, arg))));
                         break;
-                    case OperandType.InlineString:
+                    case 's':
                         sb.Append(m.Module.ResolveString(BitConverter.ToInt32(il, arg)));
                         break;
-                    case OperandType.InlineSig:
+                    case 'g':
                         sb.Append(BitConverter.ToString(m.Module.ResolveSignature(BitConverter.ToInt32(il, arg))));
                         break;
                     default:
@@ -425,9 +388,66 @@ namespace BfaNative
                         break;
                 }
             }
-            using (var h = SHA256.Create())
-                return BitConverter.ToString(h.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString())), 0, 16).Replace("-", "").ToLowerInvariant();
+            return Sha256(Encoding.UTF8.GetBytes(sb.ToString())).Substring(0, 32);
         }
+
+        /// The SHA-256 of `data` in hexadecimal digits.
+        internal static string Sha256(byte[] data)
+        {
+            unchecked
+            {
+                uint[] h = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+                var m = new byte[(data.Length + 72) / 64 * 64];
+                data.CopyTo(m, 0);
+                m[data.Length] = 0x80;
+                for (int i = 0; i < 8; i++)
+                    m[m.Length - 1 - i] = (byte)(data.Length * 8L >> 8 * i);
+                uint[] w = new uint[64], s = new uint[8];
+                for (int at = 0; at < m.Length; at += 64)
+                {
+                    h.CopyTo(s, 0);
+                    for (int i = 0; i < 64; i++)
+                    {
+                        if (i < 16)
+                        {
+                            int b = at + 4 * i;
+                            w[i] = (uint)(m[b] << 24 | m[b + 1] << 16 | m[b + 2] << 8 | m[b + 3]);
+                        }
+                        else
+                        {
+                            uint x = w[i - 15], y = w[i - 2];
+                            w[i] = w[i - 16] + w[i - 7] + (Turn(x, 7) ^ Turn(x, 18) ^ x >> 3) + (Turn(y, 17) ^ Turn(y, 19) ^ y >> 10);
+                        }
+                        uint a = s[0], e = s[4];
+                        uint t = s[7] + (Turn(e, 6) ^ Turn(e, 11) ^ Turn(e, 25)) + (e & s[5] ^ ~e & s[6]) + Round[i] + w[i];
+                        for (int j = 7; j > 0; j--)
+                            s[j] = s[j - 1];
+                        s[4] += t;
+                        s[0] = t + (Turn(a, 2) ^ Turn(a, 13) ^ Turn(a, 22)) + (a & s[2] ^ a & s[3] ^ s[2] & s[3]);
+                    }
+                    for (int i = 0; i < 8; i++)
+                        h[i] += s[i];
+                }
+                var sb = new StringBuilder();
+                foreach (var x in h)
+                    sb.Append(x.ToString("x8"));
+                return sb.ToString();
+            }
+        }
+
+        static uint Turn(uint x, int by) => x >> by | x << 32 - by;
+
+        static readonly uint[] Round =
+        {
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        };
 
         static string Name(MemberInfo m)
         {
@@ -461,29 +481,88 @@ namespace BfaNative
                 return;
             }
             var found = new Dictionary<string, Kernel>();
-            using (var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "kernels.json"))))
+            var manifest = (Dictionary<string, object>)new Json(File.ReadAllText(Path.Combine(dir, "kernels.json"))).Value();
+            foreach (Dictionary<string, object> e in (List<object>)manifest["kernels"])
             {
-                foreach (var e in doc.RootElement.GetProperty("kernels").EnumerateArray())
-                {
-                    var k = new Kernel { Function = e.GetProperty("function").GetString(), Ext = e.GetProperty("ext").GetString() };
-                    JsonElement t;
-                    if (e.TryGetProperty("target", out t))
-                    {
-                        k.Arch = t.GetProperty("arch").GetString();
-                        k.Os = t.GetProperty("os").GetString();
-                        JsonElement fs;
-                        if (t.TryGetProperty("features", out fs))
-                        {
-                            var list = new List<string>();
-                            foreach (var f in fs.EnumerateArray())
-                                list.Add(f.GetString());
-                            k.Features = list.ToArray();
-                        }
-                    }
-                    found[k.Function] = k;
-                }
+                var k = new Kernel { Function = (string)e["function"], Ext = (string)e["ext"] };
+                var target = (Dictionary<string, object>)e["target"];
+                k.Arch = (string)target["arch"];
+                k.Os = (string)target["os"];
+                k.Features = ((List<object>)target["features"]).ConvertAll(f => (string)f).ToArray();
+                found[k.Function] = k;
             }
             kernels = found;
+        }
+
+        /// What JSON text says: objects as dictionaries, arrays as lists, strings, and null for anything else.
+        internal sealed class Json
+        {
+            readonly string text;
+            int at;
+
+            internal Json(string text)
+            {
+                this.text = text;
+            }
+
+            internal object Value()
+            {
+                switch (Next())
+                {
+                    case '{':
+                        var members = new Dictionary<string, object>();
+                        for (at++; Next() != '}';)
+                        {
+                            var name = String();
+                            members[name] = Value();
+                        }
+                        at++;
+                        return members;
+                    case '[':
+                        var items = new List<object>();
+                        for (at++; Next() != ']';)
+                            items.Add(Value());
+                        at++;
+                        return items;
+                    case '"':
+                        return String();
+                    default:
+                        while (at < text.Length && (char.IsLetterOrDigit(text[at]) || "+-.".IndexOf(text[at]) >= 0))
+                            at++;
+                        return null;
+                }
+            }
+
+            /// What comes after white space, commas and colons.
+            char Next()
+            {
+                while (text[at] <= ' ' || text[at] == ',' || text[at] == ':')
+                    at++;
+                return text[at];
+            }
+
+            string String()
+            {
+                var sb = new StringBuilder();
+                for (at++; text[at] != '"'; at++)
+                {
+                    if (text[at] != '\\')
+                    {
+                        sb.Append(text[at]);
+                        continue;
+                    }
+                    int escape = "bfnrt".IndexOf(text[++at]);
+                    if (text[at] == 'u')
+                    {
+                        sb.Append((char)Convert.ToInt32(text.Substring(at + 1, 4), 16));
+                        at += 4;
+                    }
+                    else
+                        sb.Append(escape < 0 ? text[at] : "\b\f\n\r\t"[escape]);
+                }
+                at++;
+                return sb.ToString();
+            }
         }
 
         static string Here([CallerFilePath] string path = "") => path;
@@ -579,26 +658,57 @@ namespace BfaNative
                                      .Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries))
                             words.Add(w);
                     }
-                    for (int i = 0; i < DarwinX86.GetLength(0); i++)
-                        if (words.Contains(DarwinX86[i, 1]))
-                            list.Add(DarwinX86[i, 0]);
+                    for (int i = 0; i < Darwin.X86.GetLength(0); i++)
+                        if (words.Contains(Darwin.X86[i, 1]))
+                            list.Add(Darwin.X86[i, 0]);
                 }
                 else
                 {
-                    for (int i = 0; i < DarwinArm.GetLength(0); i++)
+                    for (int i = 0; i < Darwin.Arm.GetLength(0); i++)
                     {
-                        var v = Sysctl("hw.optional." + DarwinArm[i, 1]);
+                        var v = Sysctl("hw.optional." + Darwin.Arm[i, 1]);
                         long x = 0;
                         if (v != null)
                             for (int b = 0; b < v.Length && b < 8; b++)
                                 x |= (long)v[b] << (8 * b);
                         if (v != null && x == 1)
-                            list.Add(DarwinArm[i, 0]);
+                            list.Add(Darwin.Arm[i, 0]);
                     }
                 }
             }
             features = list.ToArray();
             return features;
+        }
+
+        static class Darwin
+        {
+            // [cpuinfo name, macOS name]: x86-64 names are words of
+            // machdep.cpu.{features,leaf7_features,extfeatures}; AArch64 names are
+            // hw.optional.<name> keys set to 1.
+            internal static readonly string[,] X86 =
+            {
+                { "pni", "SSE3" }, { "ssse3", "SSSE3" }, { "sse4_1", "SSE4.1" }, { "sse4_2", "SSE4.2" },
+                { "popcnt", "POPCNT" }, { "cx16", "CX16" }, { "lahf_lm", "LAHF" }, { "movbe", "MOVBE" },
+                { "avx", "AVX1.0" }, { "avx2", "AVX2" }, { "fma", "FMA" }, { "f16c", "F16C" }, { "bmi1", "BMI1" },
+                { "bmi2", "BMI2" }, { "abm", "LZCNT" }, { "avx512f", "AVX512F" }, { "avx512dq", "AVX512DQ" },
+                { "avx512bw", "AVX512BW" }, { "avx512vl", "AVX512VL" }, { "avx512cd", "AVX512CD" },
+                { "avx512ifma", "AVX512IFMA" }, { "avx512vbmi", "AVX512VBMI" }, { "aes", "AES" },
+                { "pclmulqdq", "PCLMULQDQ" }, { "sha_ni", "SHA" }, { "adx", "ADX" }, { "rdrand", "RDRAND" },
+                { "rdseed", "RDSEED" }, { "3dnowprefetch", "PREFETCHW" },
+            };
+
+            internal static readonly string[,] Arm =
+            {
+                { "asimddp", "arm.FEAT_DotProd" }, { "asimdhp", "arm.FEAT_FP16" }, { "fphp", "arm.FEAT_FP16" },
+                { "i8mm", "arm.FEAT_I8MM" }, { "bf16", "arm.FEAT_BF16" }, { "asimdrdm", "arm.FEAT_RDM" },
+                { "crc32", "armv8_crc32" }, { "crc32", "arm.FEAT_CRC32" }, { "atomics", "arm.FEAT_LSE" },
+                { "atomics", "armv8_1_atomics" }, { "aes", "arm.FEAT_AES" }, { "pmull", "arm.FEAT_PMULL" },
+                { "sha1", "arm.FEAT_SHA1" }, { "sha2", "arm.FEAT_SHA256" }, { "lrcpc", "arm.FEAT_LRCPC" },
+                { "sha3", "arm.FEAT_SHA3" }, { "sha3", "armv8_2_sha3" }, { "sha512", "arm.FEAT_SHA512" },
+                { "sha512", "armv8_2_sha512" }, { "jscvt", "arm.FEAT_JSCVT" }, { "fcma", "arm.FEAT_FCMA" },
+                { "fcma", "armv8_3_compnum" }, { "frint", "arm.FEAT_FRINTTS" }, { "sve", "arm.FEAT_SVE" },
+                { "sve2", "arm.FEAT_SVE2" },
+            };
         }
 
         [DllImport("/usr/lib/libSystem.dylib", EntryPoint = "sysctlbyname")]

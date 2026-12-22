@@ -182,18 +182,18 @@ function shape(contract) {
   return [params.length, params.map((p) => reads.has(p.name)), a.guards || []];
 }
 
-// Whether `lib` was built from the kernel that is here now (a pull may bring a new one).
+// Whether `lib` was built from the kernel that is here now (a pull may bring a new one). build.js puts what it built
+// it from at the end of the stamp: comparing that takes no time, unlike loading `crypto` for a hash.
 function current(lib, k) {
   let sources;
   try {
-    sources = [k.source, 'glue.s'].map((name) => fs.readFileSync(path.join(HERE, k.dir, name)));
+    sources = Buffer.concat([k.source, 'glue.s'].map((name) => fs.readFileSync(path.join(HERE, k.dir, name))));
   } catch (e) {
     return true; // deployed without the assembly: nothing to compare
   }
-  const h = require('crypto').createHash('sha256');
-  for (const s of sources) h.update(s);
   try {
-    return fs.readFileSync(`${lib}.stamp`, 'utf8').split(' ')[0] === h.digest('hex');
+    const stamp = fs.readFileSync(`${lib}.stamp`);
+    return stamp.subarray(stamp.indexOf('\n') + 1).equals(sources);
   } catch (e) {
     return false;
   }
