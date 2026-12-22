@@ -13,8 +13,7 @@ fn r_port_is_verified_applied_and_undone() {
         return;
     }
     if !have("Rscript", "--version") {
-        eprintln!("skipping: R is required (`Rscript` on the PATH)");
-        return;
+        return skip("R is required (`Rscript` on the PATH)");
     }
     let _serial = timing();
     let p = Project::new("r-kernels", "r");

@@ -63,8 +63,7 @@ fn csharp_port_is_verified_applied_and_undone() {
         return;
     }
     if !have("dotnet", "--version") {
-        eprintln!("skipping: the .NET SDK (dotnet, 8 or later) is required");
-        return;
+        return skip("the .NET SDK (dotnet, 8 or later) is required");
     }
     let _serial = timing();
     let p = Project::new("csharp-kernels", "csharp");

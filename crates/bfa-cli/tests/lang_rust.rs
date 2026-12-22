@@ -53,8 +53,7 @@ fn rust_port_is_verified_applied_and_undone() {
         return;
     }
     if !have("cargo", "--version") || !have("rustc", "--version") {
-        eprintln!("skipping: cargo and rustc are required");
-        return;
+        return skip("cargo and rustc are required");
     }
     let _serial = timing();
     // A shared target directory would let the original's and the trial's builds overwrite each other.

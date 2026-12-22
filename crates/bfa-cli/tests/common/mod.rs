@@ -21,10 +21,17 @@ pub fn have(cmd: &str, arg: &str) -> bool {
     Command::new(cmd).arg(arg).output().map(|o| o.status.success()).unwrap_or(false)
 }
 
+/// A test whose tools are missing here is skipped. With BFA_REQUIRE_TOOLS set,
+/// as in CI, where nothing would tell a skipped test from a passed one, it fails.
+pub fn skip(why: &str) {
+    assert!(std::env::var("BFA_REQUIRE_TOOLS").unwrap_or_default().is_empty(), "{why}");
+    eprintln!("skipping: {why}");
+}
+
 pub fn prerequisites() -> bool {
     let ok = have("python3", "--version") && (have("clang", "--version") || have("cc", "--version"));
     if !ok {
-        eprintln!("skipping: python3 and an assembler driver (clang or cc) are required");
+        skip("python3 and an assembler driver (clang or cc) are required");
     }
     ok
 }

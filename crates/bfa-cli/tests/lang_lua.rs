@@ -13,8 +13,7 @@ fn lua_port_is_verified_applied_and_undone() {
         return;
     }
     if !have("lua", "-eassert(_VERSION == 'Lua 5.4')") {
-        eprintln!("skipping: Lua 5.4 is required (`lua` on the PATH)");
-        return;
+        return skip("Lua 5.4 is required (`lua` on the PATH)");
     }
     let _serial = timing();
     let p = Project::new("lua-kernels", "lua");

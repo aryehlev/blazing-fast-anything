@@ -12,8 +12,7 @@ fn ruby_port_is_verified_applied_and_undone() {
         return;
     }
     if !have("ruby", "-e1") {
-        eprintln!("skipping: ruby is required");
-        return;
+        return skip("ruby is required");
     }
     let _serial = timing();
     let p = Project::new("ruby-kernels", "ruby");

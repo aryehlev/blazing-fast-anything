@@ -13,8 +13,7 @@ fn javascript_port_is_verified_applied_and_undone() {
         return;
     }
     if !have("node", "--version") {
-        eprintln!("skipping: node (Node.js 18 or later) is required");
-        return;
+        return skip("node (Node.js 18 or later) is required");
     }
     let _serial = timing();
     let p = Project::new("javascript-kernels", "javascript");

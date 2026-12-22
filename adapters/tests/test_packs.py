@@ -17,6 +17,9 @@ copy is ported, and both must print the same:
 4. with the edit undone: every kernel runs again;
 5. ported again as it is: not one byte changes;
 6. ported again after the edits: the kernels run, with the edited meaning.
+
+A language whose tools are missing is skipped; with BFA_REQUIRE_TOOLS set, as
+in CI, it fails.
 """
 
 import argparse
@@ -41,6 +44,7 @@ from pack_cases import CASES  # noqa: E402
 
 SHOWN = 12  # errors per language
 MACOS = sys.platform == "darwin"
+ARCHS = ("x86_64", "aarch64")
 TARGET = {"arch": {"arm64": "aarch64", "AMD64": "x86_64"}.get(platform.machine(), platform.machine()),
           "os": "macos" if MACOS else "linux"}
 
@@ -96,19 +100,24 @@ class Adapter:
 
 def port(lang, root, state):
     """Port every function the pack lowers, as crates/bfa-engine/src/port.rs writes it.
-    Returns the ported functions and {declined function: why}."""
+    Returns the ported functions, {declined function: why} and, for each architecture, the functions
+    whose kernel the pack writes for this machine but not for that one: {arch: {function: why}}."""
     a = Adapter(lang, root, state)
     try:
         files = a.call("port_files")
         native = os.path.join(root, "bfa_native")
         for name, text in files["files"].items():
             write(os.path.join(native, name), text)
-        done, declined, entries = [], {}, []
+        done, declined, entries, elsewhere = [], {}, [], {arch: {} for arch in ARCHS}
         for f in a.functions():
             try:
                 c = a.call("inspect", function=f)
                 c.setdefault("symbol", "bfa_" + re.sub(r"[^0-9A-Za-z_]", "_", f))
-                low = a.call("lower", contract=c, target=TARGET)
+                lows = {arch: a.call("lower", contract=c, target={**TARGET, "arch": arch}) for arch in ARCHS}
+                for arch in ARCHS:
+                    if "unsupported" in lows[arch]:
+                        elsewhere[arch][f] = lows[arch]["unsupported"]
+                low = lows[TARGET["arch"]]
                 if "unsupported" in low:
                     raise Declined(low["unsupported"])
                 glue = a.call("glue", contract=c, ext_name="_" + c["symbol"], target=TARGET)
@@ -136,7 +145,7 @@ def port(lang, root, state):
                 "contract_sha": hashlib.sha256(json.dumps(c, sort_keys=True).encode()).hexdigest()[:16]})
             done.append(f)
         write(os.path.join(native, "kernels.json"), json.dumps({"version": 3, "kernels": entries}, indent=2) + "\n")
-        return done, declined
+        return done, declined, elsewhere
     finally:
         a.close()
 
@@ -217,8 +226,8 @@ RECIPES = {
 }
 
 
-def run(cmd, cwd, what):
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", **QUIET)
+def run(cmd, cwd, what, env=None):
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", **QUIET, **(env or {}))
     env.pop("BFA_DISABLE", None)
     env.pop("CARGO_TARGET_DIR", None)
     r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=600)
@@ -227,17 +236,17 @@ def run(cmd, cwd, what):
     return r.stdout
 
 
-def output(lang, root, what):
+def output(lang, root, what, env=None):
     """Build and run the project: (what it prints, {function: (calls, fallbacks, state)})."""
     cmd = RECIPES[lang][1]
     if lang in ("c", "cpp"):
         exe = os.path.join(root, "main.exe")
         ext, comp = ("c", cc()) if lang == "c" else ("cpp", cc("CXX", "c++") + ["-std=c++20"])
         weak = ["-Wl,-undefined,dynamic_lookup"] if MACOS else []
-        run(comp + ["-O2", "-o", exe, f"main.{ext}", f"kernels.{ext}", *weak, "-lm"], root, what)
+        run(comp + ["-O2", "-o", exe, f"main.{ext}", f"kernels.{ext}", *weak, "-lm"], root, what, env)
         cmd = [exe]
     said, states = [], {}
-    for line in run(cmd, root, what).splitlines():
+    for line in run(cmd, root, what, env).splitlines():
         if line.startswith("BFA {"):
             states = {f: (s.get("calls", 0), s.get("fallbacks", 0), s["state"]) for f, s in json.loads(line[4:]).items()}
         elif line.startswith("BFA "):
@@ -285,10 +294,20 @@ def without_lines(v):
 class Pack:
     def __init__(self, lang, work):
         self.lang, self.case = lang, CASES[lang]
-        self.native = set(self.case["native"])
+        self.native, self.declined = set(self.case["native"]), dict(self.case.get("declined", {}))
+        self.elsewhere = {arch: {} for arch in ARCHS}
+        self.decline_on(self.case.get("declined_on", {}))
         self.plain, self.ported = os.path.join(work, "plain"), os.path.join(work, "ported")
         self.state = os.path.join(work, "state")
         self.errors = []
+
+    def decline_on(self, reasons):
+        """{arch: {function: why}}: from here on, these are declined on that architecture."""
+        for arch in ARCHS:
+            self.elsewhere[arch].update(reasons.get(arch, {}))
+        here = self.elsewhere[TARGET["arch"]]
+        self.native -= set(here)
+        self.declined.update(here)
 
     def check(self, ok, message):
         if not ok:
@@ -315,11 +334,11 @@ class Pack:
         if cmd:
             run([sys.executable if c == "python3" else c for c in cmd], self.ported, "the port's build step")
 
-    def compare(self, what, own=(), off=False):
+    def compare(self, what, own=(), off=False, env=None):
         """Both copies print the same. In the ported one, `own` functions run their own code and the
         others their kernels (`off`: any may run its own code)."""
-        want, _ = output(self.lang, self.plain, f"{what} (not ported)")
-        got, states = output(self.lang, self.ported, what)
+        want, _ = output(self.lang, self.plain, f"{what} (not ported)", env)
+        got, states = output(self.lang, self.ported, what, env)
         for w, g in zip(want, got):
             self.check(w == g, f"{what}: ported prints {g!r}, not ported {w!r}")
         self.check(len(want) == len(got), f"{what}: ported prints {len(got)} lines, not ported {len(want)}")
@@ -342,14 +361,20 @@ class Pack:
             write(path, text)
 
     def port(self, what):
-        done, declined = port(self.lang, self.ported, self.state)
+        done, declined, elsewhere = port(self.lang, self.ported, self.state)
         for f in sorted(self.native - set(done)):
             self.check(False, f"{what}: {f} was declined: {declined.get(f, 'not found')}")
-        for f, why in self.case.get("declined", {}).items():
+        for f, why in self.declined.items():
             self.check(f in declined, f"{what}: {f} should be declined ({why})")
             self.check(why in declined.get(f, why), f"{what}: {f} is declined for another reason: {declined.get(f)}")
-        for f in sorted(set(done) - self.native - set(self.case.get("declined", {}))):
+        for f in sorted(set(done) - self.native - set(self.declined)):
             self.check(False, f"{what}: {f} was ported, but the case does not list it")
+        for arch in ARCHS:
+            for f in self.case["native"]:
+                why, said = self.elsewhere[arch].get(f), elsewhere[arch].get(f)
+                self.check((why is None) == (said is None) and (why or "") in (said or ""),
+                           f"{what}: for {arch}, {f} is {'declined: ' + said if said else 'lowered'}, "
+                           f"but should be {f'declined ({why})' if why else 'lowered'}")
 
     def test(self):
         self.materialize(self.plain)
@@ -358,6 +383,8 @@ class Pack:
         self.show_status()
         self.build_step()
         self.compare("ported")
+        for env in self.case.get("environments", []):
+            self.compare(f"ported, then built with {env}", off=True, env=env)
         coarse = self.lang in ("c", "cpp")  # an edited file runs no kernel until the build step has seen it
         for e in self.case["edits"]:
             time.sleep(1.1 if coarse else 0)  # __TIMESTAMP__ counts seconds
@@ -378,16 +405,17 @@ class Pack:
         self.check(not before, f"ported again as it is: {sorted(before)} went away")
         for e in self.case["edits"]:
             self.edit(e)
+            self.decline_on(e["declined_on"])
         self.port("ported again after the edits")
         self.build_step()
         self.compare("ported again after the edits")
 
 
-def test(lang, keep=False, require=False):
+def test(lang, keep=False):
     """Returns whether the language passed, and what to print."""
     need = RECIPES[lang][0]
     if not shutil.which(need[0]) or subprocess.run(need, capture_output=True).returncode:
-        return not require, f"{lang}: skipped, `{' '.join(need)}` does not run"
+        return not os.environ.get("BFA_REQUIRE_TOOLS"), f"{lang}: skipped, `{' '.join(need)}` does not run"
     work = tempfile.mkdtemp(prefix=f"bfa-packs-{lang}-")
     t0 = time.time()
     p = Pack(lang, work)
@@ -411,12 +439,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("lang", nargs="*", help=f"of {', '.join(CASES)}")
     ap.add_argument("--keep", action="store_true", help="keep the work folder")
-    ap.add_argument("--require", action="store_true", help="fail, not skip, when a language's tools are missing")
     ap.add_argument("-j", type=int, default=os.cpu_count(), help="languages at a time (default: one per CPU)")
     args = ap.parse_args()
     ok = True
     with concurrent.futures.ThreadPoolExecutor(args.j) as pool:
-        for passed, said in pool.map(lambda lang: test(lang, args.keep, args.require), args.lang or CASES):
+        for passed, said in pool.map(lambda lang: test(lang, args.keep), args.lang or CASES):
             print(said, flush=True)
             ok = ok and passed
     sys.exit(0 if ok else 1)

@@ -34,8 +34,7 @@ fn go_port_is_verified_applied_and_undone() {
         return;
     }
     if !have("go", "version") {
-        eprintln!("skipping: go is required");
-        return;
+        return skip("go is required");
     }
     let _serial = timing();
     let p = Project::new("go-kernels", "go");

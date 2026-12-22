@@ -48,13 +48,11 @@ fn c_port_is_verified_applied_and_undone() {
     }
     for (tool, arg) in [("clang", "--version"), ("make", "--version")] {
         if !have(tool, arg) {
-            eprintln!("skipping: {tool} is required (clang parses the C, make builds it)");
-            return;
+            return skip(&format!("{tool} is required (clang parses the C, make builds it)"));
         }
     }
     let Some(cc) = compiler() else {
-        eprintln!("skipping: a C compiler is required (on macOS, Homebrew GCC: gcc-12 to gcc-15)");
-        return;
+        return skip("a C compiler is required (on macOS, Homebrew GCC: gcc-12 to gcc-15)");
     };
     // The example's Makefile has `CC ?= cc`: bfa and make both take CC from the environment.
     std::env::set_var("CC", &cc);
@@ -101,7 +99,7 @@ fn c_port_is_verified_applied_and_undone() {
     // The only C the port touches is the hook in kernels.c: kernels and glue ship as assembly.
     for line in patch.lines().filter(|l| l.starts_with("+++ b/")) {
         let f = &line[6..];
-        let ok = f == "kernels.c" || (f.starts_with("bfa_native/") && [".s", ".json", ".py", ".gitignore"].iter().any(|e| f.ends_with(e)));
+        let ok = f == "kernels.c" || (f.starts_with("bfa_native/") && [".s", ".json", ".py", ".gitignore", "/function.txt"].iter().any(|e| f.ends_with(e)));
         assert!(ok, "unexpected file in the port: {f}\n{patch}");
     }
     assert_eq!(sources(&p.dir), before, "verification must not touch the project");

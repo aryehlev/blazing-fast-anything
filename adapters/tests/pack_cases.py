@@ -11,13 +11,16 @@ prints the state of the kernels (nothing in the copy that is not ported) and
 @EXTRA@ code it needs outside of main. `native` lists the functions that must
 run their kernels, `declined` the ones that must not get one (with a part of
 the reason), and an edit's `own` the ones that must run their own code after
-it.
+it. `declined_on` is `declined` for one architecture (asked for on every
+machine); an edit's is for what is ported after it. In each of `environments`
+a port made without it is built and run too.
 """
 
 
-def edit(what, file, old, new, own=(), more=()):
+def edit(what, file, old, new, own=(), more=(), declined_on=None):
     """`more`: other (old, new) pairs of the same edit."""
-    return {"what": what, "file": file, "texts": [(old, new), *more], "own": list(own)}
+    return {"what": what, "file": file, "texts": [(old, new), *more], "own": list(own),
+            "declined_on": declined_on or {}}
 
 
 CASES = {}
@@ -704,6 +707,68 @@ func Swap(xs []float64) {
 // OneLine has its whole body on the line of its brace.
 func OneLine(x int64) int64 { return x * 2 }
 ''',
+        "kernels/fused.go": '''\
+package kernels
+
+// On arm64, and with GOAMD64=v3, the compiler fuses the product and the sum
+// of these three into one instruction, with one rounding.
+func Fused(xs []float64, k float64) float64 {
+	s := 0.0
+	for _, x := range xs {
+		s += x * k
+	}
+	return s
+}
+
+func FusedVar(xs []float64, k float64) float64 {
+	s, p := 0.0, 0.0
+	for _, x := range xs {
+		p = x
+		p *= k
+		s += p
+	}
+	return s
+}
+
+func FusedElement(xs []float64, k float64) float64 {
+	s := 0.0
+	for i := range xs {
+		xs[i] *= k
+		s += xs[i]
+	}
+	return s
+}
+
+// Rounded and TwoLoops are not fused, nor is Before: its sum reads the
+// element before the product is stored.
+func Rounded(xs []float64, k float64) float64 {
+	s := 0.0
+	for _, x := range xs {
+		s += float64(x * k)
+	}
+	return s
+}
+
+func TwoLoops(xs []float64, k float64) float64 {
+	for i := range xs {
+		xs[i] = xs[i] * k
+	}
+	s := 0.0
+	for i := range xs {
+		s += xs[i]
+	}
+	return s
+}
+
+func Before(xs []float64, k float64) float64 {
+	s := 0.0
+	for i := range xs {
+		s += xs[i]
+		xs[i] *= k
+	}
+	return s
+}
+''',
         "main.go": '''\
 package main
 
@@ -724,18 +789,27 @@ func main() {
 	fs = []float64{1, 2, 3, 4, 5}
 	kernels.Swap(fs)
 	fmt.Println("swap", fs, kernels.OneLine(21))
+	fs = []float64{0.1, 0.7, 2.9, 1.3} // for these, one rounding and two differ
+	fmt.Println("fused", kernels.Fused(fs, 0.3), kernels.FusedVar(fs, 0.3), kernels.FusedElement(fs, 0.3), fs)
+	fmt.Println("rounded", kernels.Rounded(fs, 0.3), kernels.TwoLoops(fs, 0.3), kernels.Before(fs, 0.3), fs)
 	@STATUS@
 }
 ''',
     },
-    "native": ["kernels." + f for f in ("BonusOf", "Scaled", "Total", "TotalAll", "MovingBound", "Swap")],
+    "native": ["kernels." + f for f in ("BonusOf", "Scaled", "Total", "TotalAll", "MovingBound", "Swap", "Fused",
+                                        "FusedVar", "FusedElement", "Rounded", "TwoLoops", "Before")],
     "declined": {"kernels.Order": "separate statements", "kernels.OneLine": ""},
+    "declined_on": {"aarch64": {f"kernels.{f}": "fuses" for f in ("Fused", "FusedVar", "FusedElement")}},
     "edits": [
         edit("a line above", "kernels/kernels.go", "const Bonus = 3", "// (One line more.)\nconst Bonus = 3"),
         edit("a constant", "kernels/kernels.go", "const Bonus = 3", "const Bonus = 4", ["kernels.BonusOf"]),
         edit("a float constant", "kernels/kernels.go", "rate = 0.5", "rate = 0.25", ["kernels.Scaled"]),
         edit("a body", "kernels/kernels.go", "\tacc := int64(0)\n", "\tacc := int64(100)\n", ["kernels.Total"]),
+        edit("a product no longer rounded", "kernels/fused.go", "s += float64(x * k)", "s += (x * k)",
+             ["kernels.Rounded"], declined_on={"aarch64": {"kernels.Rounded": "fuses"}}),
     ],
+    # The compiler fuses here too, since Go 1.25.
+    "environments": [{"GOAMD64": "v3"}],
 }
 
 CASES["java"] = {

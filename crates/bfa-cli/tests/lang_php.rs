@@ -13,8 +13,7 @@ fn php_port_is_verified_applied_and_undone() {
         return;
     }
     if !have("php", "-r exit(PHP_VERSION_ID >= 80200 && !PHP_ZTS && extension_loaded('ffi') ? 0 : 1);") {
-        eprintln!("skipping: PHP 8.2+ (non-thread-safe, with the FFI extension) is required (`php` on the PATH)");
-        return;
+        return skip("PHP 8.2+ (non-thread-safe, with the FFI extension) is required (`php` on the PATH)");
     }
     let _serial = timing();
     let p = Project::new("php-kernels", "php");

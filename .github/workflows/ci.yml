@@ -14,6 +14,7 @@ jobs:
     name: ${{ matrix.machine.name }}, ${{ matrix.part }}
     runs-on: ${{ matrix.machine.os }}
     timeout-minutes: 90
+    env: { BFA_REQUIRE_TOOLS: "1" }  # a test fails, not skips, when a language's tools are missing
     strategy:
       fail-fast: false
       matrix:
@@ -106,7 +107,7 @@ jobs:
         run: python3 adapters/python/tests/test_lowering.py --cases 500 --no-qemu
       - name: Every language pack by itself
         if: ${{ !cancelled() && matrix.part == 'engine' }}
-        run: python3 adapters/tests/test_packs.py --require
+        run: python3 adapters/tests/test_packs.py
       - name: Every other language end to end
         if: matrix.part == 'languages'
         run: cargo test --release -p bfa-cli --test 'lang_*' --no-fail-fast

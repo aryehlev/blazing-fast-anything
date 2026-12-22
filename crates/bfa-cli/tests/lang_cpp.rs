@@ -49,13 +49,11 @@ fn cpp_port_is_verified_applied_and_undone() {
     }
     for (tool, arg) in [("clang", "--version"), ("make", "--version")] {
         if !have(tool, arg) {
-            eprintln!("skipping: {tool} is required (clang parses the C++, make builds it)");
-            return;
+            return skip(&format!("{tool} is required (clang parses the C++, make builds it)"));
         }
     }
     let Some(cc) = compiler() else {
-        eprintln!("skipping: a C++20 compiler is required (on macOS, Homebrew GCC: g++-12 to g++-15)");
-        return;
+        return skip("a C++20 compiler is required (on macOS, Homebrew GCC: g++-12 to g++-15)");
     };
     // The example's Makefile leaves CXX to make: bfa and make both take it from the environment.
     std::env::set_var("CXX", &cc);
@@ -102,7 +100,7 @@ fn cpp_port_is_verified_applied_and_undone() {
     // The only C++ the port touches is the hook in kernels.cpp: kernels and glue ship as assembly.
     for line in patch.lines().filter(|l| l.starts_with("+++ b/")) {
         let f = &line[6..];
-        let ok = f == "kernels.cpp" || (f.starts_with("bfa_native/") && [".s", ".json", ".py", ".gitignore"].iter().any(|e| f.ends_with(e)));
+        let ok = f == "kernels.cpp" || (f.starts_with("bfa_native/") && [".s", ".json", ".py", ".gitignore", "/function.txt"].iter().any(|e| f.ends_with(e)));
         assert!(ok, "unexpected file in the port: {f}\n{patch}");
     }
     assert_eq!(sources(&p.dir), before, "verification must not touch the project");
