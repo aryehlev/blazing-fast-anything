@@ -7,6 +7,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value as J};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -170,6 +171,7 @@ pub struct Adapter {
     root: PathBuf,
     init: J,
     kernels: bool,
+    env: BTreeMap<String, String>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     rx: Option<Receiver<String>>,
@@ -244,16 +246,28 @@ pub fn shell_words(s: &str) -> Vec<String> {
 impl Adapter {
     /// `kernels`: whether functions the project at `root` has kernels for run
     /// them; false: they run their own code, the reference for everything else.
-    pub fn start(cmd: Vec<String>, root: &Path, init: J, kernels: bool) -> Result<Adapter> {
-        let mut a = Adapter { cmd, root: root.to_path_buf(), init, kernels, child: None, stdin: None, rx: None, next_id: 0, info: J::Null, generation: 0 };
+    /// `env`: the workloads' environment, which can decide what the project's
+    /// code is (`PYTHONPATH`) and does.
+    pub fn start(cmd: Vec<String>, root: &Path, init: J, kernels: bool, env: BTreeMap<String, String>) -> Result<Adapter> {
+        let mut a = Adapter { cmd, root: root.to_path_buf(), init, kernels, env, child: None, stdin: None, rx: None, next_id: 0, info: J::Null, generation: 0 };
         a.spawn()?;
         Ok(a)
+    }
+
+    /// Continue in the environment of one workload, to run it.
+    pub fn use_env(&mut self, env: &BTreeMap<String, String>) -> Result<()> {
+        if &self.env != env {
+            self.env = env.clone();
+            self.spawn()?;
+        }
+        Ok(())
     }
 
     fn spawn(&mut self) -> Result<()> {
         self.kill();
         let (prog, args) = self.cmd.split_first().ok_or_else(|| anyhow!("empty adapter command"))?;
         let mut cmd = Command::new(prog);
+        cmd.envs(&self.env);
         if self.kernels {
             cmd.env_remove("BFA_DISABLE");
         } else {

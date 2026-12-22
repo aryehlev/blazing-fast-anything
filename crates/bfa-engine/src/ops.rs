@@ -404,6 +404,7 @@ fn capture(cx: &Ctx, cfg: &Config, s: &mut Session, targets: &mut [Target], rep:
             continue;
         };
         cx.say(&format!("capturing real calls from workload {}…", w.name));
+        rep.adapter.use_env(&w.env)?;
         p["functions"] = json!(names);
         p["limit"] = json!(cfg.proof.replay_limit);
         p["general"] = json!(true);
@@ -530,15 +531,15 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
     }
     if let Some(o) = verify::build_project(&cfg, &lab_dir)?.filter(|o| !o.ok()) {
         cx.store.save_session(&s)?;
-        bail!("[checks] build {} on the unmodified snapshot:\n{}", o.describe(), o.tail(10));
+        bail!("[checks] build {} on the unmodified snapshot:\n{}{}", o.describe(), o.tail(10), cx.store.left_out(&s.id));
     }
     // 1. clean runs
     for w in &cfg.workloads {
         cx.say(&format!("running workload {} in a clean checkout…", w.name));
-        let out = proc::run_measured(&w.run, &lab_dir, &w.env, None, w.timeout.0)?;
+        let out = verify::run_argv(&cfg, &w.run, &lab_dir, &w.env, w.timeout.0)?;
         if !out.ok() {
             cx.store.save_session(&s)?;
-            bail!("workload {} {} on the unmodified snapshot:\n{}", w.name, out.describe(), out.tail(10));
+            bail!("workload {} {} on the unmodified snapshot:\n{}{}", w.name, out.describe(), out.tail(10), cx.store.left_out(&s.id));
         }
         let ignore: Vec<regex::Regex> = w.ignore_lines.iter().filter_map(|r| regex::Regex::new(r).ok()).collect();
         let kept: Vec<&str> = out.stdout.lines().filter(|l| !ignore.iter().any(|r| r.is_match(l))).collect();
@@ -571,6 +572,7 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
             v["functions"].as_array().cloned().unwrap_or_default()
         } else if let Some(entry) = workload_entry(&cfg.project.language, &w.run).filter(|_| rep.adapter.has("profile")) {
             cx.say(&format!("profiling workload {}…", w.name));
+            rep.adapter.use_env(&w.env)?;
             match rep.call("profile", entry, 3600) {
                 Ok(r) => r["functions"].as_array().cloned().unwrap_or_default(),
                 Err(e) => {
@@ -842,15 +844,7 @@ pub fn plan(cx: &Ctx, session: Option<&str>, focus: &[String], mode: &str) -> Re
 // ====================================================================== prepare
 pub fn new_attempt(cx: &Ctx, s: &mut Session, strategy: Strategy, focus: Vec<String>, port: bool) -> Result<Attempt> {
     let id = cx.store.next_attempt_id(s);
-    let mut scope: Vec<String> = focus
-        .iter()
-        .map(|f| {
-            s.targets.iter().find(|t| &t.function == f).map(|t| t.file.clone()).unwrap_or_else(|| {
-                let module = f.rsplit_once('.').map(|(m, _)| m).unwrap_or(f);
-                port::module_file(module)
-            })
-        })
-        .collect();
+    let mut scope: Vec<String> = s.targets.iter().filter(|t| focus.contains(&t.function)).map(|t| t.file.clone()).collect();
     scope.sort();
     scope.dedup();
     let a = Attempt {

@@ -53,7 +53,7 @@ impl Replayer {
     pub fn start(store: &Store, cfg: &Config, root: &Path, kernels: bool) -> Result<Replayer> {
         let cmd = adapter_command(&cfg.project.language, &cfg.project.python, &store.dir)?;
         let init = json!({"root": root.display().to_string(), "state_dir": store.dir.join("adapter-state").display().to_string()});
-        Ok(Replayer { adapter: Adapter::start(cmd, root, init, kernels)? })
+        Ok(Replayer { adapter: Adapter::start(cmd, root, init, kernels, cfg.env())? })
     }
 
     pub fn call(&mut self, method: &str, params: J, secs: u64) -> Result<J> {
@@ -97,7 +97,7 @@ fn argv_for(cfg: &Config, argv: &[String]) -> Vec<String> {
     v
 }
 
-fn run_argv(cfg: &Config, argv: &[String], dir: &Path, env: &BTreeMap<String, String>, timeout: Duration) -> Result<RunOut> {
+pub fn run_argv(cfg: &Config, argv: &[String], dir: &Path, env: &BTreeMap<String, String>, timeout: Duration) -> Result<RunOut> {
     proc::run_measured(&argv_for(cfg, argv), dir, env, None, timeout)
 }
 

@@ -91,17 +91,20 @@ fn project_key(root: &Path) -> String {
     format!("{name}-{}", &sha256_hex(root.display().to_string().as_bytes())[..10])
 }
 
-/// Files to snapshot, relative to `root` with `/` separators.
+/// Files to snapshot, relative to `root` with `/` separators: in a Git repository all but what git ignores.
 pub fn project_files(root: &Path, exclude: &[String]) -> Result<Vec<String>> {
     let mut files = vec![];
-    let in_git =
-        root.join(".git").exists() && Command::new("git").arg("-C").arg(root).args(["rev-parse", "--show-toplevel"]).output().is_ok_and(|o| o.status.success());
+    let in_git = git_bytes(root, &["rev-parse", "--show-toplevel"]).is_ok() && git_bytes(root, &["check-ignore", "-q", "."]).is_err();
     if in_git {
         let out = git_bytes(root, &["ls-files", "-z", "-c", "-o", "--exclude-standard", "--", "."])?;
         for p in out.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            let p = String::from_utf8_lossy(p).to_string();
-            if root.join(&p).is_file() {
+            let p = String::from_utf8_lossy(p).trim_end_matches('/').to_string();
+            let path = root.join(&p);
+            if path.is_file() {
                 files.push(p);
+            } else if path.join(".git").exists() && !path.is_symlink() {
+                // a submodule, or another repository in this one
+                files.extend(project_files(&path, &[])?.into_iter().map(|f| format!("{p}/{f}")));
             }
         }
     } else {
@@ -246,6 +249,35 @@ impl Store {
         git(&base, &["commit", "-q", "--no-verify", "-m", "bfa snapshot"])?;
         let commit = git(&base, &["rev-parse", "HEAD"])?.trim().to_string();
         Ok((id, commit, hashes))
+    }
+
+    /// Hints for a snapshot that does not run, though the project may: what the snapshot lacks.
+    pub fn left_out(&self, session: &str) -> String {
+        let mut out = String::new();
+        let mut names: Vec<String> =
+            std::fs::read_dir(&self.root).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+        let matters = |n: &str| is_secret(n) || n == ".venv" || !(n.starts_with('.') || n == "__pycache__");
+        names.retain(|n| matters(n) && !self.base(session).join(n).exists());
+        names.sort();
+        if !names.is_empty() {
+            let more = if names.len() > 10 { ", …" } else { "" };
+            names.truncate(10);
+            out = format!(
+                "\n\nNot in the snapshot: {}{more} (ignored by git, or packages, build products, empty folders, secrets). \
+                 If the project needs them, let `[checks] build` install or make them in each copy, like [\"npm\", \"ci\"]; \
+                 for a Python environment, set `[project] python = \".venv/bin/python\"`.",
+                names.join(", ")
+            );
+        }
+        if let Some(top) = self.root.ancestors().find(|d| d.join(".git").exists()).filter(|d| *d != self.root) {
+            out += &format!(
+                "\n\nThe snapshot holds only {}. If the project needs files above it (its workspace, shared build files), \
+                 run BFA in the folder that holds them all, here at most {}.",
+                self.root.display(),
+                top.display()
+            );
+        }
+        out
     }
 
     /// A fresh detached checkout of the snapshot at `dir`.
@@ -411,6 +443,61 @@ mod tests {
         assert!(glob_match("data/**/*.csv", "data/x/a.csv"));
         assert!(glob_match("fixtures", "fixtures/a/b.txt"));
         assert!(!glob_match("fix", "fixtures/a"));
+    }
+
+    #[test]
+    fn a_snapshot_says_what_it_lacks() {
+        let dir = std::env::temp_dir().join(format!("bfa-left-out-{}", std::process::id()));
+        let root = dir.join("repo/app");
+        for d in ["node_modules/x", ".cache", "src"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in ["src/main.js", ".env", ".editorconfig", "node_modules/x/index.js"] {
+            std::fs::write(root.join(f), "x").unwrap();
+        }
+        let store = Store { root: root.clone(), dir: dir.join("state") };
+        let (id, _, files) = store.snapshot(&[]).unwrap();
+        assert_eq!(files.keys().collect::<Vec<_>>(), [".editorconfig", "src/main.js"]);
+        assert!(store.left_out(&id).contains("Not in the snapshot: .env, node_modules ("), "{}", store.left_out(&id));
+        assert!(!store.left_out(&id).contains("holds only"));
+        std::fs::create_dir(dir.join("repo/.git")).unwrap();
+        assert!(store.left_out(&id).ends_with(&format!("here at most {}.", dir.join("repo").display())));
+        std::fs::remove_dir_all(root.join("node_modules")).unwrap();
+        std::fs::remove_file(root.join(".env")).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        assert_eq!(store.left_out(&id), "");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_leaves_out_what_git_ignores() {
+        let dir = std::env::temp_dir().join(format!("bfa-git-files-{}", std::process::id()));
+        for (f, text) in [
+            (".gitignore", "out/\n*.log\n"),
+            ("above.c", ""),
+            ("app/main.c", ""),
+            ("app/debug.log", ""),
+            ("app/out/main.o", ""),
+            ("app/sub/.gitignore", "*.o\n"),
+            ("app/sub/sub.c", ""),
+            ("app/sub/sub.o", ""),
+        ] {
+            let path = dir.join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let files = |of: &str| project_files(&dir.join(of), &[]).unwrap();
+        assert_eq!(files("app").len(), 6, "no repository: every file");
+        git(&dir, &["init", "-q"]).unwrap();
+        git(&dir.join("app/sub"), &["init", "-q"]).unwrap();
+        assert_eq!(files("app"), ["main.c", "sub/.gitignore", "sub/sub.c"]);
+        git(&dir.join("app/sub"), &["add", "."]).unwrap();
+        git(&dir.join("app/sub"), &["commit", "-q", "-m", "x"]).unwrap();
+        git(&dir, &["add", "app/sub"]).unwrap();
+        assert_eq!(files("app"), ["main.c", "sub/.gitignore", "sub/sub.c"], "a submodule");
+        assert_eq!(files(""), [".gitignore", "above.c", "app/main.c", "app/sub/.gitignore", "app/sub/sub.c"]);
+        assert_eq!(files("app/out"), ["main.o"], "ignored as a whole: taken as it is");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

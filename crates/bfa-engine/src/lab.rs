@@ -139,7 +139,7 @@ impl Lab {
         let cmd = adapter_command(&cfg.project.language, &cfg.project.python, &state)?;
         // Every candidate is held against the function's own code, in a ported project too.
         let init = json!({"root": root.display().to_string(), "state_dir": state.display().to_string(), "pin_cpu": pin});
-        let adapter = Adapter::start(cmd, &root, init, false)?;
+        let adapter = Adapter::start(cmd, &root, init, false, cfg.env())?;
         let ai = ai::provider(&cfg.ai, &state.join("ai"))?;
         Ok(Lab { cfg, root, state, tc, adapter, ai, verbose: true, logger: None })
     }

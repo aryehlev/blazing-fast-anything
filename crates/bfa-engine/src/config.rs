@@ -102,7 +102,8 @@ pub struct Project {
     pub name: String,
     /// Language adapter: `python`, or a command line speaking the BFA adapter protocol.
     pub language: String,
-    /// Interpreter for the built-in Python adapter.
+    /// The Python that runs the adapters; `python3` in a command means it too.
+    /// A path is relative to the configuration file.
     pub python: String,
     /// Only plan functions with at least this share of profiled time.
     pub min_share: Pct,
@@ -397,7 +398,12 @@ pub struct TuneVariant {
 impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        Config::parse(&text).with_context(|| format!("parsing {}", path.display()))
+        let mut cfg = Config::parse(&text).with_context(|| format!("parsing {}", path.display()))?;
+        // The project's own `.venv/bin/python` is not in the checkouts it runs in.
+        if cfg.project.python.contains('/') {
+            cfg.project.python = path.parent().unwrap_or(Path::new("")).join(&cfg.project.python).display().to_string();
+        }
+        Ok(cfg)
     }
 
     pub fn parse(text: &str) -> Result<Config> {
@@ -430,6 +436,11 @@ impl Config {
 
     pub fn kernel(&self, function: &str) -> Option<&KernelCfg> {
         self.kernels.iter().find(|k| k.function == function)
+    }
+
+    /// The variables the workloads run with (where two differ, the first one's).
+    pub fn env(&self) -> BTreeMap<String, String> {
+        self.workloads.iter().rev().flat_map(|w| w.env.clone()).collect()
     }
 
     pub fn workload(&self, name: &str) -> Option<&Workload> {
@@ -536,6 +547,26 @@ float_ulps = 4
         assert_eq!(k.domain["n"].max.unwrap().as_i128_floor(), 65536);
         assert_eq!(k.compare.unwrap().float_ulps, 4);
         assert_eq!(c.workloads[0].timeout, Dur(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn the_adapter_runs_with_the_workloads_variables() {
+        let toml = "[[workload]]\nname = \"a\"\nrun = [\"x\"]\nenv = { N = \"1\" }\n[[workload]]\nname = \"b\"\nrun = [\"x\"]\nenv = { N = \"2\", PYTHONPATH = \"src\" }\n";
+        let env = Config::parse(toml).unwrap().env();
+        assert_eq!(env.into_iter().collect::<Vec<_>>(), [("N".to_string(), "1".to_string()), ("PYTHONPATH".into(), "src".into())]);
+    }
+
+    #[test]
+    fn a_python_in_the_project_is_found_from_every_checkout() {
+        let dir = std::env::temp_dir().join(format!("bfa-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let python = |v: &str| {
+            std::fs::write(dir.join("bfa.toml"), format!("[project]\npython = {v:?}\n")).unwrap();
+            Config::load(&dir.join("bfa.toml")).unwrap().project.python
+        };
+        assert_eq!(python(".venv/bin/python"), dir.join(".venv/bin/python").display().to_string());
+        assert_eq!((python("python3.12"), python("/opt/py/bin/python3")), ("python3.12".into(), "/opt/py/bin/python3".into()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

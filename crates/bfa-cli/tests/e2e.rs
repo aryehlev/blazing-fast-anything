@@ -59,7 +59,7 @@ fn native_port_is_verified_applied_and_undone() {
     let diff = p.expect(&["diff", "--attempt", &attempt], "ready");
     assert_eq!(diff["data"]["draftChanged"], false);
     let patch = text(&diff);
-    assert!(patch.contains("bfa_native/kernels.json") && patch.contains("_bfa_native.install"), "{patch}");
+    assert!(patch.contains("bfa_native/kernels.json") && patch.contains(".bfa_native\").install("), "{patch}");
     // The kernel ships as the verified assembly, and nothing else.
     assert!(patch.contains("+++ b/bfa_native/kernels/bfa_kernels_close_pairs/kernel.s"), "{patch}");
     assert!(patch.contains("+++ b/bfa_native/kernels/bfa_kernels_close_pairs/glue.s"), "the glue is assembly too:\n{patch}");
@@ -330,6 +330,59 @@ fn a_ported_project_can_be_ported_again() {
     let (ws, _) = prepare("kernels.dot");
     assert_eq!(kernels(&ws), ["kernels.close_pairs", "kernels.dot"]);
     assert!(ws.join("bfa_native/kernels/bfa_kernels_close_pairs/function.txt").exists());
+}
+
+#[test]
+fn a_package_below_src_is_ported() {
+    if !prerequisites() {
+        return;
+    }
+    let _serial = timing();
+    let p = Project::new("python-kernels", "src");
+    let write = |f: &str, text: &str| {
+        std::fs::create_dir_all(p.dir.join(f).parent().unwrap()).unwrap();
+        std::fs::write(p.dir.join(f), text).unwrap();
+    };
+    write("src/pkg/__init__.py", "");
+    std::fs::rename(p.dir.join("kernels.py"), p.dir.join("src/pkg/kernels.py")).unwrap();
+    write("bench/shares.py", "def share(xs: list[float], top: float) -> float:\n    acc = 0.0\n    for x in xs:\n        acc += x / top\n    return acc\n");
+    let workload = std::fs::read_to_string(p.dir.join("workload.py")).unwrap();
+    std::fs::remove_file(p.dir.join("workload.py")).unwrap();
+    // `shares` is found next to the script, `pkg` by the variable: BFA has to run the workload with both.
+    write(
+        "bench/workload.py",
+        &workload.replace("import kernels", "import shares\nfrom pkg import kernels").replace(
+            "    print(\"checksum\", total)",
+            "    shared = sum(shares.share([float(i)] * 2000, 7.0) for i in range(300))\n    print(\"checksum\", total, shared)",
+        ),
+    );
+    let toml = std::fs::read_to_string(p.dir.join("bfa.toml")).unwrap();
+    let (head, _) = toml.split_once("[ai]").unwrap();
+    write(
+        "bfa.toml",
+        &head
+            .replace("[\"python3\", \"workload.py\"]", "[\"python3\", \"bench/workload.py\"]\nenv = { PYTHONPATH = \"src\" }")
+            .replace("test = [\"python3\", \"-m\", \"unittest\", \"-q\"]", ""),
+    );
+    std::fs::remove_file(p.dir.join("test_kernels.py")).unwrap();
+    let expected = p.run_env("python3", &["bench/workload.py"], &[("PYTHONPATH", "src")]);
+
+    let scan = p.expect(&["scan"], "measured");
+    let calls = |f: &str| scan["data"]["targets"].as_array().unwrap().iter().find(|t| t["function"] == f).map_or(0, |t| t["captured"].as_u64().unwrap());
+    assert!(calls("pkg.kernels.close_pairs") > 0 && calls("bench.shares.share") > 0, "{}", text(&scan));
+    let (ok, go, err) = p.bfa(&["go", "--port", "--focus", "pkg.kernels.close_pairs"]);
+    assert!(ok && go["outcome"] == "verified", "go --port: {}\n{}\n{err}", go["outcome"], text(&go));
+    p.expect(&["apply"], "applied");
+    // Started elsewhere, with only `src` to import from: `import bfa_native` would find nothing.
+    let status = "import sys, workload; workload.main(); print(sys.modules['bfa_native'].status()['pkg.kernels.close_pairs']['state'])";
+    let (src, bench) = (p.dir.join("src"), p.dir.join("bench"));
+    let out = std::process::Command::new("python3")
+        .args(["-c", status])
+        .current_dir(&p.root)
+        .env("PYTHONPATH", format!("{}:{}", src.display(), bench.display()))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{expected}native\n"), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
