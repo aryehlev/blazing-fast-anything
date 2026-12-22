@@ -426,7 +426,7 @@ class HostAdapter:
 
     # -- lifecycle
     def initialize(self, root, state_dir=None, pin_cpu=None, **_):
-        self.root = os.path.abspath(root)
+        self.root = os.path.realpath(root)
         self.state_dir = os.path.abspath(state_dir or os.path.join(self.root, ".bfa"))
         os.chdir(self.root)
         pinned = None

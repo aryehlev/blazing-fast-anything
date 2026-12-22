@@ -203,7 +203,7 @@ class GoAdapter(bfa_host.HostAdapter):
 
     def _run(self, argv, cwd=None, timeout=900, env=None):
         p = subprocess.run(argv, cwd=cwd or self.root, env=env or self._env(), stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, text=True, timeout=timeout)
+                           stderr=subprocess.PIPE, text=True, errors="replace", timeout=timeout)
         if p.returncode != 0:
             raise RuntimeError(f"`{' '.join(argv)}` failed:\n{(p.stderr or p.stdout)[-4000:]}")
         return p.stdout

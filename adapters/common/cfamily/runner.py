@@ -291,7 +291,7 @@ class CRunner:
             cmd = (cc + keep + ["-w", "-fPIC", "-shared", "-ffunction-sections", "-fdata-sections",
                                 "-fvisibility=hidden"] + [x for i in extra_inc for x in ("-iquote", i)] +
                    ["-o", os.path.join(d, "out.so"), src, tsrc] + link + ["-lm"])
-            r = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True, timeout=600)
+            r = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True, errors="replace", timeout=600)
             if r.returncode != 0:
                 raise CompileError(f"compiling the harness failed ({' '.join(cc + keep)}):\n{r.stderr[-1500:]}")
             os.replace(os.path.join(d, "out.so"), so)

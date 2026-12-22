@@ -130,7 +130,7 @@ class CFamilyAdapter(bfa_host.HostAdapter):
         return [sys.executable, os.path.join(HERE, "runner.py")]
 
     def initialize(self, root, state_dir=None, pin_cpu=None, **kw):
-        self.project = bfa_c_project.Project(os.path.abspath(root), self.CXX)
+        self.project = bfa_c_project.Project(os.path.realpath(root), self.CXX)
         os.environ["BFA_C_STATE"] = os.path.join(os.path.abspath(state_dir or os.path.join(root, ".bfa")),
                                                  "c-harness")
         os.environ["BFA_C_LANG"] = "c++" if self.CXX else "c"

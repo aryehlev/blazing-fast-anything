@@ -212,7 +212,7 @@ class Project:
             with open(p, "w") as fh:
                 fh.write(src)
             try:
-                r = subprocess.run(cc + keep + ["-S", "-o", "-", p], capture_output=True, text=True, timeout=120,
+                r = subprocess.run(cc + keep + ["-S", "-o", "-", p], capture_output=True, text=True, errors="replace", timeout=120,
                                    cwd=self.root)
                 asm = r.stdout if r.returncode == 0 else ""
             except (OSError, subprocess.TimeoutExpired):
@@ -234,7 +234,7 @@ class Project:
 
     def version(self, cc):
         try:
-            r = subprocess.run(cc + ["--version"], capture_output=True, text=True, timeout=60)
+            r = subprocess.run(cc + ["--version"], capture_output=True, text=True, errors="replace", timeout=60)
             return (r.stdout or r.stderr).splitlines()[0].strip()
         except (OSError, subprocess.TimeoutExpired, IndexError):
             return "?"

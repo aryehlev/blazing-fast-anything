@@ -263,7 +263,7 @@ class CSharpAdapter(bfa_host.HostAdapter):
 
     def _run(self, argv, cwd=None, timeout=900):
         p = subprocess.run(argv, cwd=cwd or self.root, env=dotnet_env(), stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, timeout=timeout)
+                           stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, errors="replace", timeout=timeout)
         if p.returncode != 0:
             raise RuntimeError(f"`{' '.join(argv)}` failed:\n{(p.stdout + p.stderr)[-4000:]}")
         return p.stdout

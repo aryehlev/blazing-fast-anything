@@ -252,7 +252,7 @@ class Project:
         self.root = root
         path = os.path.join(root, "Cargo.toml")
         r = subprocess.run([cargo(), "metadata", "--no-deps", "--format-version=1", "--manifest-path", path], cwd=root,
-                           env=dict(os.environ, CARGO_TERM_COLOR="never"), capture_output=True, text=True, timeout=300)
+                           env=dict(os.environ, CARGO_TERM_COLOR="never"), capture_output=True, text=True, errors="replace", timeout=300)
         if r.returncode != 0:
             raise ValueError(f"cannot read the project's Cargo.toml:\n{r.stderr[-3000:]}")
         self.toml = read_toml(path)
@@ -321,7 +321,7 @@ class RustAdapter(bfa_host.HostAdapter):
 
     # -- lifecycle: the runner is built on first use (a first build can take a while)
     def initialize(self, root, state_dir=None, pin_cpu=None, **_):
-        self.root = os.path.abspath(root)
+        self.root = os.path.realpath(root)
         self.state_dir = os.path.abspath(state_dir or os.path.join(self.root, ".bfa"))
         os.chdir(self.root)
         pinned = None
@@ -353,7 +353,7 @@ class RustAdapter(bfa_host.HostAdapter):
         if self._rustc is None:
             try:
                 self._rustc = subprocess.run([os.environ.get("BFA_RUSTC", "rustc"), "--version"], capture_output=True,
-                                             text=True, timeout=60).stdout.strip() or "?"
+                                             text=True, errors="replace", timeout=60).stdout.strip() or "?"
             except (OSError, subprocess.TimeoutExpired):
                 self._rustc = "?"
         return self._rustc
@@ -520,7 +520,7 @@ class RustAdapter(bfa_host.HostAdapter):
         # In the crate's folder, whose rust-toolchain.toml and .cargo/config.toml then count as in its own builds.
         r = subprocess.run([cargo(), "build", "--release", "--quiet", "--message-format=json-render-diagnostics",
                             "--manifest-path", os.path.join(hdir, "Cargo.toml")], cwd=crate_root, env=env,
-                           capture_output=True, text=True, timeout=1800)
+                           capture_output=True, text=True, errors="replace", timeout=1800)
         if r.returncode != 0:
             raise bfa_host.RunnerError("building BFA's runner for the crate failed:\n" + r.stderr[-4000:])
         built = [json.loads(line).get("executable") for line in r.stdout.splitlines() if line.startswith("{")]
@@ -712,14 +712,14 @@ class RustAdapter(bfa_host.HostAdapter):
             cut = argv.index("--") if "--" in argv else len(argv)
             build = [cargo() if x == argv[0] else x for x in argv[:cut]]
             build[build.index("run")] = "build"
-            r = subprocess.run(build, cwd=croot, env=env, capture_output=True, text=True, timeout=3600)
+            r = subprocess.run(build, cwd=croot, env=env, capture_output=True, text=True, errors="replace", timeout=3600)
             if r.returncode != 0:
                 raise ValueError("building the instrumented copy failed:\n" + r.stderr[-3000:])
         return croot, env, argv, ids
 
     def _run_probe(self, croot, env, argv):
         t0 = time.monotonic()
-        r = subprocess.run(argv, cwd=croot, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        r = subprocess.run(argv, cwd=croot, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
                            timeout=3600)
         wall = time.monotonic() - t0
         if r.returncode != 0:

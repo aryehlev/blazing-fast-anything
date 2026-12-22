@@ -122,7 +122,7 @@ def check_assembles(cc, asm, d, macho):
     with open(p, "w") as fh:
         fh.write(asm)
     try:
-        r = subprocess.run(cc + ["-c", p, "-o", os.path.join(d, "k.o")], capture_output=True, text=True,
+        r = subprocess.run(cc + ["-c", p, "-o", os.path.join(d, "k.o")], capture_output=True, text=True, errors="replace",
                            timeout=300)
     except OSError as e:
         return str(e)

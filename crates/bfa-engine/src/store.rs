@@ -51,6 +51,21 @@ pub fn home() -> PathBuf {
     base.join(".bfa")
 }
 
+/// `p` without symbolic links, also when its last parts do not exist yet.
+fn real(p: &Path) -> PathBuf {
+    let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut missing = vec![];
+    let mut at = p.as_path();
+    loop {
+        if let Ok(r) = at.canonicalize() {
+            return missing.iter().rev().fold(r, |d, name| d.join(name));
+        }
+        let (Some(up), Some(name)) = (at.parent(), at.file_name()) else { return p };
+        missing.push(name);
+        at = up;
+    }
+}
+
 pub struct Store {
     pub root: PathBuf,
     pub dir: PathBuf,
@@ -158,7 +173,9 @@ pub fn glob_match(pat: &str, path: &str) -> bool {
 impl Store {
     pub fn open(root: &Path) -> Result<Store> {
         let root = root.canonicalize().with_context(|| format!("project root {}", root.display()))?;
-        let dir = home().join("v1").join(project_key(&root));
+        // Programs see the real path of the checkout they run in (macOS: /var is a link to /private/var),
+        // and adapters have to recognize the project's files by it.
+        let dir = real(&home()).join("v1").join(project_key(&root));
         Ok(Store { root, dir })
     }
 
@@ -497,6 +514,16 @@ mod tests {
         assert_eq!(files("app"), ["main.c", "sub/.gitignore", "sub/sub.c"], "a submodule");
         assert_eq!(files(""), [".gitignore", "above.c", "app/main.c", "app/sub/.gitignore", "app/sub/sub.c"]);
         assert_eq!(files("app/out"), ["main.o"], "ignored as a whole: taken as it is");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_path_without_links_even_before_it_exists() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("bfa-real-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("there")).unwrap();
+        std::os::unix::fs::symlink("there", dir.join("link")).unwrap();
+        assert_eq!(real(&dir.join("link")), dir.join("there"));
+        assert_eq!(real(&dir.join("link/not/yet")), dir.join("there/not/yet"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

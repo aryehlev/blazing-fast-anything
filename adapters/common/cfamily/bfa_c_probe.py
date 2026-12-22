@@ -341,7 +341,7 @@ def run_instrumented(r, plan, run, capture=False, limit=160, max_elems=1 << 16):
             env["BFA_CAP_OUT"] = cap
         env.pop("BFA_RUNNER_FDS", None)
         t0 = time.monotonic()
-        p = subprocess.run(run, cwd=proj, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        p = subprocess.run(run, cwd=proj, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
                            timeout=3600)
         wall = time.monotonic() - t0
         if p.returncode != 0:

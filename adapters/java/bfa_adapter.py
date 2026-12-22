@@ -187,7 +187,7 @@ class JavaAdapter(bfa_host.HostAdapter):
             with open(os.path.join(tmp, "src", "BfaNative.java"), "w", encoding="utf-8") as fh:
                 fh.write(native)
             r = subprocess.run([javac, "-d", tmp, "-encoding", "UTF-8", "-nowarn", *src, fh.name],
-                               capture_output=True, text=True)
+                               capture_output=True, text=True, errors="replace")
             if r.returncode != 0:
                 raise RuntimeError(f"compiling the Java runner with {javac} failed:\n{r.stdout}{r.stderr}")
             try:

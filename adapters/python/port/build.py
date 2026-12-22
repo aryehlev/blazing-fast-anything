@@ -49,7 +49,7 @@ def assembler():
 
 
 def run(cmd, cwd):
-    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace")
     if p.returncode != 0:
         sys.stderr.write("$ " + " ".join(cmd) + "\n" + p.stderr)
         sys.exit(f"bfa_native: build failed ({p.returncode})")
