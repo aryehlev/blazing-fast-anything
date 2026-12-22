@@ -9,6 +9,9 @@ counted. A machine's speed can change in between. The smaller of the two results
 very often may seem slower than it is, but does not vanish from the profile.
 
 The time of a built-in function (`sorted`, `list.count`) is part of the function that called it, like that of `x in y`.
+
+Python 3.11 runs its instructions one by one, without its usual shortcuts, while a profiler is on. There a whole program
+takes up to three times as long, but for the time that it spends in built-in functions. Later versions do not do that.
 """
 
 import cProfile

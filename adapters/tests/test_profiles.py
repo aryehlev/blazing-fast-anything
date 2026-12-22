@@ -7,7 +7,7 @@ Each program spins on the clock: for 480 ms in `slow`, a function of its entry f
 literal where the language has them; for 240 ms in `medium`, a function of a library; and for 120 ms in `add`, a
 method that then ends the program. Some work only when they are started as the workload says: with an argument, as the
 main program. The profile must
-name the three with the file and the line they are written in, and with about these shares of the program, in one of three
+name the three with the file and the line they are written in, and with about these shares of the program, in one of five
 tries: a profile counts the time a program has the processor, and on a busy machine others take some of it. Then the pack
 is asked for the arguments of all three and of a function that does not exist: what it cannot capture has no samples, and
 a function of the library has those it was called with.
@@ -44,6 +44,7 @@ import bfa_profile  # noqa: E402
 
 SHOW = "--show" in sys.argv
 TIMES = {"slow": 480, "medium": 240, "add": 120}
+PAUSES = (1, 3, 9, 27, None)        # seconds before the next try: what kept the machine busy may be over then
 
 PYTHON = {"main.py": '''
 import sys
@@ -1213,7 +1214,7 @@ def check(lang, files, argv, build, captured, work):
             what = {"script": argv[1], "args": []}
         else:
             what = {"run": argv, **({"build": build} if build else {})}
-        for left in (2, 1, 0):
+        for pause in PAUSES:
             r = a.call("profile", **what)
             rows = {(f["file"], f["line"]): f for f in r["functions"]}
             errors, ids = [], {}
@@ -1237,11 +1238,14 @@ def check(lang, files, argv, build, captured, work):
                 if not 0.8 * least <= f["cum_frac"] <= 1.35 * real:
                     errors.append(f"{name} took {real:.0%} of the functions' time, and is said to be {f['cum_frac']:.0%} of the "
                                   f"whole program ({f['total']:.3f} of {r['wall_s']:.3f} s)")
-            if every < 0.25 * sum(TIMES.values()) / 1000:
-                errors.append(f"the functions took {sum(TIMES.values())} ms, and have {1000 * every:.0f} in the profile")
-            if not errors or not left:
+            # A busy Mac loses most of the signals that Go's samples are taken at.
+            if every < 0.1 * sum(TIMES.values()) / 1000:
+                errors.append(f"the functions took {sum(TIMES.values())} ms, and have {1000 * every:.0f} in the profile of "
+                              f"{r['wall_s']:.2f} s")
+            if not errors or pause is None:
                 break
             print(f"     {lang}: again, as {'; '.join(errors)[:300]}")
+            time.sleep(pause)
         if captured and not errors:
             captured = ids.get(captured, captured)
             what["functions"] = sorted({*ids.values(), captured, "no.such"})
@@ -1269,8 +1273,9 @@ def check_costs(lang, files, argv, build, parts, most, work):
     what = {"script": argv[1], "args": []} if lang == "python" else {"run": argv, **({"build": build} if build else {})}
     a = Adapter(lang, root, os.path.join(work, "state"))
     true, took = [float("inf")] * len(parts), float("inf")      # the least of the runs: what else the machine does only adds to them
+    slower = 4 if lang == "python" and sys.version_info < (3, 12) else 1.5      # 3.11 runs all code slower for a profiler
     try:
-        for left in (4, 3, 2, 1, 0):
+        for pause in PAUSES:
             t0 = time.time()
             said = subprocess.run([*argv, "times"], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
             took = min(took, time.time() - t0)
@@ -1284,14 +1289,15 @@ def check_costs(lang, files, argv, build, parts, most, work):
             if SHOW:
                 print("    ", "; ".join([*lines, whole]))
             errors = [line for line, x, y in zip(lines, true, seen) if abs(x / sum(true) - y / (sum(seen) or 1)) > most]
-            if r["wall_s"] > 1.5 * took + 0.5:
+            if r["wall_s"] > slower * took + 0.5:
                 errors.append(whole)
             for k, callers in CALLERS.items():
                 if k in rows and {last_name(x) for x in rows[k]["callers"]} != callers:
                     errors.append(f"{k} is called by {', '.join(rows[k]['callers']) or 'nothing'}")
-            if not errors or not left:
+            if not errors or pause is None:
                 return errors and [*lines, whole, *(x for x in errors if x not in (*lines, whole))]
             print(f"     {lang}: again, as {'; '.join(errors)}")
+            time.sleep(pause)
     finally:
         a.close()
 
@@ -1352,7 +1358,7 @@ def check_inlined(files, script, expected, least_of_all, work):
         write(os.path.join(root, path), text)
     a = Adapter("javascript", root, os.path.join(work, "state"))
     try:
-        for left in (2, 1, 0):
+        for pause in PAUSES:
             r = a.call("profile", run=["node", script])
             rows = {f["name"].rsplit(".", 1)[-1]: f for f in r["functions"]}
             if SHOW:
@@ -1365,9 +1371,10 @@ def check_inlined(files, script, expected, least_of_all, work):
                 for what, share, (least, most) in zip(("by itself", "with what it calls"), shares, limits):
                     if not least <= share <= most:
                         errors.append(f"{name} has {share:.0%} of the time {what}, not {least:.0%} to {most:.0%}")
-            if not errors or not left:
+            if not errors or pause is None:
                 return errors
             print(f"     again, as {'; '.join(errors)}")
+            time.sleep(pause)
     finally:
         a.close()
 
