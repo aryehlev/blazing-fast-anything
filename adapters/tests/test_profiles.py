@@ -5,10 +5,13 @@
 
 Each program spins on the clock: for 480 ms in `slow`, a function of its entry file that does its work in a function
 literal where the language has them; for 240 ms in `medium`, a function of a library; and for 120 ms in `add`, a
-method. Some work only when they are started as the workload says: with an argument, as the main program. The profile must name the three with the file and the line they are written in, and with about these shares of
-the program, in one of three tries: a profile counts the time a program has the processor, and on a busy machine others
-take some of it. Then the pack is asked for the arguments of all three and of a function that does not exist: what it
-cannot capture has no samples, and a function of the library has those it was called with.
+method. Some work only when they are started as the workload says: with an argument, as the main program. The profile must
+name the three with the file and the line they are written in, and with about these shares of the program, in one of three
+tries: a profile counts the time a program has the processor, and on a busy machine others take some of it. Then the pack
+is asked for the arguments of all three and of a function that does not exist: what it cannot capture has no samples, and
+a function of the library has those it was called with.
+
+Four more programs in JavaScript spend their time in functions that V8 inlines into their callers, and counts for them.
 
 A language whose tools are missing is skipped; with BFA_REQUIRE_TOOLS set, as in CI, it fails.
 """
@@ -263,6 +266,74 @@ def vlq(n):
         out += "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[digit | (32 if digits else 0)]
         if not digits:
             return out
+
+
+# {name: (files, the script, {function: what it must have of the time by itself, and with what it calls: (least, most)})}
+VEC = """
+exports.dist = function dist(a, b) {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) {
+    const d = a[i] - b[i];
+    s += d * d;
+  }
+  return Math.sqrt(s);
+};
+"""
+VEC_MAIN = """const { dist } = require("./lib");
+function main() {
+  const p = Array.from({ length: 1800 }, (_, i) => Float64Array.from({ length: 60 }, (_, k) => (i * k) % 17));
+  let best = 0;
+  for (let i = 0; i < p.length; i++)
+    for (let j = 0; j < p.length; j++) {
+      best = Math.max(best, dist(p[i], p[j]));
+    }
+  console.log(best);
+}
+main();
+"""
+INLINED = {
+    "on the same lines as its caller": ({"lib.js": VEC, "main.js": VEC_MAIN}, "main.js",
+                                        {"dist": ((0.4, 1), (0.4, 1)), "main": ((0, 0.25), (0.5, 1))}),
+    "of a package": ({"node_modules/vec/index.js": VEC, "main.js": VEC_MAIN.replace("./lib", "vec")}, "main.js",
+                     {"main": ((0, 0.25), (0.5, 1))}),
+    "that only calls a built-in method": ({"lib.js": """
+const KNOWN = Array.from({ length: 60 }, (_, i) => `code-${i * 7}`);
+function isKnown(code) {
+  return KNOWN.includes(code);
+}
+function count(codes) {
+  let n = 0;
+  for (const c of codes) if (isKnown(c)) n++;
+  return n;
+}
+module.exports = { isKnown, count };
+""", "main.js": """const { count } = require("./lib");
+const codes = Array.from({ length: 1000 }, (_, i) => `code-${i}`);
+function main() {
+  let n = 0;
+  for (let k = 0; k < 3000; k++) n += count(codes);
+  console.log(n);
+}
+main();
+"""}, "main.js", {"isKnown": ((0.5, 1), (0.5, 1)), "count": ((0, 0.2), (0.5, 1)), "main": ((0, 0.2), (0.5, 1))}),
+    "that calls a built-in method in a loop": ({"lib.mjs": """
+export function distinct(values) {
+  const kept = [];
+  for (const v of values) if (!kept.includes(v)) kept.push(v);
+  return kept;
+}
+export function report(rows) {
+  let n = 0;
+  for (const row of rows) n += distinct(row).length;
+  return n;
+}
+""", "main.mjs": """import { report } from "./lib.mjs";
+const rows = Array.from({ length: 3000 }, (_, i) => Array.from({ length: 80 }, (_, k) => (i * k * 7) % 61));
+let n = 0;
+for (let k = 0; k < 45; k++) n += report(rows);
+console.log(n);
+"""}, "main.mjs", {"distinct": ((0.4, 1), (0.4, 1)), "report": ((0, 0.2), (0.4, 1))}),
+}
 
 
 def compiled(source, name):
@@ -681,6 +752,29 @@ def check(lang, files, argv, build, captured, work):
         a.close()
 
 
+def check_inlined(files, script, expected, work):
+    root = os.path.join(work, "project")
+    for path, text in files.items():
+        write(os.path.join(root, path), text)
+    a = Adapter("javascript", root, os.path.join(work, "state"))
+    try:
+        for left in (2, 1, 0):
+            rows = {f["name"].rsplit(".", 1)[-1]: f for f in a.call("profile", run=["node", script])["functions"]}
+            if SHOW:
+                print("    ", ", ".join(f"{k}: self {f['self_frac']:.0%}, total {f['cum_frac']:.0%}" for k, f in rows.items()))
+            errors = []
+            for name, limits in expected.items():
+                f = rows.get(name, {"self_frac": 0, "cum_frac": 0})
+                for what, share, (least, most) in zip(("by itself", "with what it calls"), (f["self_frac"], f["cum_frac"]), limits):
+                    if not least <= share <= most:
+                        errors.append(f"{name} has {share:.0%} of the time {what}, not {least:.0%} to {most:.0%}")
+            if not errors or not left:
+                return errors
+            print(f"     again, as {'; '.join(errors)}")
+    finally:
+        a.close()
+
+
 def main():
     wanted = [x for x in sys.argv[1:] if not x.startswith("-")]
     ok = True
@@ -703,11 +797,24 @@ def main():
                 errors = [str(e)]
             except Exception:
                 errors = [traceback.format_exc()]
-        print(f"{name}: {'FAILED' if errors else 'ok'} ({time.time() - t0:.0f} s)", flush=True)
-        for e in errors:
-            print("   ", e.replace("\n", "\n    ")[:3000], flush=True)
-        ok = ok and not errors
+        ok = told(name, errors, t0) and ok
+    if (not wanted or "javascript" in wanted) and shutil.which("node"):
+        for name, (files, script, expected) in INLINED.items():
+            t0 = time.time()
+            with tempfile.TemporaryDirectory(prefix="bfa-times-") as work:
+                try:
+                    errors = check_inlined(files, script, expected, work)
+                except Exception:
+                    errors = [traceback.format_exc()]
+            ok = told(f"javascript, an inlined function {name}", errors, t0) and ok
     sys.exit(0 if ok else 1)
+
+
+def told(name, errors, t0):
+    print(f"{name}: {'FAILED' if errors else 'ok'} ({time.time() - t0:.0f} s)", flush=True)
+    for e in errors:
+        print("   ", e.replace("\n", "\n    ")[:3000], flush=True)
+    return not errors
 
 
 if __name__ == "__main__":

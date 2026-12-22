@@ -22,6 +22,9 @@ description: Find where a project's time goes with BlazinglyFastAnything (the bf
      calls, captured and held-out replay cases, the built-in edit that fits
      (`recipe`), and whether a native port is possible (`native`,
      `lowerable`; `native_reason` says why not);
+   * without any target, `data.hottest`: the functions that take the most
+     time, for which BFA has no port and no built-in edit. Such a function
+     can still be edited by hand (`bfa_prepare`);
    * `data.notes`: anything that limits the evidence, such as a workload
      that BFA cannot profile (timing and output checks only).
 4. Save the session id. Call `bfa_context` with `focus` to read a function's

@@ -17,6 +17,6 @@
     "ports: exported functions of CommonJS modules, typed with JSDoc (`@param {Float64Array} xs`, `@returns {number}`); Node.js 18+",
     "edits and profiles: any function, in ES modules and TypeScript too",
     "boundary glue is a Node-API addon written in assembly: typed arrays are passed without copying, Math is re-checked on every call",
-    "profiling uses Node's own sampling profiler (`--cpu-prof`); calls are captured in a child `node` that wraps the project's exports"
+    "profiling uses Node's own sampling profiler (`--cpu-prof`) in two runs, the second without inlining, to see whose lines take the time; calls are captured in a child `node` that wraps the project's exports"
   ]
 }

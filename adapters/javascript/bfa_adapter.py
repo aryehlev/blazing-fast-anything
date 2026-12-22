@@ -298,12 +298,13 @@ class JsAdapter(bfa_host.HostAdapter):
     # -- workloads
     def profile(self, run=None, **_):
         profiles, wall = bfa_js_profile.run(run or [], self.root)
+        exact = bfa_js_profile.run_again(run, self.root, wall)
         # The function a port would replace is the one that other modules get: not one of the script they start from.
         entry = next((a for a in (run or [])[1:] if os.path.isfile(os.path.join(self.root, a))), None)
         ports = {(f["file"], f["line"]): f["function"] for f in self.functions()
                  if not entry or f["file"] != os.path.normpath(entry)}
         rows = []
-        for r in bfa_js_profile.functions(profiles, bfa_js_profile.Places(self.root, self._text)):
+        for r in bfa_js_profile.functions(profiles, bfa_js_profile.Places(self.root, self._text), exact):
             rel, f = r["file"], r["function"]
             t = self._text(rel)
             line = t.name_line(f)

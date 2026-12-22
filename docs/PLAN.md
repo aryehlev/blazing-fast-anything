@@ -270,6 +270,11 @@ replace. So:
 * a workload is measured in the process that its command starts, not in BFA's:
   scripts ask whether they are the program (`sys.nframe()`, `__FILE__`), and
   do nothing when something else loads them;
+* time counts for the function whose text has the work, also where V8 inlined
+  it into its caller or its time is all in a built-in method: JavaScript is
+  profiled twice, as it is and without inlining;
+* a scan that finds nothing to do says where the time goes, and offers a
+  workspace to edit the hottest function by hand;
 * what an edit can gain is estimated for the whole command, with the time it
   takes to start or build the program;
 * three built-in edits take repeated work out of a loop. They go by the

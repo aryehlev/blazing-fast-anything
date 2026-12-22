@@ -178,3 +178,35 @@ fn a_slow_start_limits_the_estimate() {
     let (own, most, t) = scan("./python3");
     assert!(own.is_some() && most < 2.0 && t.contains("starting or building it, which no edit makes faster"), "{most} {t}");
 }
+
+/// Where BFA can do nothing itself, a scan says where the time goes, and offers a workspace for an edit by hand.
+#[test]
+fn a_scan_without_targets_shows_the_profile() {
+    if !prerequisites() {
+        return;
+    }
+    let p = Project::empty("no-target");
+    p.write(
+        "main.py",
+        "class Report:\n    def __init__(self, rows):\n        self.rows = rows\n\n    def width(self):\n        n = 0\n        for row in self.rows:\n            n += len(str(row))\n        return n\n\n\nprint(Report(range(600000)).width())\n",
+    );
+    p.write(
+        "bfa.toml",
+        &format!("[project]\nname = \"report\"\nlanguage = \"python\"\n\n[[workload]]\nname = \"report\"\nrun = [\"python3\", \"main.py\"]\n{PROOF}"),
+    );
+    let scan = p.expect(&["scan"], "measured");
+    let (t, hot) = (text(&scan), &scan["data"]["hottest"][0]);
+    assert!(scan["data"]["targets"].as_array().unwrap().is_empty() && t.contains("where the time goes") && t.contains("main.py:5"), "{t}");
+    assert!(hot["file"] == "main.py" && hot["line"] == 5 && hot["share"].as_f64().unwrap() > 0.5, "{hot}");
+    let (_, go, err) = p.bfa(&["go"]);
+    assert_eq!(go["outcome"], "needs-input", "{}\n{err}", text(&go));
+    let argv: Vec<&str> = go["actions"].as_array().unwrap().iter().find(|a| a["tool"] == "bfa_prepare").unwrap()["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .skip(1)
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let made = p.expect(&argv, "needs-edit");
+    assert!(text(&made).contains("width"), "{}", text(&made));
+}

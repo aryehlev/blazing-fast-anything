@@ -74,6 +74,14 @@ impl Response {
         }
         self
     }
+
+    /// Offers a workspace for an edit of the hottest function, where the scan found nothing that BFA can do itself.
+    pub fn act_by_hand(&mut self, s: &Session) {
+        if let Some(p) = hottest(s).first() {
+            self.act("Prepare a workspace to edit the hottest function by hand", "write", "bfa_prepare", json!({"session": s.id, "focus": p.function}));
+        }
+    }
+
     pub fn act(&mut self, title: &str, effect: &str, tool: &str, args: J) {
         let mut argv = vec!["bfa".to_string(), tool.trim_start_matches("bfa_").to_string()];
         if let J::Object(m) = &args {
@@ -798,16 +806,29 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
     let mut r = Response::new("scan", "measured", format!("session {id}: {} workload(s), {} target(s){top}", s.baselines.len(), s.targets.len()));
     r.session = Some(id.clone());
     r.data = json!({"session": id, "baselines": s.baselines, "targets": s.targets, "notes": s.notes});
-    r.act("Rank strategies for the hot functions", "read", "bfa_plan", json!({}));
     if let Some(t) = s.targets.first() {
+        r.act("Rank strategies for the hot functions", "read", "bfa_plan", json!({}));
         r.act("See the hottest function in detail", "read", "bfa_context", json!({"focus": t.function}));
         r.act("Optimize automatically", "runs", "bfa_go", json!({"auto": true}));
+    } else {
+        r.data["hottest"] = json!(hottest(&s));
+        r.act_by_hand(&s);
     }
     let text = context_text(&s, None, &cfg, &cx.store);
     Ok(r.with_text(text))
 }
 
 // ====================================================================== context
+/// The functions that take the most time, for a scan without a target.
+fn hottest(s: &Session) -> Vec<&Profiled> {
+    let mut hot: Vec<&Profiled> = s.profile.iter().filter(|p| p.share >= 0.01).collect();
+    hot.sort_by(|a, b| b.share.total_cmp(&a.share));
+    let mut seen = std::collections::HashSet::new();
+    hot.retain(|p| seen.insert(&p.function));
+    hot.truncate(5);
+    hot
+}
+
 fn context_text(s: &Session, focus: Option<&str>, cfg: &Config, store: &Store) -> String {
     let mut t = String::new();
     let _ = writeln!(t, "session {} — snapshot of {} ({} files)", s.id, s.root, s.files.len());
@@ -822,8 +843,16 @@ fn context_text(s: &Session, focus: Option<&str>, cfg: &Config, store: &Store) -
     }
     if s.targets.is_empty() {
         let _ = writeln!(t, "  no hot function that can be ported or has a built-in edit (raise the workload size, or use --whole)");
-    }
-    if focus.is_none() {
+        let hot = hottest(s);
+        if !hot.is_empty() {
+            let _ = writeln!(t, "\n  {:<38} {:>7} {:>7}  place", "where the time goes", "self", "total");
+        } else if s.baselines.iter().any(|b| b.observability != "workload") {
+            let _ = writeln!(t, "  the profile shows none of the project's functions at work");
+        }
+        for p in hot {
+            let _ = writeln!(t, "  {:<38} {:>7} {:>7}  {}:{}", p.function, pct(p.share), pct(p.total_share), p.file, p.line);
+        }
+    } else if focus.is_none() {
         let _ = writeln!(t, "\n  {:<38} {:>7} {:>7} {:>8} {:>9}  options", "function", "self", "total", "est. max", "replay");
         for x in &s.targets {
             let port = if x.lowerable { "port (exact lowering)" } else { "port (needs a kernel)" };

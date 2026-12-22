@@ -345,6 +345,9 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
         };
         let mut r = Response::new("go", outcome, format!("{why} (see `bfa context`, or pass --focus)"));
         r.act("See what the scan found", "read", "bfa_context", json!({"session": sid}));
+        if s.targets.is_empty() {
+            r.act_by_hand(&s);
+        }
         r.session = Some(sid);
         r.data = json!({"attempts": [], "notes": []});
         return Ok(r);

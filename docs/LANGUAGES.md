@@ -179,7 +179,7 @@ everything in it:
 | ruby | `TracePoint`, in every Ruby process the command starts, through `RUBYOPT` | every call |
 | lua | a hook every so many VM instructions, in every Lua process the command starts, through `LUA_INIT_5_4` | samples |
 | r | `Rprof`, in every R process the command starts, through `R_PROFILE_USER` | samples |
-| javascript | Node's own profiler (`--cpu-prof`), in every process the command starts; reads source maps | samples |
+| javascript | Node's own profiler (`--cpu-prof`), in every process the command starts, in two runs; reads source maps | samples |
 | php | a timer in each function, added while PHP loads the file | every call |
 | go | `runtime/pprof`, added to package `main` with `go build -overlay` | samples |
 | java | JDK Flight Recorder, through `JAVA_TOOL_OPTIONS` | samples |
@@ -191,6 +191,14 @@ In C, C++ and Rust, reading the clock takes longer than many a function does.
 Of a function that takes less than 200 ns, one call in about 32 is timed.
 What the timers themselves take is measured when the program starts, and left
 out.
+
+A sampling profiler sees what the compiler left of a program. V8 counts the
+samples of a function that it inlined for the caller, and so the function that
+takes all the time can be missing from the profile. The JavaScript pack runs
+the program twice: as it is, for how much time each line takes, and with
+inlining switched off, for whose lines they are. If your profiler has the same
+flaw, test with a small function that is called in a hot loop
+(`test_profiles.py` has four such programs).
 
 ## Edits in the language itself
 

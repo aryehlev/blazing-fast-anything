@@ -6,14 +6,18 @@ generated code. A place is looked up in the file's source map if it has one (a p
 and is then in a function of a source file, the innermost one with a name: a callback counts as part of the function
 that has it in it.
 
-Two things are put right, by the lines that the samples fell on:
+V8 leaves two kinds of functions out of its stacks, and counts their samples for others:
 
-* Built-in methods like `includes` run without a stack frame, and a sample taken in one lacks the function that called
-  it: V8 (since Node.js 20) counts it for the caller of that function, at the line of the call. When such a line calls a
-  function that calls built-in methods, and the profile has seen it there, the samples are given to it. Where lines say
-  nothing (a minified bundle is one line), they are if the caller has no loop, so takes no time itself.
-* A function that the compiler inlined is counted for its caller, but at its own lines: at lines, that is, which the
-  caller does not have.
+* A function that the compiler inlined into its caller (until V8 of Node.js 26 or so): its samples are its caller's, but
+  at its own lines. A small function in a hot loop can be missing altogether.
+* A function that calls a built-in method like `includes`, which has no stack frame: samples taken in the method count for
+  the caller of that function (since Node.js 20), at the line of the call. If the function is itself inlined, they
+  count for the caller of its caller.
+
+So the workload runs twice. The first run says how much time each line takes. In the second one nothing is inlined
+(frames.cjs), which changes the times but shows whose lines they are, and who calls whom. The time that the first run
+has for a function is then taken as a mixture of its own lines and those of the functions below it, and each gets the
+part that explains the lines best.
 """
 
 import base64
@@ -29,11 +33,13 @@ import urllib.parse
 import urllib.request
 
 INTERVAL_US = 500
+FRAMES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frames.cjs")
+DEEP = 5                    # so many functions are inlined into each other at most, about
 SKIP_DIRS = {"node_modules", "bfa_native", ".git", ".bfa"}
 B64 = {c: i for i, c in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")}
 
 
-def run(argv, root, timeout=3600):
+def run(argv, root, timeout=3600, inline=True):
     """([profile, ...] of the command's Node.js processes and threads, its run time in seconds)."""
     with tempfile.TemporaryDirectory(prefix="bfa-js-") as d:
         d = os.path.realpath(d)
@@ -45,12 +51,14 @@ def run(argv, root, timeout=3600):
                                timeout=timeout)
             return r.returncode, r.stderr.decode(errors="replace").strip(), time.perf_counter() - t0
         # Through the environment, every Node.js process that the command starts writes a profile (`npx tsx main.ts`).
-        options = " ".join([os.environ.get("NODE_OPTIONS", ""), *flags, f'"--cpu-prof-dir={d}"']).strip()
+        load = [] if inline else ["--require", FRAMES]
+        quoted = ['"%s"' % x.replace("\\", "\\\\").replace('"', '\\"') for x in (*load, f"--cpu-prof-dir={d}")]
+        options = " ".join([os.environ.get("NODE_OPTIONS", ""), *flags, *quoted]).strip()
         code, err, wall = start(argv, dict(os.environ, NODE_OPTIONS=options))
         if code and "is not allowed in NODE_OPTIONS" in err:
             if not re.fullmatch(r"node(?:js)?(?:-?\d+)?(?:\.exe)?", os.path.basename(argv[0])):
                 raise ValueError(f"this version of Node.js can only profile a `node ...` command (the workload is `{argv[0]} ...`)")
-            code, err, wall = start([argv[0], *flags, f"--cpu-prof-dir={d}", *argv[1:]], None)
+            code, err, wall = start([argv[0], *flags, *load, f"--cpu-prof-dir={d}", *argv[1:]], None)
         found = []
         for path in sorted(glob.glob(os.path.join(glob.escape(d), "*.cpuprofile"))):
             with open(path, encoding="utf-8") as fh:
@@ -59,6 +67,15 @@ def run(argv, root, timeout=3600):
             raise ValueError(f"the workload wrote no profile (exit {code}): {err[-1500:]}" if err or code else
                              "the workload wrote no profile: it does not run Node.js, or a signal stopped it")
         return found, wall
+
+
+def run_again(argv, root, wall):
+    """The profiles of a second run, in which nothing is inlined. None if the program cannot run twice, or is a great deal
+    slower that way: the first run then says what V8 makes of it."""
+    try:
+        return run(argv, root, timeout=30 + 10 * wall, inline=False)[0]
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
 
 
 def mappings(text):
@@ -235,30 +252,22 @@ class Places:
                          (t.toks[g.first].line, t.name_line(g))), best)
         return rel, best
 
-    def line(self, url, line):
-        """(script, the text of a line, from 1) if lines of the script tell its functions apart, or None."""
+    def calls(self, url, line):
+        """The names called on a line of a script (from 1), or None if the line says nothing."""
         hit = self.file(url)
         if not hit or self.changed or not 0 < line <= len(hit[1].starts):
             return None
         f = hit[1]
         text = f.text[f.starts[line - 1]:f.starts[line] if line < len(f.starts) else len(f.text)]
-        return (f, text) if len(text) <= 400 else None
+        return set(re.findall(r"([\w$]+)\s*(?:\?\.)?\(", text)) if len(text) <= 400 else None
 
-    def calls(self, url, line):
-        """The names called on a line of a script, or None if the line says nothing."""
-        hit = self.line(url, line)
-        return set(re.findall(r"([\w$]+)\s*(?:\?\.)?\(", hit[1])) if hit else None
-
-    def has_line(self, url, here, line):
-        """Whether the function `here` has a line of the script it ran in."""
-        hit = self.line(url, line)
-        there = hit[0].original(line - 1, 0) if hit else None
-        if not hit or there and there[0] != here[0]:
-            return False
-        if there:
-            line = there[1] + 1
-        t = self.source(here[0])
-        return t.toks[here[1].first].line <= line <= t.last_line(here[1])
+    def owner(self, frame):
+        """Whose time a frame's is: (file, function), (file, None) for the top level of a module, (None, ...) for a function
+        that is not the project's; and None for the frame's caller, whose part a built-in function or a callback is."""
+        if not frame["url"]:
+            return None
+        here = self.function(frame)
+        return None if here is CALLBACK else here or (None, self.key(frame))
 
     def words(self, here):
         """The words and what is called as a method in the function `here`."""
@@ -284,58 +293,185 @@ def begins(src, at, name):
                 or src.startswith("class", at))
 
 
-def lost_frames(nodes, own, places):
-    """Gives samples back to functions that V8 counts for their callers (see above)."""
-    def kids(n):
-        for c in n.get("children", ()):
-            there = places.function(nodes[c]["callFrame"])
-            if there and there is not CALLBACK and there[1]:
-                yield c, there
-    for n in nodes.values():
-        here = places.function(n["callFrame"])
-        if not here or here is CALLBACK or not own.get(n["id"]) or not n.get("hitCount"):
-            continue
-        children = dict(kids(n))
-        children.pop(n["id"], None)
-        children = {c: there for c, there in children.items() if there != here}
-        if not children:
-            continue
-        names = {c: last_part(nodes[c]["callFrame"]["functionName"]) for c in children}
-        methods = {c for c, there in children.items() if own.get(c) and places.words(there)[1]}
-        idle = not here[1] or not places.words(here)[0] & {"for", "while", "do"}
-        whole, hits = own[n["id"]], n["hitCount"]
-        for tick in n.get("positionTicks") or ():
-            to = [c for c in children if places.has_line(nodes[c]["callFrame"]["url"], children[c], tick["line"])]
-            if not to or here[1] and places.has_line(n["callFrame"]["url"], here, tick["line"]):
-                called = places.calls(n["callFrame"]["url"], tick["line"])
-                to = [c for c in methods if (idle if called is None else names[c] in called)]
-            if to:
-                part, all_of = whole * tick["ticks"] / hits, sum(own.get(c, 0) + 1 for c in to)
-                for c in to:
-                    own[c] = own.get(c, 0) + part * (own.get(c, 0) + 1) / all_of
-                own[n["id"]] -= part
+BUILT_IN = 0                # the "line" of what a function did in built-in methods
 
 
-def functions(profiles, places):
-    """[{file, function, self, total}] in seconds, hottest first."""
+class Tree:
+    """One profile: its nodes, whose they are, and the time that was spent in each."""
+
+    def __init__(self, profile, places):
+        self.places = places
+        places.add(profile["nodes"])
+        self.nodes = {n["id"]: n for n in profile["nodes"]}
+        self.up = {c: n["id"] for n in profile["nodes"] for c in n.get("children", ())}
+        self.owners = {i: places.owner(n["callFrame"]) for i, n in self.nodes.items()}
+        self.own = {}
+        for i, us in zip(profile.get("samples", ()), profile.get("timeDeltas", ())):
+            self.own[i] = self.own.get(i, 0) + max(0, us)
+
+    def top_down(self):
+        out = [i for i in self.nodes if i not in self.up]
+        for i in out:
+            out.extend(self.nodes[i].get("children", ()))
+        return out
+
+    def around(self, i):
+        """[(node, function, way)] from node `i` outwards: what it is in, and the functions from there down to it. Not
+        beyond a function that is on the way already."""
+        way, last = (), None
+        while i is not None:
+            f = self.owners[i]
+            if f:
+                if last and f != last:
+                    way = (last, *way)
+                if f in way or len(way) > DEEP:
+                    return
+                last = f
+                yield i, f, way
+            i = self.up.get(i)
+
+    def lines(self, i):
+        """{line: time} of a node."""
+        ticks, out = self.nodes[i].get("positionTicks") or (), {}
+        for x in ticks:             # a line can be there several times, once for each column
+            out[x["line"]] = out.get(x["line"], 0) + x["ticks"]
+        hits = sum(out.values())
+        return {line: self.own.get(i, 0) * n / hits for line, n in out.items()}
+
+    def called(self, i):
+        """{function: (its node, its name)} for the project's functions that node `i` calls."""
+        out = {}
+        for c in self.nodes[i].get("children", ()):
+            f = self.owners[c]
+            if f and f[0] and f[1] and f != self.owners[i]:
+                out[f] = c, last_part(self.nodes[c]["callFrame"]["functionName"])
+        return out
+
+    def in_built_ins(self, i, line, called):
+        """The functions among `called` that time on a line of node `i` is of, if it was spent in a built-in method."""
+        if not called:
+            return []
+        here = self.owners[i]
+        names = self.places.calls(self.nodes[i]["callFrame"]["url"], line)
+        if names is None and here[1] and self.places.words(here)[0] & {"for", "while", "do"}:
+            return []               # the line says nothing, and the caller may take the time itself
+        return [f for f, (_, name) in called.items() if names is None or name in names]
+
+
+class Exact:
+    """What a run says in which nothing was inlined: on which lines each function's time is, which functions run below it
+    and for how long, and what those that it calls itself are called."""
+
+    def __init__(self, profiles, places):
+        self.lines, self.below, self.names = {}, {}, {}
+        for p in profiles:
+            tree = Tree(p, places)
+            for i, f in tree.owners.items():
+                if not f:
+                    continue
+                called = tree.called(i) if f[0] else {}
+                self.names.setdefault(f, {}).update({g: name for g, (_, name) in called.items()})
+                for line, us in tree.lines(i).items():
+                    self.count(tree, i, (), f, line, us)
+                    to = [g for g in tree.in_built_ins(i, line, called) if places.words(g)[1]]
+                    for g in to:
+                        self.count(tree, i, (g,), g, BUILT_IN, us / len(to))
+
+    def count(self, tree, i, call, f, line, us):
+        mine = self.lines.setdefault(f, {})
+        mine[line] = mine.get(line, 0) + us
+        for here, way in {(here, (*way, *call)) for _, here, way in tree.around(i)}:
+            if way and here not in way:
+                below = self.below.setdefault(here, {})
+                below[way] = below.get(way, 0) + us
+
+    def calls_built_ins(self, f):
+        """Whether a function calls built-in methods, or one does that may be inlined into it."""
+        return any(BUILT_IN in self.lines[g] for g in [f, *(way[-1] for way in self.below.get(f, ()))] if g in self.lines)
+
+
+def mixture(lines, parts, guess):
+    """{(line, way): time}: whose the time on each of `lines` is most likely. `parts` has the lines of each way's function in
+    the exact run. `guess` is how much time each would take by that run, and counts as much as what the lines say:
+    inlined code can have its samples on other lines."""
+    size, given, weight = {way: sum(c.values()) for way, c in parts.items()}, {}, guess
+    for _ in range(40):
+        given = {}
+        for line, us in lines.items():
+            odds = {way: weight[way] * c[line] / size[way] for way, c in parts.items() if c.get(line)}
+            every = sum(odds.values())
+            for way, x in odds.items():
+                given[line, way] = us * x / every
+        weight = {way: guess[way] for way in parts}
+        for (_, way), us in given.items():
+            weight[way] += us
+    return given
+
+
+def settled(tree, exact):
+    """[(node, way, time)]: all time of a profile, by the node that has it and the functions below that it belongs to."""
+    own, out = dict(tree.own), []
+    every = sum(own.values())
+    found = {i: {} for i in tree.nodes}         # what each function below a node has of its own there
+    for i, us in own.items():
+        for k, _, way in tree.around(i):
+            found[k][way] = found[k].get(way, 0) + us
+    built_in = {}
+    for i in tree.top_down():
+        here = tree.owners[i]
+        if not here or not here[0] or own.get(i, 0) < every / 1000:
+            continue
+        lines = tree.lines(i)
+        # Functions that were inlined into this one.
+        below, mine = exact.below.get(here, {}), exact.lines.get(here, {})
+        if i in built_in:
+            lines[BUILT_IN] = built_in[i]
+        parts = {way: exact.lines[way[-1]] for way in below if any(exact.lines[way[-1]].get(x) for x in lines)}
+        if parts:
+            scale = sum(found[i].values()) / (sum(mine.values()) + sum(below.values()) or 1)
+            guess = {way: max(below[way] * scale - found[i].get(way, 0), 1) for way in parts}
+            parts = {way: parts[way] for way in sorted(parts, key=lambda way: -guess[way])[:40]}
+            if mine:
+                parts[()], guess[()] = mine, max(sum(mine.values()) * scale, 1)
+            for (line, way), us in mixture(lines, parts, guess).items():
+                if way:
+                    lines[line] -= us
+                    own[i] -= us
+                    out.append((i, way, us))
+        # Built-in methods, called by functions that this one calls.
+        called = {g: (None, name) for g, name in exact.names.get(here, {}).items()}
+        called.update(tree.called(i))
+        for line, us in lines.items():
+            to = tree.in_built_ins(i, line, called) if line != BUILT_IN and us > 0 else []
+            to = [g for g in to if exact.calls_built_ins(g) or tree.places.words(g)[1]]
+            for g in to:
+                part, c = us / len(to), called[g][0]
+                own[i] -= part
+                if c is None:
+                    out.append((i, (g,), part))
+                else:
+                    own[c] = own.get(c, 0) + part
+                    built_in[c] = built_in.get(c, 0) + part
+    return out + [(i, (), max(us, 0.0)) for i, us in own.items()]
+
+
+def functions(profiles, places, exact=()):
+    """[{file, function, self, total}] in seconds, hottest first. `exact`: the profiles of a run without inlining."""
     own_s, total_s = {}, {}
+    exact = Exact(exact, places)
     for p in profiles:
-        nodes = {n["id"]: n for n in p["nodes"]}
-        up = {c: n["id"] for n in p["nodes"] for c in n.get("children", ())}
-        places.add(p["nodes"])
-        own = {}
-        for i, us in zip(p.get("samples", ()), p.get("timeDeltas", ())):
-            own[i] = own.get(i, 0) + max(0, us)
-        lost_frames(nodes, own, places)
-        for i, us in own.items():
+        tree = Tree(p, places)
+        for i, way, us in settled(tree, exact):
             seen, first, k = set(), True, i
-            while k is not None:
-                frame = nodes[k]["callFrame"]
-                here = places.function(frame)
-                k = up.get(k)
-                if not frame["url"] or here is CALLBACK:
-                    continue            # a built-in function is part of the one that calls it
-                if here and here[1]:
+            above = list(reversed(way))
+            while above or k is not None:
+                if above:
+                    here = above.pop(0)
+                else:
+                    here, k = tree.owners[k], tree.up.get(k)
+                    if not here:
+                        continue            # a built-in function is part of the one that calls it
+                if here[0] and here[1]:
                     if first:
                         own_s[here] = own_s.get(here, 0) + us / 1e6
                     if here not in seen:

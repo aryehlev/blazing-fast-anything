@@ -6,7 +6,8 @@ description: Make a measured hot function faster in its own language with Blazin
 # Optimize in the same language
 
 1. Find the session with `bfa_history` and `bfa_status`, or run the
-   `bfa:profile` steps first. Work on a function from the scan's targets.
+   `bfa:profile` steps first. Work on a function from the scan's targets,
+   or without targets on one of `data.hottest`.
 2. If the scan names a built-in edit for the function (`recipe`), try it
    first: `bfa_go` with `same: true` and the `focus`. It is verified
    automatically. If it is verified, skip to step 6. For a function that
