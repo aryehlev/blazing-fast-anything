@@ -353,11 +353,11 @@ class LuaAdapter(bfa_host.HostAdapter):
         rows, seconds = {}, 0.0
         for one in map(json.loads, texts):
             seconds += one["seconds"]
-            step = one["seconds"] / max(one["samples"], 1)
+            wall -= one["lost"]         # what the probe took
             for fid, r in dict(one["functions"]).items():
                 f = rows.setdefault(fid, {"self": 0.0, "total": 0.0, "callers": set()})
-                f["self"] += r["self"] * step
-                f["total"] += r["total"] * step
+                f["self"] += r["self"]
+                f["total"] += r["total"]
                 f["callers"] |= set(r["callers"])
         whole = max(seconds, wall) or 1e-9
         ports = {f["function"] for f in self.functions()}
@@ -369,7 +369,7 @@ class LuaAdapter(bfa_host.HostAdapter):
                         "self_frac": f["self"] / whole, "cum_frac": min(1.0, f["total"] / whole),
                         "portable": fid in ports and file != entry and not test, "callers": sorted(f["callers"])[:8]})
         out.sort(key=lambda f: -f["self"])
-        return {"wall_s": wall, "profiled_s": seconds, "functions": out}
+        return {"wall_s": whole, "profiled_s": seconds, "functions": out}
 
     def capture(self, functions, run=None, limit=160, max_elems=1 << 16, seed=0, **_):
         self.functions()

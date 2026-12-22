@@ -273,6 +273,8 @@ replace. So:
 * time counts for the function whose text has the work, also where V8 inlined
   it into its caller or its time is all in a built-in method: JavaScript is
   profiled twice, as it is and without inlining;
+* what a profiler takes itself is left out, so that a function does not look
+  slower only because it is called often;
 * a scan that finds nothing to do says where the time goes, and offers a
   workspace to edit the hottest function by hand;
 * what an edit can gain is estimated for the whole command, with the time it

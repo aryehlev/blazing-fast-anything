@@ -24,6 +24,7 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
@@ -915,53 +916,225 @@ namespace BfaRunner
     }
 
     // ------------------------------------------------------------------ probes (profile, capture)
+    /// Counts and times the calls of methods. The books are those of the C and C++ packs' probe: of methods that take less
+    /// than 200 ns on average, one call in about 32 is timed and counts for the others; the others only keep the books
+    /// right. What the probes themselves take is measured first, and again every few milliseconds, because a machine's speed
+    /// can change; the clock that they read leaves it out. Each thread has books of its own. Times are in 1/1024 ticks.
     public static class Probe
     {
-        sealed class Frame { public int Id; public long Start; public long Child; }
-        sealed class Stat { public long Calls, Self, Total; public int Depth; public HashSet<int> Callers = new HashSet<int>(); }
+        const MethodImplOptions Fast = MethodImplOptions.AggressiveOptimization;    // as fast at the first call as later
 
-        [ThreadStatic] static List<Frame> stack;
-        static readonly object gate = new object();
-        static Stat[] stats = new Stat[0];
+        /// What a call must still know when it ends.
+        public struct Call
+        {
+            public long Start, Below;
+            public int Id, Up, Weight;
+            public bool Outer;
+        }
+
+        /// Of a method's calls within another call of it, or of the others.
+        struct Part
+        {
+            public long Sum;
+            public int Timed;
+            public byte Left, Each;
+        }
+
+        struct Row
+        {
+            public long Calls, Self, Total;
+            public int From;
+            public bool Open;
+            public Part Inner, Outer;
+            public HashSet<int> Callers;
+        }
+
+        sealed class Books
+        {
+            public int Run;
+            public int Top;             // the innermost method, from 1
+            public long Child, Lost;    // the time spent below the innermost call, and what the probes took
+            public long Due;            // when to measure the probes again, by the clock itself
+            public ulong Rand = 88172645463325252;
+            public Row[] Rows;
+        }
+
+        [ThreadStatic] static Books mine;
+        static readonly List<Books> all = new List<Books>();
+        static int run, methods;
+        static readonly long[] cost = new long[4];  // of a method's call of itself, of one not timed, of one timed; what that one sees
+        static long[] last = new long[4];           // the same, as measured last
+        static readonly long brief = Stopwatch.Frequency * 1024 / 5000000;      // 200 ns
+        static readonly long often = Stopwatch.Frequency / 200 * 1024;          // 5 ms
         public static Func<int, object[], bool> OnCapture;
 
         public static void Reset(int n)
         {
-            stats = new Stat[n];
-            for (int i = 0; i < n; i++) stats[i] = new Stat();
+            methods = n;
+            Array.Clear(cost, 0, cost.Length);
+            Array.Fill(last, long.MaxValue);
+            Measure(Start(), 32);
+            lock (all) all.Clear();
+            Start();
         }
 
-        public static long Enter(int id)
+        static Books Start()
         {
-            var s = stack ??= new List<Frame>();
-            var st = stats[id];
-            lock (gate)
+            lock (all)
             {
-                st.Calls++;
-                if (s.Count > 0) st.Callers.Add(s[s.Count - 1].Id);
-                st.Depth++;
+                if (mine != null && mine.Run == run) run++;     // Reset: a pool's threads still have the books of the last run
+                mine = new Books { Run = run, Rows = new Row[methods + 1] };    // room for one more, to measure the probes with
+                all.Add(mine);
             }
-            long now = Stopwatch.GetTimestamp();
-            s.Add(new Frame { Id = id, Start = now });
-            return now;
+            mine.Due = Stopwatch.GetTimestamp() * 1024 + often;
+            return mine;
         }
 
-        public static void Exit(int id, long t0)
+        [MethodImpl(Fast)]
+        static long Now(Books b) => Stopwatch.GetTimestamp() * 1024 - b.Lost;
+
+        /// How many calls the timed one stands for (17 to 48), and how many there are to the next one.
+        [MethodImpl(Fast)]
+        static int Next(Books b, ref Part p)
         {
-            long now = Stopwatch.GetTimestamp();
-            var s = stack;
-            if (s == null || s.Count == 0) return;
-            var f = s[s.Count - 1];
-            s.RemoveAt(s.Count - 1);
-            long elapsed = now - f.Start;
-            var st = stats[f.Id];
-            lock (gate)
+            int w = p.Each;
+            b.Rand ^= b.Rand << 13;
+            b.Rand ^= b.Rand >> 7;
+            b.Rand ^= b.Rand << 17;
+            p.Left = p.Each = (byte)(17 + (int)(b.Rand & 31));
+            return w;
+        }
+
+        [MethodImpl(Fast)]
+        public static void Enter(int id, out Call c)
+        {
+            var b = mine;
+            if (b == null || b.Run != run) b = Start();
+            ref Row r = ref b.Rows[id];
+            r.Calls++;
+            c.Start = 0;
+            c.Weight = 0;
+            c.Outer = false;
+            c.Below = b.Child;
+            int up = c.Up = b.Top;
+            if (up == id + 1)
             {
-                st.Self += elapsed - f.Child;
-                st.Depth--;
-                if (st.Depth == 0) st.Total += elapsed;
+                c.Id = -1;                      // calls itself: the call it is in is enough
+                return;
             }
-            if (s.Count > 0) s[s.Count - 1].Child += elapsed;
+            if (r.From != up) From(ref r, up);
+            c.Id = id;
+            b.Top = id + 1;
+            ref Part p = ref r.Inner;
+            if (!r.Open)
+            {
+                r.Open = c.Outer = true;
+                p = ref r.Outer;
+            }
+            if (p.Left == 0) c.Weight = 1;
+            else if (--p.Left == 0) c.Weight = Next(b, ref p);
+            else return;
+            c.Start = Now(b);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void From(ref Row r, int up)
+        {
+            r.From = up;
+            if (up > 0) (r.Callers ??= new HashSet<int>()).Add(up - 1);
+        }
+
+        [MethodImpl(Fast)]
+        public static void Leave(ref Call c)
+        {
+            var b = mine;
+            if (c.Id < 0)
+            {
+                b.Lost += cost[0];
+                return;
+            }
+            ref Row r = ref b.Rows[c.Id];
+            if (c.Weight != 0) Time(b, ref r, ref c, Now(b));
+            else
+            {
+                b.Child = c.Below;              // those that are timed count for it
+                b.Lost += cost[1];
+            }
+            b.Top = c.Up;
+            if (c.Outer) r.Open = false;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining | Fast)]
+        static void Time(Books b, ref Row r, ref Call c, long end)
+        {
+            ref Part p = ref (c.Outer ? ref r.Outer : ref r.Inner);
+            long took = end - c.Start - cost[3];
+            r.Self += c.Weight * (took - (b.Child - c.Below));
+            b.Child = c.Below + c.Weight * took;
+            if (c.Outer) r.Total += c.Weight * took;
+            p.Sum += took;
+            if (++p.Timed % 256 == 0)
+            {
+                if (p.Sum / 256 >= brief) p.Left = 0;
+                else if (p.Left == 0) Next(b, ref p);
+                p.Sum = 0;
+            }
+            end += b.Lost;
+            b.Lost += cost[2];
+            if (end > b.Due) Measure(b, 3);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining | Fast)]
+        static void Bare() { }
+
+        [MethodImpl(MethodImplOptions.NoInlining | Fast)]
+        static void Noted()
+        {
+            Enter(methods, out Call c);
+            try { }
+            finally { Leave(ref c); }
+        }
+
+        /// The least of some rounds of calls of an empty method, without and with the probes; and the smaller of the last
+        /// two results, because a method that seems slower than it is does less harm than one that is missing. In a real
+        /// program the processor does a little of it at the same time, so an eighth is left of calls that are not timed.
+        [MethodImpl(MethodImplOptions.NoInlining | Fast)]
+        static void Measure(Books b, int rounds)
+        {
+            const int calls = 240;
+            ref Row r = ref b.Rows[methods];
+            var found = new long[4];
+            long bare = 0, since = Stopwatch.GetTimestamp(), child = b.Child, lost = b.Lost;
+            int top = b.Top;
+            b.Due = long.MaxValue;
+            for (int kind = -1; kind < 3; kind++)
+            {
+                long best = long.MaxValue;
+                for (int round = 0; round < rounds; round++)
+                {
+                    r.Self = 0;
+                    r.Outer = new Part { Left = (byte)(kind == 1 ? 255 : 0) };
+                    b.Top = kind == 0 ? methods + 1 : 0;
+                    long t = Stopwatch.GetTimestamp();
+                    for (int i = 0; i < calls; i++)
+                    {
+                        if (kind < 0) Bare();
+                        else Noted();
+                    }
+                    t = (Stopwatch.GetTimestamp() - t) * 1024 / calls;
+                    if (t >= best) continue;
+                    best = t;
+                    if (kind == 2) found[3] = r.Self / calls + cost[3];     // `Time` took off what it was before
+                }
+                if (kind < 0) bare = best;
+                else found[kind] = best > bare ? (best - bare) * (kind == 2 ? 8 : 7) / 8 : 0;
+            }
+            for (int i = 0; i < found.Length; i++) cost[i] = Math.Min(found[i], last[i]);
+            last = found;
+            b.Top = top;
+            b.Child = child;
+            b.Lost = lost + (Stopwatch.GetTimestamp() - since) * 1024;
+            b.Due = Stopwatch.GetTimestamp() * 1024 + often;
         }
 
         public static void Capture(int id, object[] args)
@@ -969,10 +1142,24 @@ namespace BfaRunner
             OnCapture?.Invoke(id, args);
         }
 
+        /// What the probes took in this thread, in ticks.
+        public static long Lost => mine.Lost / 1024;
+
         public static (long Calls, long Self, long Total, int[] Callers) Read(int id)
         {
-            var st = stats[id];
-            return (st.Calls, st.Self, st.Total, st.Callers.ToArray());
+            long calls = 0, self = 0, total = 0;
+            var callers = new HashSet<int>();
+            lock (all)
+                foreach (var b in all)
+                {
+                    var r = b.Rows[id];
+                    calls += r.Calls;
+                    self += r.Self;
+                    total += r.Total;
+                    if (r.Callers != null) callers.UnionWith(r.Callers);
+                }
+            self = Math.Max(0, self / 1024);
+            return (calls, self, Math.Max(self, total / 1024), callers.ToArray());
         }
     }
 
@@ -1000,7 +1187,8 @@ namespace BfaRunner
             if (body == null)
             {
                 var e = visited.ExpressionBody.Expression;
-                body = SyntaxFactory.Block(isVoid ? (StatementSyntax)SyntaxFactory.ExpressionStatement(e) : SyntaxFactory.ReturnStatement(e));
+                body = SyntaxFactory.Block(e is ThrowExpressionSyntax thrown ? SyntaxFactory.ThrowStatement(thrown.Expression)
+                    : isVoid ? (StatementSyntax)SyntaxFactory.ExpressionStatement(e) : SyntaxFactory.ReturnStatement(e));
             }
             if (want != null)
             {
@@ -1016,10 +1204,11 @@ namespace BfaRunner
             bool portable = m.Modifiers.Any(t => t.IsKind(SyntaxKind.StaticKeyword)) && m.SyntaxTree.FilePath != entryFile
                 && m.Identifier.Text != "Main";
             Methods.Add((id, m.SyntaxTree.FilePath, Ids.Line(m), m.Identifier.Text, portable));
-            var enter = SyntaxFactory.ParseStatement($"long __bfa_t0 = global::BfaRunner.Probe.Enter({k});");
+            var call = SyntaxFactory.ParseStatement("global::BfaRunner.Probe.Call __bfa_call;");
+            var enter = SyntaxFactory.ParseStatement($"global::BfaRunner.Probe.Enter({k}, out __bfa_call);");
             var tryStmt = SyntaxFactory.TryStatement(body, default,
-                SyntaxFactory.FinallyClause(SyntaxFactory.Block(SyntaxFactory.ParseStatement($"global::BfaRunner.Probe.Exit({k}, __bfa_t0);"))));
-            return visited.WithBody(SyntaxFactory.Block(enter, tryStmt)).WithExpressionBody(null).WithSemicolonToken(default);
+                SyntaxFactory.FinallyClause(SyntaxFactory.Block(SyntaxFactory.ParseStatement("global::BfaRunner.Probe.Leave(ref __bfa_call);"))));
+            return visited.WithBody(SyntaxFactory.Block(call, enter, tryStmt)).WithExpressionBody(null).WithSemicolonToken(default);
         }
     }
 
@@ -1478,7 +1667,8 @@ namespace BfaRunner
                 foreach (var t in Compiler.Trees().Where(t => ProjectFile(t.FilePath))) ins.Visit(t.GetRoot());
             }
             Probe.Reset(ins.Methods.Count);
-            double wall = RunWorkload(build.Assembly, args);
+            double tick = 1.0 / Stopwatch.Frequency;
+            double wall = RunWorkload(build.Assembly, args) - Probe.Lost * tick;
             var rows = new List<(int K, long Calls, long Self, long Total, int[] Callers)>();
             long totalSelf = 0;
             for (int k = 0; k < ins.Methods.Count; k++)
@@ -1488,7 +1678,6 @@ namespace BfaRunner
                 rows.Add((k, r.Calls, r.Self, r.Total, r.Callers));
                 totalSelf += r.Self;
             }
-            double tick = 1.0 / Stopwatch.Frequency;
             double total = Math.Max(1, totalSelf);
             var funcs = new JsonArray();
             foreach (var r in rows.OrderByDescending(r => r.Self))

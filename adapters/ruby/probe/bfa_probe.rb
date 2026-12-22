@@ -43,42 +43,101 @@ module BfaProbe
     # ---------------------------------------------------------- profile
     # Times of the project's methods; what a library does for a method is part of it, and so is code without a file of its
     # own (`eval`).
+    #
+    # The program stands still while a call is noted down: that takes a microsecond, and many a method less. `lost` is
+    # what it took so far in each thread, and the program's time is the clock's without it. Ruby's own work before the
+    # block and after it cannot be seen from within. It is measured on an empty method first, as a multiple of what the
+    # block takes for a method's end, because a machine's speed can change while a program runs: `inner` is the part
+    # between the notes of a call's start and end, `outer` all of it (in 1/1024).
     def profile(_plan)
       mine = Hash.new { |h, path| h[path] = (file = full(path)).start_with?("#{@root}/") && File.file?(file) }
       stats = {}.compare_by_identity
       stacks = {}.compare_by_identity
       clock = Process::CLOCK_MONOTONIC
+      lost = Hash.new(0).compare_by_identity
+      inner = outer = within = ends = 0
       tp = TracePoint.new(:call, :return) do |t|
-        next unless mine[t.path]
-        now = Process.clock_gettime(clock, :nanosecond)
-        fiber = Fiber.current           # each has a stack of its own, and so has each thread
-        stack = stacks[fiber]
-        if t.event == :call
-          s = (stats[t.defined_class] ||= {})[t.method_id] ||= Stat.new(t.path, t.lineno, 0, 0, 0, 0, {}.compare_by_identity)
-          stack ||= stacks[fiber] = []
-          s.calls += 1
-          s.depth += 1
-          s.callers[stack.last[0]] = true unless stack.empty?
-          stack << [s, now, 0]
-        elsif stack
-          s, since, inside = stack.pop
-          took = now - since
-          s.self += took - inside
-          s.depth -= 1
-          s.total += took if s.depth.zero?
-          if stack.empty? then stacks.delete(fiber) else stack.last[2] += took end
+        since = Process.clock_gettime(clock, :nanosecond)
+        thread = Thread.current
+        now = since - lost[thread]
+        called = t.event == :call
+        if mine[t.path]
+          fiber = Fiber.current         # each has a stack of its own, and so has each thread
+          stack = stacks[fiber]
+          if called
+            s = (stats[t.defined_class] ||= {})[t.method_id] ||= Stat.new(t.path, t.lineno, 0, 0, 0, 0, {}.compare_by_identity)
+            stack ||= stacks[fiber] = []
+            s.calls += 1
+            s.depth += 1
+            s.callers[stack.last[0]] = true unless stack.empty?
+            stack << [s, now, 0]
+          elsif stack
+            s, began, inside = stack.pop
+            took = now - began - within
+            s.self += took - inside
+            s.depth -= 1
+            s.total += took if s.depth.zero?
+            if stack.empty? then stacks.delete(fiber) else stack.last[2] += took end
+          end
         end
+        spent = Process.clock_gettime(clock, :nanosecond) - since
+        unless called
+          ends += spent
+          within = spent * inner >> 10
+          spent += spent * outer >> 10
+        end
+        lost[thread] += spent
       end
+      mine[__FILE__] = true
+      inner, outer = cost(tp, clock, stats) { [lost[Thread.current], ends] }
+      mine.delete(__FILE__)
+      stats.clear
+      stacks.clear
+      lost.clear
+      within = 0
       at_the_end("profile") do
         tp.disable
         ids = {}.compare_by_identity
         stats.each { |owner, by_name| by_name.each { |name, s| ids[s] = id_of(owner, name) } }
-        ids.map do |s, id|
+        methods = ids.map do |s, id|
           {"function" => id, "file" => full(s.path), "line" => s.line, "calls" => s.calls, "self" => s.self, "total" => s.total,
            "callers" => s.callers.keys.map { |c| ids[c] }}
         end
+        {"lost" => lost[Thread.main], "methods" => methods}
       end
       tp.enable
+    end
+
+    def nothing(x) = x
+
+    def nothings(count)
+      i = 0
+      while i < count
+        nothing(i)
+        i += 1
+      end
+    end
+
+    # What a traced call takes beside the work in the block, as multiples of what the block takes for its end: [between
+    # its two notes, all of it], in 1/1024. The middle of some rounds.
+    def cost(tracer, clock, stats)
+      count = 500
+      rounds = Array.new(9) do
+        since = Process.clock_gettime(clock, :nanosecond)
+        nothings(count)
+        plain = Process.clock_gettime(clock, :nanosecond) - since
+        stats.clear
+        tracer.enable
+        lost, ends = yield
+        since = Process.clock_gettime(clock, :nanosecond)
+        nothings(count)
+        all = Process.clock_gettime(clock, :nanosecond) - since
+        now_lost, now_ends = yield
+        tracer.disable
+        took = [now_ends - ends, 1].max
+        [(stats.each_value.first[:nothing].self << 10) / took, (all - (now_lost - lost) - plain << 10) / took]
+      end
+      rounds.transpose.map { |x| x.sort[x.size / 2].clamp(0, nil) }
     end
 
     def id_of(owner, name)

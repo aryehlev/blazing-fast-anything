@@ -512,8 +512,8 @@ class PhpAdapter(bfa_host.HostAdapter):
             self.functions()
         res, ids, script = self._instrumented(
             "profile", run, lambda n, f: (f"\\BfaProf::e({n});try{{", f"}}finally{{\\BfaProf::x({n});}}"), {})
-        calls, selfs, totals = self._by_id(res.get("calls")), self._by_id(res.get("self")), \
-            self._by_id(res.get("total"))
+        calls, totals = self._by_id(res.get("calls")), self._by_id(res.get("total"))
+        selfs = {n: max(0, s) for n, s in self._by_id(res.get("self")).items()}
         callers = self._by_id(res.get("callers"))
         profiled = sum(selfs.values()) or 1
         whole = max(profiled, res.get("wall_s", 0.0) * 1e9)     # with what the script does outside of functions
@@ -522,7 +522,8 @@ class PhpAdapter(bfa_host.HostAdapter):
             if n not in calls:
                 continue
             portable = self._callable(rel, f, script) and not rel.endswith(("Test.php", "_test.php"))
-            s, t = selfs.get(n, 0), totals.get(n, 0)
+            s = selfs.get(n, 0)
+            t = max(s, totals.get(n, 0))
             funcs.append({"function": f.function, "file": rel, "name": f.name, "line": f.line,
                           "calls": calls[n], "self": s / 1e9, "total": t / 1e9, "self_frac": s / whole,
                           "cum_frac": min(1.0, t / whole), "portable": portable,

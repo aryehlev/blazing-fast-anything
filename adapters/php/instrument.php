@@ -239,7 +239,15 @@ final class BfaInstrumentStream
     }
 }
 
-/** Call statistics: enter/leave pairs with nanosecond clocks. */
+/**
+ * Call statistics: enter/leave pairs with nanosecond clocks.
+ *
+ * Noting a call down takes longer than many a function does, and the program stands still meanwhile: `$lost` is what it
+ * took so far, and the program's time is the clock's without it. What is before the first look at the clock and after
+ * the last one is measured on an empty function first, as a multiple of what the note of a call's end takes, because a
+ * machine's speed can change while a program runs: `$inner` is the part between the notes of a call's start and end,
+ * `$outer` all of it (in 1/1024).
+ */
 final class BfaProf
 {
     public static array $calls = [];
@@ -248,28 +256,34 @@ final class BfaProf
     public static array $depth = [];
     public static array $callers = [];
     public static array $stack = [];   // [id, start, child time]
+    public static int $lost = 0;
+    private static int $ends = 0;
+    private static int $within = 0;
+    private static int $inner = 0;
+    private static int $outer = 0;
 
     public static function e(int $id): void
     {
-        $now = hrtime(true);
+        $since = hrtime(true);
         $top = self::$stack ? self::$stack[count(self::$stack) - 1][0] : null;
         self::$calls[$id] = (self::$calls[$id] ?? 0) + 1;
         if ($top !== null && count(self::$callers[$id] ?? []) < 16) {
             self::$callers[$id][$top] = true;
         }
         self::$depth[$id] = (self::$depth[$id] ?? 0) + 1;
-        self::$stack[] = [$id, $now, 0];
+        self::$stack[] = [$id, $since - self::$lost, 0];
+        self::$lost += hrtime(true) - $since;
     }
 
     public static function x(int $id): void
     {
-        $now = hrtime(true);
+        $since = hrtime(true);
         $top = array_pop(self::$stack);
         if ($top === null) {
             return;
         }
         [$tid, $start, $child] = $top;
-        $el = $now - $start;
+        $el = $since - self::$lost - $start - self::$within;
         self::$self[$tid] = (self::$self[$tid] ?? 0) + $el - $child;
         self::$depth[$tid]--;
         if (self::$depth[$tid] === 0) {
@@ -278,6 +292,54 @@ final class BfaProf
         if (self::$stack) {
             self::$stack[count(self::$stack) - 1][2] += $el;
         }
+        $spent = hrtime(true) - $since;
+        self::$ends += $spent;
+        self::$within = $spent * self::$inner >> 10;
+        self::$lost += $spent + ($spent * self::$outer >> 10);
+    }
+
+    private static function plain($x)
+    {
+        return $x;
+    }
+
+    private static function noted($x)
+    {
+        \BfaProf::e(-1);
+        try {
+            return $x;
+        } finally {
+            \BfaProf::x(-1);
+        }
+    }
+
+    /** The middle of some rounds, called by a function that is noted too, as most are. */
+    public static function measure(): void
+    {
+        $inner = $outer = [];
+        for ($round = 0; $round < 15; $round++) {
+            self::e(-2);
+            $since = hrtime(true);
+            for ($i = 0; $i < 500; $i++) {
+                self::plain($i);
+            }
+            $plain = hrtime(true) - $since;
+            self::$self = [];
+            self::$lost = self::$ends = 0;
+            $since = hrtime(true);
+            for ($i = 0; $i < 500; $i++) {
+                self::noted($i);
+            }
+            $rest = hrtime(true) - $since - self::$lost - $plain;
+            self::$stack = [];
+            $inner[] = max(0, intdiv(self::$self[-1] << 10, max(1, self::$ends)));
+            $outer[] = max(0, intdiv($rest << 10, max(1, self::$ends)));
+        }
+        sort($inner);
+        sort($outer);
+        [self::$inner, self::$outer] = [$inner[7], $outer[7]];
+        self::$calls = self::$self = self::$total = self::$depth = self::$callers = [];
+        self::$lost = self::$within = 0;
     }
 }
 
@@ -394,10 +456,13 @@ final class BfaCap
     BfaCap::$limit = (int)($cfg['limit'] ?? 160);
     BfaCap::$maxElems = (int)($cfg['max_elems'] ?? 65536);
     BfaCap::$rng = ((int)($cfg['seed'] ?? 0) * 2654435761 + 88172645463325252) | 1;
+    if ($cfg['mode'] === 'profile') {
+        BfaProf::measure();
+    }
     $t0 = hrtime(true);
     register_shutdown_function(static function () use ($cfg, $t0) {
         stream_wrapper_restore('file');
-        $wall = (hrtime(true) - $t0) / 1e9;
+        $wall = (hrtime(true) - $t0 - BfaProf::$lost) / 1e9;
         if ($cfg['mode'] === 'profile') {
             $out = ['wall_s' => $wall, 'calls' => BfaProf::$calls, 'self' => BfaProf::$self,
                     'total' => BfaProf::$total,

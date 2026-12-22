@@ -37,6 +37,7 @@ import bfa_edits  # noqa: E402
 import bfa_glue  # noqa: E402
 import bfa_lower  # noqa: E402
 import bfa_pyedits  # noqa: E402
+import bfa_pyprofile  # noqa: E402
 import bfa_replay  # noqa: E402
 import bfa_runtime  # noqa: E402
 
@@ -356,6 +357,7 @@ class Adapter(bfa_edits.Edits):
 
     def profile(self, script=None, module=None, args=None, **_):
         entry = self._entry_file(script, module)
+        before = bfa_pyprofile.costs()
         prof = cProfile.Profile()
         t0 = time.perf_counter()
         prof.enable()
@@ -365,7 +367,10 @@ class Adapter(bfa_edits.Edits):
             prof.disable()
         wall = time.perf_counter() - t0
         stats = pstats.Stats(prof).stats
-        total = sum(tt for (_cc, _nc, tt, _ct, _callers) in stats.values()) or 1e-12
+        everything = sum(x[2] for x in stats.values())
+        stats = bfa_pyprofile.settled(stats, bfa_pyprofile.least(before, bfa_pyprofile.costs()))
+        total = sum(x[2] for x in stats.values()) or 1e-12
+        wall = max(total, wall - (everything - total))
         rows = {}
         for (filename, line, name), (_cc, nc, tt, ct, callers) in stats.items():
             if not filename.startswith(self.root + os.sep):

@@ -150,7 +150,7 @@ for a workload that ran in a second.
 
 `profile` answers one question: in which of the project's functions does the
 program spend its time? It decides what BFA works on, so a function that it
-leaves out is never made faster. Four rules came out of comparing BFA with
+leaves out is never made faster. Five rules came out of comparing BFA with
 other tools on their own example programs, most of which are one script with
 everything in it:
 
@@ -160,6 +160,9 @@ everything in it:
   `portable: false`. They can still be edited in their own language.
 * **A function without a name counts for the one around it.** The time of a
   callback, a block or a lambda belongs to the function whose text has it.
+* **What a built-in function does counts for its caller.** A program can have
+  all its time in `sort`, `find` or `join`, and only the function that calls
+  them can do something about it. Weigh samples by time, not by instructions.
 * **Run the program as it is**: the workload's own command and environment,
   and the build that `[checks] build` names. A script knows whether it was
   started as a program (`if (sys.nframe() == 0)` in R, `$0 == __FILE__` in
@@ -171,7 +174,7 @@ everything in it:
   their calls. Load no library there that the program may want in another
   version.
 * **Prefer sampling.** A profiler that stops at every call makes small
-  functions look expensive.
+  functions look expensive. If yours does, leave out what it takes itself.
 
 | Pack | Measures with | Kind |
 |---|---|---|
@@ -183,22 +186,31 @@ everything in it:
 | php | a timer in each function, added while PHP loads the file | every call |
 | go | `runtime/pprof`, added to package `main` with `go build -overlay` | samples |
 | java | JDK Flight Recorder, through `JAVA_TOOL_OPTIONS` | samples |
-| csharp | a timer in each method, in the program compiled in memory | every call |
+| csharp | a timer in each method, in the program compiled in memory | every call, small methods some |
 | c, cpp | a timer in each function, in a copy that the project's own build builds | every call, small functions some |
 | rust | the same, in every crate of the package or workspace | every call, small functions some |
 
-In C, C++ and Rust, reading the clock takes longer than many a function does.
-Of a function that takes less than 200 ns, one call in about 32 is timed.
-What the timers themselves take is measured when the program starts, and left
-out.
+Noting down a call takes longer than many a function does. In a program that
+calls some tiny function often, a loop with half of the time can seem to have
+a twentieth of it. So the packs that stop at every call measure what that
+takes, on empty calls, and leave it out of the times and of the program's run
+time. Lua's does the same with the count of instructions that its samples
+need. In C#, C, C++ and Rust, of a function that takes less than 200 ns only
+one call in about 32 is timed. A machine's speed can change between that
+measurement and the program, so measure again at the end or in between, and
+rather take off too little: a function that seems slower than it is does less
+harm than one that is missing. `test_profiles.py` has programs that know how
+long their parts take.
 
 A sampling profiler sees what the compiler left of a program. V8 counts the
-samples of a function that it inlined for the caller, and so the function that
-takes all the time can be missing from the profile. The JavaScript pack runs
-the program twice: as it is, for how much time each line takes, and with
-inlining switched off, for whose lines they are. If your profiler has the same
-flaw, test with a small function that is called in a hot loop
-(`test_profiles.py` has four such programs).
+samples of a function that it inlined for the caller, and those of a built-in
+method like `includes` for the caller of the function that calls it. So the
+function that takes all the time can be missing from the profile, which then
+shows its caller, a library or Node.js itself. The JavaScript pack runs the
+program twice: as it is, for how much time each line takes, and with inlining
+switched off, for whose lines they are. If your profiler has the same flaws,
+test with a small function that is called in a hot loop, and call that loop
+from different places (`INLINED` in `test_profiles.py` has such programs).
 
 ## Edits in the language itself
 

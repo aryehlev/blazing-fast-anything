@@ -840,7 +840,7 @@ class RustAdapter(bfa_host.HostAdapter):
         if not runs:
             raise ValueError("the instrumented program wrote no profile: the workload must run what its own command or "
                              "`[checks] build` builds, and end with a return from main or std::process::exit")
-        time_s = max(wall - sum(x["lost_ns"] for x in runs) / 1e9, 1e-9)      # without what the measuring took
+        wall = max(wall - sum(x["lost_ns"] for x in runs) / 1e9, 1e-9)        # without what the measuring took
         funcs = []
         for k, row in enumerate(rows):
             calls, self_s, total_s = (sum(x["functions"][k][key] for x in runs) for key in ("calls", "self_ns", "total_ns"))
@@ -848,7 +848,7 @@ class RustAdapter(bfa_host.HostAdapter):
                 total_s = max(total_s / 1e9, 0.0)
                 self_s = min(max(self_s / 1e9, 0.0), total_s)       # threads: `total` is while any of them was in it
                 funcs.append({**row, "calls": calls, "self": self_s, "total": total_s,
-                              "self_frac": min(1.0, self_s / time_s), "cum_frac": min(1.0, total_s / time_s), "callers": []})
+                              "self_frac": min(1.0, self_s / wall), "cum_frac": min(1.0, total_s / wall), "callers": []})
         funcs.sort(key=lambda x: -x["self"])
         return {"wall_s": wall, "profiled_s": sum(f["self"] for f in funcs), "functions": funcs}
 

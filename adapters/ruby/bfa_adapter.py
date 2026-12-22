@@ -183,8 +183,9 @@ class RubyAdapter(bfa_host.HostAdapter):
         at = {(rel, d["line"]): fid for fid, (rel, d) in self.index.items()}
         entry = next((os.path.normpath(a) for a in (run or [])[1:] if os.path.isfile(os.path.join(self.root, a))), None)
         texts, wall = self._probed(run, "profile")
-        rows = {}
-        for r in (r for text in texts for r in json.loads(text)):
+        found, rows = [json.loads(text) for text in texts], {}
+        lost = sum(p["lost"] for p in found) / 1e9      # what the probe took
+        for r in (r for p in found for r in p["methods"]):
             rel = os.path.relpath(r["file"], self.root)
             fid = at.get((rel, r["line"])) or r["function"]
             if not fid or set(rel.split(os.sep)[:-1]) & {".bfa", "bfa_native", "vendor", ".bundle"}:
@@ -195,13 +196,16 @@ class RubyAdapter(bfa_host.HostAdapter):
             f["self"] += r["self"] / 1e9
             f["total"] += r["total"] / 1e9
             f["callers"] |= set(r["callers"]) - {None, fid}
+        for f in rows.values():
+            f["self"] = max(0.0, f["self"])
+            f["total"] = max(f["self"], f["total"])
         measured = sum(f["self"] for f in rows.values())
-        whole = max(measured, wall) or 1e-9         # with what the program does outside of the project's methods
+        whole = max(measured, wall - lost) or 1e-9      # with what the program does outside of the project's methods
         for f in rows.values():
             base = os.path.basename(f["file"])
             f.update(self_frac=f["self"] / whole, cum_frac=min(1.0, f["total"] / whole), callers=sorted(f["callers"])[:8],
                      portable=f["file"] != entry and not base.startswith("test_") and not base.endswith(("_test.rb", "_spec.rb")))
-        return {"wall_s": wall, "profiled_s": measured, "functions": sorted(rows.values(), key=lambda f: -f["self"])}
+        return {"wall_s": whole, "profiled_s": measured, "functions": sorted(rows.values(), key=lambda f: -f["self"])}
 
     def capture(self, functions, run=None, limit=160, max_elems=1 << 16, seed=0, **_):
         if any(f not in self.index for f in functions):

@@ -155,9 +155,8 @@ fn pct(x: f64) -> String {
 }
 
 /// Amdahl limit of the workload's command if the function's inclusive time
-/// went to zero. It is a rough estimate: deterministic profiling inflates
-/// per-call overhead, so a fast rewrite can beat it, and native call overhead
-/// can fall short of it.
+/// went to zero. It is an estimate: what a profiler that stops at every call
+/// takes itself is left out, but not to the last nanosecond.
 pub fn est_max(t: &Target) -> f64 {
     let share = t.total_share * (1.0 - t.outside);
     if share >= 1.0 {

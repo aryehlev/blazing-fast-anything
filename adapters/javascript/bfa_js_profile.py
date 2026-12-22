@@ -12,12 +12,14 @@ V8 leaves two kinds of functions out of its stacks, and counts their samples for
   at its own lines. A small function in a hot loop can be missing altogether.
 * A function that calls a built-in method like `includes`, which has no stack frame: samples taken in the method count for
   the caller of that function (since Node.js 20), at the line of the call. If the function is itself inlined, they
-  count for the caller of its caller.
+  count for the caller of its caller. That can be a library, or the part of Node.js that runs modules, timers and what
+  comes after an `await`; or nothing at all, which the profile calls "(program)".
 
 So the workload runs twice. The first run says how much time each line takes. In the second one nothing is inlined
 (frames.cjs), which changes the times but shows whose lines they are, and who calls whom. The time that the first run
 has for a function is then taken as a mixture of its own lines and those of the functions below it, and each gets the
-part that explains the lines best.
+part that explains the lines best. Time that a caller has only in the first run, and between two samples of the same
+function that it calls, was spent in built-in methods below that function.
 """
 
 import base64
@@ -70,8 +72,8 @@ def run(argv, root, timeout=3600, inline=True):
 
 
 def run_again(argv, root, wall):
-    """The profiles of a second run, in which nothing is inlined. None if the program cannot run twice, or is a great deal
-    slower that way: the first run then says what V8 makes of it."""
+    """The profiles of a second run, in which nothing is inlined. None of them if the program cannot run twice, or is a
+    great deal slower that way: the first run then says what V8 makes of it."""
     try:
         return run(argv, root, timeout=30 + 10 * wall, inline=False)[0]
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -297,7 +299,7 @@ BUILT_IN = 0                # the "line" of what a function did in built-in meth
 
 
 class Tree:
-    """One profile: its nodes, whose they are, and the time that was spent in each."""
+    """One profile: its nodes, whose they are, and the time that was spent in each, or for each in built-in methods."""
 
     def __init__(self, profile, places):
         self.places = places
@@ -305,9 +307,79 @@ class Tree:
         self.nodes = {n["id"]: n for n in profile["nodes"]}
         self.up = {c: n["id"] for n in profile["nodes"] for c in n.get("children", ())}
         self.owners = {i: places.owner(n["callFrame"]) for i, n in self.nodes.items()}
-        self.own = {}
-        for i, us in zip(profile.get("samples", ()), profile.get("timeDeltas", ())):
-            self.own[i] = self.own.get(i, 0) + max(0, us)
+        self.own, self.built_in, self.when = {}, {}, {}
+        nowhere = {i for i, n in self.nodes.items() if n["callFrame"]["functionName"] in ("(garbage collector)", "(program)")
+                   and not n["callFrame"]["url"]}
+        self.runs = []          # [node, time] of the samples that follow each other
+        for k, (i, us) in enumerate(zip(profile.get("samples", ()), profile.get("timeDeltas", ()))):
+            us = max(0, us)
+            self.own[i] = self.own.get(i, 0) + us
+            self.when.setdefault(i, []).append(k)
+            if self.runs and self.runs[-1][0] == i:
+                self.runs[-1][1] += us
+            else:
+                self.runs.append([i, us])
+        self.program = next((i for i in nowhere if self.nodes[i]["callFrame"]["functionName"] == "(program)"), None)
+        self.garbage = nowhere - {self.program}
+        # Node.js itself takes next to no time where it runs a program's code.
+        for i in list(self.own):
+            f = self.nodes[i]["callFrame"]
+            if not self.of_project(i) and (f["url"].startswith("node:") or not f["url"] and not self.below_project(i)):
+                for c, us in self.between(i).items():
+                    self.built_in[c] = self.built_in.get(c, 0) + us
+                    self.own[i] -= us
+
+    def of_project(self, i):
+        return bool((self.owners[i] or (None,))[0])
+
+    def below_project(self, i):
+        while i in self.up:
+            i = self.up[i]
+            if self.of_project(i):
+                return True
+        return False
+
+    def between(self, i):
+        """{node: time}: what node `i` has between two samples of the same function of the project that it calls (or, for
+        "(program)", that nothing calls), or of what that one calls."""
+        calls = self.nodes[self.up.get(i, i) if i == self.program else i].get("children", ())
+        under = {n: c for c in calls if self.of_project(c) for n in self.subtree(c)}
+        out = {}
+        if under:
+            skip = self.garbage if i == self.program else self.garbage | {self.program}
+            last, mine = None, 0
+            for n, us in self.runs:
+                if n == i:
+                    mine += us
+                elif n not in skip:
+                    c = under.get(n)
+                    if mine and c is not None and c == last:
+                        out[c] = out.get(c, 0) + mine
+                    last, mine = c, 0
+        return out
+
+    def subtree(self, c):
+        nodes = [c]
+        for n in nodes:
+            nodes.extend(self.nodes[n].get("children", ()))
+        return nodes
+
+    def nearest(self, i, below):
+        """{key: the part of node `i`'s time that is its}, for `below`: {key: a node below `i`, or None}. Each sample is of
+        what was sampled closest to it in time."""
+        if len(below) < 2:
+            return dict.fromkeys(below, 1.0)
+        times = {key: sorted(k for n in ([] if c is None else self.subtree(c)) for k in self.when.get(n, ()))
+                 for key, c in below.items()}
+        votes = dict.fromkeys(below, 0)
+        for k in self.when.get(i, ()):
+            far = {}
+            for key, at in times.items():
+                n = bisect.bisect(at, k)
+                far[key] = min((abs(k - x) for x in at[max(0, n - 1):n + 1]), default=1 << 60)
+            votes[min(far, key=far.get)] += 1
+        every = sum(votes.values())
+        return {key: n / every if every else 1 / len(below) for key, n in votes.items()}
 
     def top_down(self):
         out = [i for i in self.nodes if i not in self.up]
@@ -363,19 +435,25 @@ class Exact:
     and for how long, and what those that it calls itself are called."""
 
     def __init__(self, profiles, places):
-        self.lines, self.below, self.names = {}, {}, {}
+        self.lines, self.below, self.names, self.time, self.frames = {}, {}, {}, 0, {}
         for p in profiles:
             tree = Tree(p, places)
+            self.time += sum(tree.own.values()) + sum(tree.built_in.values())
             for i, f in tree.owners.items():
+                frame = self.frames.setdefault(places.key(tree.nodes[i]["callFrame"]), {})
+                for line, us in (tree.lines(i) if tree.of_project(i) else {None: tree.own.get(i, 0)}).items():
+                    frame[line] = frame.get(line, 0) + us
                 if not f:
                     continue
                 called = tree.called(i) if f[0] else {}
                 self.names.setdefault(f, {}).update({g: name for g, (_, name) in called.items()})
+                if i in tree.built_in:
+                    self.count(tree, i, (), f, BUILT_IN, tree.built_in[i])
                 for line, us in tree.lines(i).items():
                     self.count(tree, i, (), f, line, us)
-                    to = [g for g in tree.in_built_ins(i, line, called) if places.words(g)[1]]
-                    for g in to:
-                        self.count(tree, i, (g,), g, BUILT_IN, us / len(to))
+                    to = {g: called[g][0] for g in tree.in_built_ins(i, line, called) if places.words(g)[1]}
+                    for g, part in tree.nearest(i, to).items():
+                        self.count(tree, i, (g,), g, BUILT_IN, us * part)
 
     def count(self, tree, i, call, f, line, us):
         mine = self.lines.setdefault(f, {})
@@ -410,16 +488,46 @@ def mixture(lines, parts, guess):
 
 def settled(tree, exact):
     """[(node, way, time)]: all time of a profile, by the node that has it and the functions below that it belongs to."""
-    own, out = dict(tree.own), []
-    every = sum(own.values())
+    own, built_in, out = {}, {}, []
     found = {i: {} for i in tree.nodes}         # what each function below a node has of its own there
-    for i, us in own.items():
+
+    def add(i, us):
+        own[i] = own.get(i, 0) + us
         for k, _, way in tree.around(i):
             found[k][way] = found[k].get(way, 0) + us
-    built_in = {}
+
+    def move(i, c, us):
+        """Time of node `i` was spent in built-in methods below node `c`."""
+        add(i, -us)
+        add(c, us)
+        built_in[c] = built_in.get(c, 0) + us
+
+    def surplus(i, lines):
+        """Moves what a node has on some lines, and the exact run does not have there, to the functions that it calls."""
+        if not exact.time:
+            return
+        known = exact.frames.get(tree.places.key(tree.nodes[i]["callFrame"]), {})
+        more = 0
+        for line, us in lines.items():
+            usual = known.get(line, 0) * every / exact.time
+            more += us - usual if us > 3 * usual else 0
+        if more > every / 1000:
+            between = tree.between(i)
+            for c, us in between.items():
+                move(i, c, us * min(1, more / sum(between.values())))
+
+    for i, us in tree.own.items():
+        add(i, us)
+    for i, us in tree.built_in.items():
+        add(i, us)
+        built_in[i] = us
+    every = sum(own.values())
     for i in tree.top_down():
         here = tree.owners[i]
-        if not here or not here[0] or own.get(i, 0) < every / 1000:
+        if own.get(i, 0) < every / 1000:
+            continue
+        if not tree.of_project(i):
+            surplus(i, {None: own[i]})
             continue
         lines = tree.lines(i)
         # Functions that were inlined into this one.
@@ -443,15 +551,17 @@ def settled(tree, exact):
         called.update(tree.called(i))
         for line, us in lines.items():
             to = tree.in_built_ins(i, line, called) if line != BUILT_IN and us > 0 else []
-            to = [g for g in to if exact.calls_built_ins(g) or tree.places.words(g)[1]]
-            for g in to:
-                part, c = us / len(to), called[g][0]
-                own[i] -= part
-                if c is None:
-                    out.append((i, (g,), part))
+            to = {g: called[g][0] for g in to if exact.calls_built_ins(g) or tree.places.words(g)[1]}
+            known = {g: exact.lines.get(g, {}).get(BUILT_IN, 0) for g in to}
+            parts = {g: x / sum(known.values()) for g, x in known.items()} if any(known.values()) else tree.nearest(i, to)
+            for g, part in parts.items():
+                lines[line] -= us * part
+                if to[g] is None:
+                    own[i] -= us * part
+                    out.append((i, (g,), us * part))
                 else:
-                    own[c] = own.get(c, 0) + part
-                    built_in[c] = built_in.get(c, 0) + part
+                    move(i, to[g], us * part)
+        surplus(i, {line: us for line, us in lines.items() if line != BUILT_IN and us > 0})
     return out + [(i, (), max(us, 0.0)) for i, us in own.items()]
 
 

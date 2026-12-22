@@ -13,6 +13,11 @@ a function of the library has those it was called with.
 
 Four more programs in JavaScript spend their time in functions that V8 inlines into their callers, and counts for them.
 
+A profiler that stops at every call takes longer than a small function does, and one that counts instructions does not see
+that one of them can be a call of a C function. Programs in the languages that have such a profiler spend a part of their
+time in `busy`, which calls a tiny function very often (in Lua, a slow C function), and the rest in `hot`, a loop. With
+the argument `times` they say how long both took without a profiler, and the profile must agree.
+
 A language whose tools are missing is skipped; with BFA_REQUIRE_TOOLS set, as in CI, it fails.
 """
 
@@ -41,7 +46,8 @@ class Box:
     def add(self, ms):  # @add
         end = time.perf_counter() + ms / 1000
         while time.perf_counter() < end:
-            pass
+            for _ in range(3000):
+                pass
         return ms
 
 def each(n, f):
@@ -52,7 +58,8 @@ def slow(ms):  # @slow
     def one(_):
         end = time.perf_counter() + ms / 1000
         while time.perf_counter() < end:
-            pass
+            for _ in range(3000):
+                pass
     each(4, one)
 
 if __name__ == "__main__":
@@ -66,7 +73,7 @@ import time
 def medium(ms: int, x: float) -> float:  # @medium
     end = time.perf_counter() + ms / 1000
     while time.perf_counter() < end:
-        pass
+        sum(range(3000))
     return x
 '''}
 
@@ -268,7 +275,8 @@ def vlq(n):
             return out
 
 
-# {name: (files, the script, {function: what it must have of the time by itself, and with what it calls: (least, most)})}
+# {name: (files, the script, {function: what it must have of the time by itself, and with what it calls: (least, most)})}.
+# Of the time in the project's functions: on a fast machine, most of the process can be Node's start.
 VEC = """
 exports.dist = function dist(a, b) {
   let s = 0;
@@ -291,7 +299,60 @@ function main() {
 }
 main();
 """
+DISTINCT = """
+function canonical(name) {
+  return name.trim().toUpperCase();
+}
+function distinct(rows) {
+  const kept = [], seen = [];
+  for (const row of rows) {
+    const key = canonical(row.name);
+    if (!seen.includes(key)) {
+      seen.push(key);
+      kept.push(row);
+    }
+  }
+  return kept;
+}
+"""
+STOCK = """
+function stock(n) {
+  return Array.from({ length: n }, (_, i) => ({ name: (i % 3 ? "part-" : " PART-") + (i * 911) % 3109, price: i % 113 }));
+}
+"""
+DISTINCT_WORK = """
+const rows = stock(6000);
+let sum = 0;
+for (let k = 0; k < 60; k++) for (const row of distinct(rows)) sum = (sum * 31 + row.price) % 1000003;
+console.log(sum);
+"""
+DISTINCT_SHARES = {"distinct": ((0.6, 1), (0.9, 1)), "stock": ((0, 0.1), (0, 0.1))}
+
+
+def one_line(text):
+    """As loaders and bundlers write a file."""
+    return f"/* {'on one line; ' * 32}*/ {' '.join(x.strip() for x in text.splitlines())}"
+
+
+def distinct_from(start, **more):
+    """An `INLINED` case: `start` runs the work, which is in its place WORK."""
+    return ({"lib.mjs": DISTINCT + "export { distinct };\n", **more,
+             "main.mjs": 'import { distinct } from "./lib.mjs";' + STOCK + start.replace("WORK", DISTINCT_WORK)},
+            "main.mjs", DISTINCT_SHARES, 0.4)
+
+
+# {what a function is inlined into: (files, script, {function: its share of what the profile has of the project, by itself
+# and with what it calls}, [the least that the profile must have of the process's time])}
 INLINED = {
+    "in the code outside of functions": distinct_from("WORK"),
+    "in a function that continues after an await": distinct_from("async function main() {\nawait null;\nWORK}\nmain();\n"),
+    "in a function that a timer calls": distinct_from("function main() {\nWORK}\nsetTimeout(main, 1);\n"),
+    "in a function that a package calls": distinct_from(
+        'import { each } from "./node_modules/each/index.mjs";\nfunction main() {\nWORK}\neach([1], main);\n',
+        **{"node_modules/each/index.mjs": "export function each(values, f) {\n  for (const v of values) f(v);\n}\n"}),
+    "in a file with a single line": ({"lib.js": one_line(DISTINCT + "module.exports = { distinct };"),
+                                      "main.js": one_line('const { distinct } = require("./lib");' + STOCK + DISTINCT_WORK)},
+                                     "main.js", DISTINCT_SHARES, 0.4),
     "on the same lines as its caller": ({"lib.js": VEC, "main.js": VEC_MAIN}, "main.js",
                                         {"dist": ((0.4, 1), (0.4, 1)), "main": ((0, 0.25), (0.5, 1))}),
     "of a package": ({"node_modules/vec/index.js": VEC, "main.js": VEC_MAIN.replace("./lib", "vec")}, "main.js",
@@ -311,7 +372,7 @@ module.exports = { isKnown, count };
 const codes = Array.from({ length: 1000 }, (_, i) => `code-${i}`);
 function main() {
   let n = 0;
-  for (let k = 0; k < 3000; k++) n += count(codes);
+  for (let k = 0; k < 12000; k++) n += count(codes);
   console.log(n);
 }
 main();
@@ -524,6 +585,9 @@ public static class Lib
         for (var t = Stopwatch.StartNew(); t.ElapsedMilliseconds < ms;) { }
         return x;
     }
+
+    public static double Later(double x) => throw new NotImplementedException();
+    public static void Never() => throw new NotSupportedException();
 }
 '''}
 
@@ -658,6 +722,234 @@ RUSTC = {"main.rs": RUST["src/main.rs"].replace("use std", "mod lib2;\nuse std",
          "lib2.rs": RUST["src/lib2.rs"]}
 
 
+BUSY_C = """#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <time.h>
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
+}
+
+__attribute__((noinline)) static long tiny(long x) {
+    return x * 3 + 1;
+}
+
+static long busy(long n) {
+    long s = 0;
+    for (long i = 0; i < n; i++) s = (s ^ tiny(i + s)) % 1000003;
+    return s;
+}
+
+static long hot(long n) {
+    long s = 0;
+    for (long i = 0; i < n; i++) s = (s * 31 + i) % 1000003;
+    return s;
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    double t0 = now();
+    long a = busy(50000000);
+    double t1 = now();
+    long b = hot(80000000);
+    double t2 = now();
+    printf("%ld %ld\\n", a, b);
+    if (argc > 1) fprintf(stderr, "%f %f\\n", t1 - t0, t2 - t1);
+    return 0;
+}
+"""
+# {language: (files, the workload's command, build command)}
+COSTS = {
+    "python": ({"main.py": """
+import sys
+import time
+
+
+def tiny(x):
+    return x * 3 + 1
+
+
+def busy(n):
+    s = 0
+    for i in range(n):
+        s += tiny(i) + abs(i)
+    return s
+
+
+def hot(n):
+    s = 0
+    for i in range(n):
+        s = (s * 31 + i) % 1000003
+    return s
+
+
+t0 = time.perf_counter()
+a = busy(1500000)
+t1 = time.perf_counter()
+b = hot(4000000)
+t2 = time.perf_counter()
+print(a, b)
+if len(sys.argv) > 1:
+    print(t1 - t0, t2 - t1, file=sys.stderr)
+"""}, ["python3", "main.py"]),
+    "ruby": ({"Gemfile": "", "main.rb": """
+def tiny(x)
+  x = x * 3 + 1
+  x = (x ^ x >> 5) % 1000003
+  (x * 7 + 3) % 1009
+end
+
+def busy(n)
+  s = i = 0
+  while i < n
+    s += tiny(i)
+    i += 1
+  end
+  s
+end
+
+def hot(n)
+  s = i = 0
+  while i < n
+    s = (s * 31 + i) % 1000003
+    i += 1
+  end
+  s
+end
+
+now = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+t0 = now.call
+a = busy(1000000)
+t1 = now.call
+b = hot(4000000)
+t2 = now.call
+puts a, b
+warn "#{t1 - t0} #{t2 - t1}" if ARGV[0]
+"""}, ["ruby", "main.rb"]),
+    "lua": ({"main.lua": """
+local function busy(n)
+  local s, k = string.rep("ab", 4000), 0
+  for _ = 1, n do k = k + #s:gsub("b", "c") end
+  return k
+end
+
+local function hot(n)
+  local s = 0
+  for i = 1, n do s = (s * 31 + i) % 1000003 end
+  return s
+end
+
+local t0 = os.clock()
+local a = busy(1500)
+local t1 = os.clock()
+local b = hot(20000000)
+local t2 = os.clock()
+print(a, b)
+if arg[1] then io.stderr:write(t1 - t0, " ", t2 - t1, "\\n") end
+"""}, [next((x for x in ("lua", "lua5.4") if shutil.which(x)), "lua"), "main.lua"]),
+    "php": ({"main.php": """<?php
+function tiny($x) {
+    $x = $x * 3 + 1;
+    $x = ($x ^ $x >> 5) % 1000003;
+    return ($x * 7 + 3) % 1009;
+}
+
+function busy($n) {
+    $s = 0;
+    for ($i = 0; $i < $n; $i++) $s += tiny($i);
+    return $s;
+}
+
+function hot($n) {
+    $s = 0;
+    for ($i = 0; $i < $n; $i++) $s = ($s * 31 + $i) % 1000003;
+    return $s;
+}
+
+$t0 = hrtime(true);
+$a = busy(2000000);
+$t1 = hrtime(true);
+$b = hot(10000000);
+$t2 = hrtime(true);
+echo "$a $b\\n";
+if ($argc > 1) fprintf(STDERR, "%f %f\\n", ($t1 - $t0) / 1e9, ($t2 - $t1) / 1e9);
+"""}, ["php", "main.php"]),
+    "csharp": ({"times.csproj": CSHARP["times.csproj"], "Program.cs": """using System;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+
+static class Program {
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static long tiny(long x) {
+        return x * 3 + 1;
+    }
+
+    static long busy(int n) {
+        long s = 0;
+        for (int i = 0; i < n; i++) s = (s ^ tiny(i + s)) % 1000003;
+        return s;
+    }
+
+    static long hot(int n) {
+        long s = 0;
+        for (int i = 0; i < n; i++) s = (s * 31 + i) % 1000003;
+        return s;
+    }
+
+    static void Main(string[] args) {
+        var t = Stopwatch.StartNew();
+        long a = busy(50000000);
+        double t1 = t.Elapsed.TotalSeconds;
+        long b = hot(80000000);
+        double t2 = t.Elapsed.TotalSeconds;
+        Console.WriteLine($"{a} {b}");
+        if (args.Length > 0) Console.Error.WriteLine($"{t1} {t2 - t1}");
+    }
+}
+"""}, ["dotnet", "run", "-c", "Release"]),
+    "c": ({"main.c": BUSY_C}, ["./times"], [*cc(), "-O2", "main.c", "-o", "times"]),
+    "cpp": ({"main.cpp": BUSY_C}, ["./times"], [*cc("CXX", "c++"), "-O2", "main.cpp", "-o", "times"]),
+    "rust": ({"Cargo.toml": RUST["Cargo.toml"], "src/main.rs": """use std::hint::black_box;
+use std::time::Instant;
+
+#[inline(never)]
+fn tiny(x: i64) -> i64 {
+    x * 3 + 1
+}
+
+fn busy(n: i64) -> i64 {
+    let mut s = 0;
+    for i in 0..n {
+        s = (s ^ tiny(i + s)) % 1000003;
+    }
+    s
+}
+
+fn hot(n: i64) -> i64 {
+    let mut s = 0;
+    for i in 0..n {
+        s = (s * 31 + i) % 1000003;
+    }
+    s
+}
+
+fn main() {
+    let t = Instant::now();
+    let a = busy(black_box(50000000));
+    let t1 = t.elapsed().as_secs_f64();
+    let b = hot(black_box(80000000));
+    let t2 = t.elapsed().as_secs_f64();
+    println!("{a} {b}");
+    if std::env::args().count() > 1 {
+        eprintln!("{t1} {}", t2 - t1);
+    }
+}
+"""}, ["cargo", "run", "--release", "--quiet"]),
+}
+
+
 def version(*cmd):
     try:
         return tuple(int(x) for x in subprocess.run(cmd, capture_output=True, text=True).stdout.strip().lstrip("v").split(".")[:2])
@@ -722,16 +1014,24 @@ def check(lang, files, argv, build, captured, work):
                 for f in r["functions"]:
                     print("    ", f["function"], f'{f["file"]}:{f["line"]}', "self %.3f total %.3f" % (f["self"], f["total"]),
                           "%.0f %%" % (100 * f["cum_frac"]), "portable" if f.get("portable") else "")
+            # On a busy machine a language can take seconds to start, and a function gets only some of the processor. So
+            # the functions are compared with each other, and each with the whole program that the profile speaks of.
+            every = sum(rows[at]["total"] for at in where.values() if at in rows)
             for name, at in where.items():
                 f = rows.get(at)
                 if f is None:
                     errors.append(f"{name} at {at[0]}:{at[1]} is not in the profile: {sorted(rows)}")
                     continue
                 ids[name] = f["function"]
-                share = f["cum_frac"] * sum(TIMES.values()) / TIMES[name]
-                if not 0.5 <= share <= 1.35:
-                    errors.append(f"{name} took {TIMES[name]} of {sum(TIMES.values())} ms, and has {100 * f['cum_frac']:.0f} %"
-                                  " in the profile")
+                real, share = TIMES[name] / sum(TIMES.values()), f["total"] / (every or 1)
+                if not 0.5 * real <= share <= 1.35 * real:
+                    errors.append(f"{name} took {real:.0%} of the functions' time, and has {share:.0%} of it in the profile")
+                least = f["total"] / max(r["wall_s"], every)
+                if not 0.8 * least <= f["cum_frac"] <= 1.35 * real:
+                    errors.append(f"{name} took {real:.0%} of the functions' time, and is said to be {f['cum_frac']:.0%} of the "
+                                  f"whole program ({f['total']:.3f} of {r['wall_s']:.3f} s)")
+            if every < 0.25 * sum(TIMES.values()) / 1000:
+                errors.append(f"the functions took {sum(TIMES.values())} ms, and have {1000 * every:.0f} in the profile")
             if not errors or not left:
                 break
             print(f"     {lang}: again, as {'; '.join(errors)[:300]}")
@@ -752,20 +1052,57 @@ def check(lang, files, argv, build, captured, work):
         a.close()
 
 
-def check_inlined(files, script, expected, work):
+def check_costs(lang, files, argv, build, work):
+    root = os.path.join(work, "project")
+    for path, text in files.items():
+        write(os.path.join(root, path), text)
+    if build:
+        run(build, root, "the build")
+    what = {"script": argv[1], "args": []} if lang == "python" else {"run": argv, **({"build": build} if build else {})}
+    a = Adapter(lang, root, os.path.join(work, "state"))
+    busy = hot = took = float("inf")        # the least of the runs: what else the machine does only adds to them
+    try:
+        for left in (4, 3, 2, 1, 0):
+            t0 = time.time()
+            said = subprocess.run([*argv, "times"], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+            took = min(took, time.time() - t0)
+            busy, hot = (min(x, float(y)) for x, y in zip((busy, hot), said.stderr.split()[-2:]))
+            r = a.call("profile", **what)
+            rows = {re.split(r"[.#:]", f["function"].split("(")[0])[-1]: f for f in r["functions"]}
+            seconds = {k: rows[k]["total"] if k in rows else 0.0 for k in ("busy", "hot")}
+            share, seen = hot / (busy + hot), seconds["hot"] / (sum(seconds.values()) or 1)
+            if SHOW:
+                print(f"     hot {hot:.3f} s, busy {busy:.3f} s: {share:.0%}; in the profile {seconds['hot']:.3f} s, "
+                      f"{seconds['busy']:.3f} s: {seen:.0%}; the whole program {r['wall_s']:.3f} s")
+            errors = []
+            if abs(seen - share) > 0.2:
+                errors.append(f"hot has {share:.0%} of the time that it and busy take, and {seen:.0%} of it in the profile")
+            if r["wall_s"] > 1.5 * took + 0.5:
+                errors.append(f"the program ran {took:.2f} s, and {r['wall_s']:.2f} s in the profile")
+            if not errors or not left:
+                return errors
+            print(f"     {lang}: again, as {'; '.join(errors)}")
+    finally:
+        a.close()
+
+
+def check_inlined(files, script, expected, least_of_all, work):
     root = os.path.join(work, "project")
     for path, text in files.items():
         write(os.path.join(root, path), text)
     a = Adapter("javascript", root, os.path.join(work, "state"))
     try:
         for left in (2, 1, 0):
-            rows = {f["name"].rsplit(".", 1)[-1]: f for f in a.call("profile", run=["node", script])["functions"]}
+            r = a.call("profile", run=["node", script])
+            rows = {f["name"].rsplit(".", 1)[-1]: f for f in r["functions"]}
             if SHOW:
                 print("    ", ", ".join(f"{k}: self {f['self_frac']:.0%}, total {f['cum_frac']:.0%}" for k, f in rows.items()))
-            errors = []
+            every = max((f["total"] for f in rows.values()), default=0)
+            errors = [] if every > r["wall_s"] * least_of_all else [f"the profile has {every:.3f} s of the program's {r['wall_s']:.3f} s"]
             for name, limits in expected.items():
-                f = rows.get(name, {"self_frac": 0, "cum_frac": 0})
-                for what, share, (least, most) in zip(("by itself", "with what it calls"), (f["self_frac"], f["cum_frac"]), limits):
+                f = rows.get(name, {"self": 0, "total": 0})
+                shares = f["self"] / (every or 1), f["total"] / (every or 1)
+                for what, share, (least, most) in zip(("by itself", "with what it calls"), shares, limits):
                     if not least <= share <= most:
                         errors.append(f"{name} has {share:.0%} of the time {what}, not {least:.0%} to {most:.0%}")
             if not errors or not left:
@@ -785,32 +1122,29 @@ def main():
             print(f"{name}: skipped, no {tool}", flush=True)
             ok = ok and not os.environ.get("BFA_REQUIRE_TOOLS")
             continue
-        base = None
-        if lang == "csharp":
-            base = os.path.join(os.path.expanduser("~"), ".cache")
-            os.makedirs(base, exist_ok=True)
-        t0 = time.time()
-        with tempfile.TemporaryDirectory(prefix="bfa-times-", dir=base) as work:
-            try:
-                errors = check(lang, files, argv, build, captured, work)
-            except (Failure, subprocess.TimeoutExpired) as e:
-                errors = [str(e)]
-            except Exception:
-                errors = [traceback.format_exc()]
-        ok = told(name, errors, t0) and ok
+        ok = passes(name, lang, check, lang, files, argv, build, captured) and ok
+    for lang, (files, argv, *build) in COSTS.items():
+        if (not wanted or lang in wanted) and shutil.which("clang" if build else argv[0]):
+            ok = passes(f"{lang}, a program that knows its times", lang, check_costs, lang, files, argv, *(build or [[]])) and ok
     if (not wanted or "javascript" in wanted) and shutil.which("node"):
-        for name, (files, script, expected) in INLINED.items():
-            t0 = time.time()
-            with tempfile.TemporaryDirectory(prefix="bfa-times-") as work:
-                try:
-                    errors = check_inlined(files, script, expected, work)
-                except Exception:
-                    errors = [traceback.format_exc()]
-            ok = told(f"javascript, an inlined function {name}", errors, t0) and ok
+        for name, (*what, least) in ((name, x if len(x) == 4 else (*x, 0.2)) for name, x in INLINED.items()):
+            ok = passes(f"javascript, an inlined function {name}", "javascript", check_inlined, *what, least) and ok
     sys.exit(0 if ok else 1)
 
 
-def told(name, errors, t0):
+def passes(name, lang, test, *what):
+    base = None
+    if lang == "csharp":
+        base = os.path.join(os.path.expanduser("~"), ".cache")
+        os.makedirs(base, exist_ok=True)
+    t0 = time.time()
+    with tempfile.TemporaryDirectory(prefix="bfa-times-", dir=base) as work:
+        try:
+            errors = test(*what, work)
+        except (Failure, subprocess.TimeoutExpired) as e:
+            errors = [str(e)]
+        except Exception:
+            errors = [traceback.format_exc()]
     print(f"{name}: {'FAILED' if errors else 'ok'} ({time.time() - t0:.0f} s)", flush=True)
     for e in errors:
         print("   ", e.replace("\n", "\n    ")[:3000], flush=True)

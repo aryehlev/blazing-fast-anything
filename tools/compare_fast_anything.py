@@ -6,14 +6,15 @@
 CHECKOUT is a built checkout of https://github.com/EL4CTEO/fast-anything (`npm install && npm run build`). Its CLI needs
 Node 24.14 or newer, --node says where that is; the examples run with the `node` in the PATH, for both tools. Without
 names, every example is compared whose language BFA has a pack for and whose tools are installed. `zod` is the library of
-that name with fast-anything's own benchmark, as its script makes it (this downloads the packages to build and test Zod
-with). --examples DIR takes the programs from another folder: DIR/<example>, with the same files.
+that name with fast-anything's own benchmark, as its script makes it; this downloads the packages to build and test Zod
+with, and `ts-workspace` those it needs to run. --examples DIR takes the programs from another folder: DIR/<example>, with
+the same files.
 
 Each example is copied three times. One copy stays as it is; each tool optimizes another one, on its own (no model, no
 agent), with the example's own command, checks and planted bugs, and installs what it has verified. Then the three
 programs are timed by turns, in random order, and must print the same. That is what the table shows: neither tool's
 own measurement, but one that treats all three alike. Where the example's command also compiles the program (`go run`,
-`dotnet run`, `java Main.java`), this timing runs the compiled program.
+`dotnet run`, `java Main.java`) or starts it through npm, this timing runs the program itself.
 
 Nothing outside of DIR is changed (default: a new temporary folder, which stays). results.json in it has every time.
 """
@@ -37,22 +38,24 @@ ROOT = Path(__file__).resolve().parent.parent
 # example: the language BFA is told, and what must be installed.
 EXAMPLES = {
     "python": ("python", "python"), "kernel": ("python", "python"), "typescript": ("javascript", "node"),
-    "ts-invoices": ("javascript", "node"), "ruby": ("ruby", "ruby"), "php": ("php", "php"), "go": ("go", "go"),
-    "java": ("java", "java"), "csharp": ("csharp", "dotnet"), "c": ("c", "gcc"), "cpp": ("cpp", "g++"),
-    "rust": ("rust", "rustc"), "r": ("r", "Rscript"), "zod": ("javascript", "npm"),
+    "ts-invoices": ("javascript", "node"), "ts-workspace": ("javascript", "npm"), "ruby": ("ruby", "ruby"),
+    "php": ("php", "php"), "go": ("go", "go"), "java": ("java", "java"), "csharp": ("csharp", "dotnet"), "c": ("c", "gcc"),
+    "cpp": ("cpp", "g++"), "rust": ("rust", "rustc"), "r": ("r", "Rscript"), "zod": ("javascript", "npm"),
 }
 # These have no fast.toml: what builds and runs them, and the command fast-anything gets.
 COMPILED = {
     "c": (["gcc", "-O2", "main.c", "-o", "app"], ["./app"], ["gcc", "-O2", "main.c"]),
     "cpp": (["g++", "-O2", "main.cpp", "-o", "app"], ["./app"], ["g++", "-O2", "main.cpp"]),
 }
-# Their command compiles and runs: how to do that in two steps.
+# Their command does more than run the program: what builds it, and what runs it.
 BUILT = {
+    "ts-workspace": (None, ["node", "--import", "tsx", "apps/report/src/report.ts"]),
     "go": (["go", "build", "-o", "app", "."], ["./app"]),
     "java": (["javac", "-d", "classes", "Main.java"], ["java", "-cp", "classes", "Main"]),
     "csharp": (["dotnet", "build", "-c", "Release", "-o", "app"], ["dotnet", "app/Catalog.dll"]),
 }
-OPTIONS = {"ts-invoices": ["--bundle"], "zod": ["--limit", "1"]}    # as fast-anything's documentation runs them
+# As fast-anything's documentation runs them. When nothing comes of it, it runs without: --bundle wants two changes.
+OPTIONS = {"ts-invoices": ["--bundle"], "zod": ["--limit", "1"]}
 TOOLS = ("fast-anything", "bfa")
 # What each tool calls its ways to make a function faster.
 WAYS = {"algorithm": "edit", "cache": "edit: a cache", "port-rust": "Rust extension", "port-cpp": "C++ extension",
@@ -80,7 +83,7 @@ def example_of(folder, name):
     build, command = checks.get("build"), work.get("run")
     if name in COMPILED:
         build, command = COMPILED[name][:2]
-    tests = [c for c in (checks.get("test"), *(x["run"] for x in checks.get("extra", []))) if c]
+    tests = [c for c in (checks.get("typecheck"), checks.get("test"), *(x["run"] for x in checks.get("extra", []))) if c]
     if len(tests) > 1:
         tests = [["sh", "-c", " && ".join(map(shlex.join, tests))]]
     return {"build": build, "run": command, "test": tests[0] if tests else None, "timeout": work.get("timeout", "120s"),
@@ -91,9 +94,12 @@ def fast_anything(o, name, folder, env):
     cli = [o.node, str(o.checkout / "dist" / "cli.js")]
     said = ["--json", "--cwd", str(folder)]
     own = ["--", *COMPILED[name][2]] if name in COMPILED else []
-    _, out, err = run([*cli, "go", "--auto", "--runs", str(o.runs), *OPTIONS.get(name, []), *said, *own], folder, env)
-    d = answer(out or err)
-    won = next((a for a in d.get("attempts") or [] if a.get("id") == d.get("winner")), None)
+    for options in ([OPTIONS[name], []] if name in OPTIONS else [[]]):
+        _, out, err = run([*cli, "go", "--auto", "--runs", str(o.runs), *options, *said, *own], folder, env)
+        d = answer(out or err)
+        won = next((a for a in d.get("attempts") or [] if a.get("id") == d.get("winner")), None)
+        if won:
+            break
     r = {"outcome": d.get("outcome") or "nothing", "says": d.get("summary") or d.get("error") or ""}
     if won:
         way = won.get("choice", {}).get("strategy", "")
@@ -184,6 +190,14 @@ def compare(o, name, env):
         code, out, err = run([o.node, str(o.checkout / "scripts" / "qa" / "zod.mjs"), str(source)], o.checkout, env)
         if code:
             raise RuntimeError(f"fast-anything's Zod project was not made: {out}{err}")
+    if name == "ts-workspace":      # as its documentation says; `init` writes the command and the checks into fast.toml
+        shutil.copytree(source, copies["original"], symlinks=True)
+        source = copies["original"]
+        for cmd in (["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"],
+                    [o.node, str(o.checkout / "dist" / "cli.js"), "init", "--script", "bench", "--workspace", "apps/report"]):
+            code, out, err = run(cmd, source, env)
+            if code:
+                raise RuntimeError(f"{cmd} failed: {out}{err}")
     for path in copies.values():
         if path != source:
             shutil.copytree(source, path, symlinks=True)

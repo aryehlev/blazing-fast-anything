@@ -287,7 +287,7 @@ static __attribute__((noinline, unused)) void bfa_p_unfinished(unsigned long lon
 __attribute__((destructor)) static void bfa_p_dump(void) {
     char line[160], *p;
     int k;
-    unsigned long long now = bfa_p_now(), ns = bfa_p_ns() - bfa_p.ns0, real = (bfa_p_ticks() - bfa_p.real0) * 1024 + 1;
+    unsigned long long now = bfa_p_now(), ns = bfa_p_ns() - bfa_p.ns0, real = (bfa_p_ticks() - bfa_p.real0) * 1024 + 1, own;
     const char *path = bfa_p_getenv("BFA_PROF_OUT");
     void *f;
     if (bfa_p.done) return;
@@ -298,10 +298,12 @@ __attribute__((destructor)) static void bfa_p_dump(void) {
     if (!f) return;
     if (!@JUMPS@) bfa_p_unfinished(now);
     now -= bfa_p.t0;
+    own = (unsigned long long)((double)ns * (double)now / (double)real);
     p = line; *p++ = 'L'; *p++ = ' ';
     p = bfa_p_dec(p, bfa_p_getpid()); *p++ = ' ';
-    p = bfa_p_dec(p, (long long)((double)ns * (double)now / (double)real)); *p++ = ' ';
-    p = bfa_p_dec(p, (long long)now); *p++ = '\n'; *p = 0;
+    p = bfa_p_dec(p, (long long)own); *p++ = ' ';
+    p = bfa_p_dec(p, (long long)now); *p++ = ' ';
+    p = bfa_p_dec(p, (long long)(ns - own)); *p++ = '\n'; *p = 0;
     bfa_p_fputs(line, f);
     for (k = 0; k < @N@; k++) {
         if (!bfa_p.calls[k] && !bfa_p.seen[k]) continue;
@@ -439,15 +441,16 @@ def run_instrumented(r, plan, run, build, capture=False, limit=160, max_elems=1 
         shutil.rmtree(base, ignore_errors=True)
 
 
-def _parse(plan, lines):
-    life_ns, life_ticks = {}, {}
-    stats = {}
+def _parse(lines):
+    """How long the program ran without its probes, in ns and in ticks, what they took, in ns, and {k: [calls, self, total,
+    skipped]}."""
+    lives, stats = {}, {}
     for ln in lines:
         f = ln.split()
-        if f[0] == "L" and len(f) == 4:
-            pid = f[1]
-            if int(f[3]) > life_ticks.get(pid, -1):
-                life_ns[pid], life_ticks[pid] = int(f[2]), int(f[3])
+        if f[0] == "L" and len(f) == 5:     # each shared library of a process may write one
+            life = tuple(int(x) for x in f[2:])
+            if f[1] not in lives or life[1] > lives[f[1]][1]:
+                lives[f[1]] = life
         elif f[0] == "P" and len(f) >= 5:
             k = int(f[1])
             s = stats.setdefault(k, [0, 0, 0, 0])
@@ -455,9 +458,8 @@ def _parse(plan, lines):
             s[1] += int(f[3])
             s[2] += int(f[4])
             s[3] += int(f[5]) if len(f) > 5 else 0
-    ns = sum(life_ns.values())
-    ticks = sum(life_ticks.values())
-    return ns, ticks, stats
+    ns, ticks, lost = (sum(life[i] for life in lives.values()) for i in range(3))
+    return ns, ticks, lost, stats
 
 
 def profile(r, p):
@@ -472,7 +474,7 @@ def profile(r, p):
         if all(it["left_out"] for it in plain) or not any(it["left_out"] for it in plain):
             raise
         wall, lines, _ = run_instrumented(r, plain, run, p.get("build"))
-    ns, ticks, stats = _parse(plan, lines)
+    ns, ticks, lost, stats = _parse(lines)
     if not ticks:
         raise RuntimeError("the instrumented workload wrote no profile: it must be built by its own command or by "
                            "`[checks] build`, and exit through a return from main or exit()")
@@ -487,14 +489,14 @@ def profile(r, p):
                       "self_frac": min(1.0, self_t / ticks), "cum_frac": min(1.0, total_t / ticks),
                       "portable": bool(it.get("portable", True))})
     funcs.sort(key=lambda f: -f["self"])
-    return {"wall_s": wall, "profiled_s": ns / 1e9, "functions": funcs}
+    return {"wall_s": max(wall - lost / 1e9, ns / 1e9), "profiled_s": ns / 1e9, "functions": funcs}
 
 
 def capture(r, p):
     plan = p["plan"]
     wall, lines, caps = run_instrumented(r, plan, p["run"], p.get("build"), capture=True, limit=p.get("limit", 160),
                                          max_elems=p.get("max_elems", 1 << 16))
-    _, _, stats = _parse(plan, lines)
+    stats = _parse(lines)[-1]
     samples, calls, skipped, distinct = {}, {}, {}, {}
     for ln in caps:
         if not ln.startswith("C "):

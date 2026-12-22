@@ -72,14 +72,48 @@ local function known_as(f, known)
 end
 
 -- ------------------------------------------------------------- profile
--- A count hook samples the stack every so many VM instructions.
-local SAMPLE = 2000
+-- A count hook samples the stack every so many VM instructions. One of them can be a call of a C function that takes
+-- longer than all others, so a sample counts for the time since the last one, without what the hook itself takes, and
+-- without what Lua takes to count: it does so at every instruction, and a loop of simple ones takes twice as long.
+local SAMPLE = 10000
+
+-- A function that measures how long Lua takes to count one instruction: the least of some rounds.
+local function counting()
+  local function work()
+    local x = 0
+    for i = 1, 4000 do x = (x * 31 + i) % 1000003 end
+  end
+  local function timed()
+    local since = clock()
+    work()
+    return clock() - since
+  end
+  local instructions = 0
+  sethook(function() instructions = instructions + 100 end, "", 100)
+  work()
+  sethook()
+  return function()
+    local plain, counted = math.huge, math.huge
+    for _ = 1, 15 do
+      plain = math.min(plain, timed())
+      sethook(function() end, "", 1 << 30)
+      counted = math.min(counted, timed())
+      sethook()
+    end
+    return math.max(0, counted - plain) / instructions
+  end
+end
 
 local function profile()
   local nameof = setmetatable({}, {__mode = "k"})     -- function -> its name in the plan, or false
-  local rows, samples = {}, 0
-  local t0
+  local rows, lost, samples = {}, 0, 0
+  local count = counting()
+  local before = count()
+  local t0 = clock()
+  local last = t0
   hook_all(function()
+    local now = clock()
+    local took = now - last
     samples = samples + 1
     local level, inner, here = 2, nil, {}
     while true do
@@ -94,29 +128,38 @@ local function profile()
       if name then
         local row = rows[name]
         if not row then
-          row = {self = 0, total = 0, callers = {}}
+          row = {self = 0, total = 0, inner = 0, all = 0, callers = {}}
           rows[name] = row
         end
-        if not inner then row.self = row.self + 1 end      -- what C does for a function is part of it
+        if not inner then           -- what C does for a function is part of it
+          row.self = row.self + took
+          row.inner = row.inner + 1
+        end
         if not here[name] then
           here[name] = true
-          row.total = row.total + 1
+          row.total = row.total + took
+          row.all = row.all + 1
         end
         if inner and inner ~= name then rows[inner].callers[name] = true end
         inner = name
       end
       level = level + 1
     end
+    last = clock()
+    lost = lost + (last - now)
   end, "", SAMPLE)
   at_the_end(function()
-    for _, row in pairs(rows) do
+    local whole = clock() - t0
+    local step = SAMPLE * math.min(before, count())     -- the machine's speed can have changed
+    lost = lost + samples * step
+    for name, row in pairs(rows) do
       local names = {}
-      for name in pairs(row.callers) do names[#names + 1] = name end
-      row.callers = arr(names)
+      for caller in pairs(row.callers) do names[#names + 1] = caller end
+      rows[name] = {self = math.max(0, row.self - row.inner * step), total = math.max(0, row.total - row.all * step),
+                    callers = arr(names)}
     end
-    return {seconds = clock() - t0, samples = samples, functions = rows}
+    return {seconds = math.max(0, whole - lost), lost = lost, functions = rows}
   end)
-  t0 = clock()
 end
 
 -- ------------------------------------------------------------- capture
