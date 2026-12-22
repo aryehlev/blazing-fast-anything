@@ -42,37 +42,40 @@ a terminal.
 
 ```
 $ bfa -C examples/python-kernels scan
-  function                                  self   total est. max    replay  native
-  kernels.close_pairs                      44.6%   70.4%    3.37x  128+32    port (exact lowering)
+  function                                  self   total est. max    replay  options
+  kernels.close_pairs                      59.4%   59.4%    2.47x  128+32    port (exact lowering)
+  kernels.scale_in_place                    1.4%    1.4%    1.01x  128+32    port (exact lowering)
+  kernels.count_eligible_bids               1.2%    1.2%    1.01x  128+32    port (exact lowering)
 
 $ bfa -C examples/python-kernels go
-  gen0 39083f5b lowering                            V3 124.50x [95% CI 117.48x–126.93x, ...]
-  gen0 5e604130 lowering:avx2                       V3 164.20x [95% CI 154.06x–174.27x, ...]
-  gen1 35cc7f4e lowering:avx2+asm:align64           V3 172.92x [95% CI 98.23x–288.53x, ...]
+▶ kernels.close_pairs
+  gen0 43bd8774 lowering                            V3 123.84x [95% CI 121.28x–128.04x, ...]
+  gen0 70d4ce38 lowering:avx2                       V3 163.75x [95% CI 157.89x–174.88x, ...]
+  gen1 930bce15 lowering:avx2+asm:align64           V3 182.59x [95% CI 148.00x–199.21x, ...]
   assembly edits: 4 tried, 4 correct, 0 clearly faster than the kernel they edit
   kernels needing avx avx2: 4 correct, 3 clearly faster than the best kernel that needs less
-  lab winner 5e604130 lowering:avx2 at V3 Memory-safe
-[verified] attempt a1 verified at V4 Integrated: bids 1.96x
-a1   port:lowering  verified      V4 Integrated bids 1.96x  kernels.close_pairs
-       bids: 1.96x [95% CI 1.91x–2.04x] vs bar 1.04x (noise 3.9%), 7 runs: 0.1453s → 0.0743s
+  lab winner 70d4ce38 lowering:avx2 at V3 Memory-safe
+bundling 3 kernels into one attempt
+[verified] attempt a1 verified at V4 Integrated: bids 2.32x
+       bids: 2.32x [95% CI 1.77x–2.62x] vs bar 1.14x (noise 13.8%), the fastest of 7 runs: 0.2163s → 0.0930s
 
 $ bfa -C examples/python-dedupe go
-[verified] attempt a1 verified at V4 Integrated: catalog 2.77x
-a1   same:recipe    verified      V4 Integrated catalog 2.77x  catalog.unique_tags
-       catalog: 2.77x [95% CI 2.59x–2.86x] vs bar 1.05x (noise 4.5%), 7 runs: 0.1652s → 0.0595s
+built-in edit of catalog.unique_tags: a set beside out answers the search in line 18 (growing-list)
+[verified] attempt a1 verified at V4 Integrated: catalog 3.08x
+       catalog: 3.08x [95% CI 2.99x–3.27x] vs bar 1.06x (noise 5.9%), the fastest of 7 runs: 0.2243s → 0.0727s
 ```
 
-(One run each on a shared 4-core cloud VM with CPython 3.13; `scan` before
-the dedupe `go` and lab lines abridged. The lab figures time the kernel
-against the Python function; the verified figures are whole-program times,
-including interpreter start-up. "est. max" is the Amdahl limit derived from
-the profiler's share; deterministic profiling distorts shares, so a rewrite
-can beat it, as the dedupe example does. In the port run, the lowering's
-vectorized inner loop is about 125x the Python function with two lanes
-(SSE2) and about 165x with four (AVX2). The AVX2 kernel was clearly faster,
-so it shipped, needing `avx avx2`; no assembly edit was clearly faster than
-the kernel it edits. The whole program gains less because the rest of it is
-still Python.)
+(One run each on a shared 4-core cloud VM with CPython 3.13. Left out: `scan`
+before the dedupe `go`, the lab's lines for the two smaller functions and some
+others. The lab figures time the kernel against the Python function; the
+verified figures are whole-program times, including interpreter start-up.
+"est. max" is what the whole command could gain if the function took no time
+at all. It is an estimate by the profile, so a result can be a little above
+it, as in the dedupe example. In the port run, the lowering's vectorized inner
+loop is about 125x the Python function with two lanes (SSE2) and about 165x
+with four (AVX2). The AVX2 kernel was clearly faster, so it shipped, needing
+`avx avx2`; no assembly edit was clearly faster than the kernel it edits. The
+whole program gains less because the rest of it is still Python.)
 
 ## Languages
 

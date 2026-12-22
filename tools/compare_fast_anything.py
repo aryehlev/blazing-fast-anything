@@ -24,6 +24,7 @@ import json
 import os
 import platform
 import random
+import re
 import shlex
 import shutil
 import statistics
@@ -206,7 +207,9 @@ def compare(o, name, env):
         start = time.perf_counter()
         result[tool] = optimize(o, name, copies[tool], env)
         result[tool]["seconds"] = round(time.perf_counter() - start, 1)
-        result[tool]["edited"] = edited(copies["original"], copies[tool])
+        changed = result[tool]["edited"] = edited(copies["original"], copies[tool])
+        if len(changed) > 1 and result[tool].get("how", "").startswith("edit"):     # a bundle, called what its last part is
+            result[tool]["how"] = re.sub("^edit(: a cache)?", f"{len(changed)} edits", result[tool]["how"])
         print(f"{name}: {tool} ({result[tool]['seconds']} s): {result[tool]['says']}", file=sys.stderr, flush=True)
     done = {k: v for k, v in copies.items() if k == "original" or result[k]["edited"]}
     e = example_of(copies["original"], name)
