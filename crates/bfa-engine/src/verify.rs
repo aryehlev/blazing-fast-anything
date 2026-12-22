@@ -120,14 +120,36 @@ pub fn build_project(cfg: &Config, dir: &Path) -> Result<Option<RunOut>> {
     run_argv(cfg, &cfg.checks.build, dir, &BTreeMap::new(), cfg.checks.timeout.0).map(Some)
 }
 
-fn filtered(stdout: &str, ignore: &[regex::Regex]) -> String {
-    stdout.lines().filter(|l| !ignore.iter().any(|r| r.is_match(l))).collect::<Vec<_>>().join("\n")
+/// What a program printed, byte for byte, without the lines that `ignore_lines` names.
+pub fn filtered(printed: &[u8], ignore: &[regex::Regex]) -> Vec<u8> {
+    let kept = printed.split_inclusive(|b| *b == b'\n').filter(|l| {
+        let text = String::from_utf8_lossy(l);
+        !ignore.iter().any(|r| r.is_match(text.trim_end_matches(['\n', '\r'])))
+    });
+    kept.flatten().copied().collect()
 }
 
-fn first_difference(a: &str, b: &str) -> String {
-    let (la, lb): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+fn first_difference(a: &[u8], b: &[u8]) -> String {
+    let lines = |x: &[u8]| x.split_inclusive(|b| *b == b'\n').map(<[u8]>::to_vec).collect::<Vec<_>>();
+    let (la, lb) = (lines(a), lines(b));
     let i = la.iter().zip(&lb).position(|(x, y)| x != y).unwrap_or(la.len().min(lb.len()));
-    format!("line {}: expected {:?}, got {:?}", i + 1, la.get(i).copied().unwrap_or("<end>"), lb.get(i).copied().unwrap_or("<end>"))
+    let (x, y) = (la.get(i), lb.get(i));
+    // The part of a long line around the first byte that differs.
+    let at = x.zip(y).map_or(0, |(x, y)| x.iter().zip(y).position(|(p, q)| p != q).unwrap_or(x.len().min(y.len())));
+    let show = |l: Option<&Vec<u8>>| match l {
+        None => "<end>".to_string(),
+        Some(l) => {
+            let (from, to) = (if at > 100 { at - 40 } else { 0 }, l.len().min(at + 100));
+            let part = &l[from.min(to)..to];
+            let text =
+                std::str::from_utf8(part).map_or_else(|_| format!("\"{}\"", part.escape_ascii()), |t| format!("{:?}", t.strip_suffix('\n').unwrap_or(t)));
+            format!("{}{text}{}", if from > 0 { "…" } else { "" }, if to < l.len() { "…" } else { "" })
+        }
+    };
+    if show(x) == show(y) {
+        return format!("line {}: only one of them ends in a newline", i + 1);
+    }
+    format!("line {}: expected {}, got {}", i + 1, show(x), show(y))
 }
 
 fn exit_label(o: &RunOut) -> String {
@@ -140,9 +162,9 @@ fn exit_label(o: &RunOut) -> String {
 
 struct WorkloadRun {
     exit: String,
-    stdout: String,
+    stdout: Vec<u8>,
     outputs: BTreeMap<String, Option<String>>,
-    state: Option<String>,
+    state: Option<(String, Vec<u8>)>,
     changed: BTreeSet<String>,
     out: RunOut,
 }
@@ -167,9 +189,9 @@ fn run_workload_once(cfg: &Config, w: &Workload, dir: &Path, ignore: &[regex::Re
         None
     } else {
         let s = run_argv(cfg, &w.state, dir, &w.env, w.timeout.0)?;
-        Some(format!("{}\n{}", exit_label(&s), filtered(&s.stdout, ignore)))
+        Some((exit_label(&s), filtered(&s.bytes, ignore)))
     };
-    Ok(WorkloadRun { exit: exit_label(&out), stdout: filtered(&out.stdout, ignore), outputs, state, changed, out })
+    Ok(WorkloadRun { exit: exit_label(&out), stdout: filtered(&out.bytes, ignore), outputs, state, changed, out })
 }
 
 /// Python function ids defined in a file, for scope checks.
@@ -620,7 +642,7 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                         format!(
                             "{}, stdout identical ({} lines), {} declared output(s) identical, no undeclared files",
                             rt.exit,
-                            rt.stdout.lines().count(),
+                            rt.stdout.split_inclusive(|b| *b == b'\n').count(),
                             w.outputs.len()
                         ),
                     )
@@ -808,4 +830,26 @@ fn time_workload(cfg: &Config, w: &Workload, dirs: [&PathBuf; 3], runs: usize, l
     }
     log(&format!("  workload {}: {}", w.name, t.describe()));
     Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_is_compared_byte_for_byte() {
+        let ignore = [regex::Regex::new("^took ").unwrap()];
+        assert_eq!(filtered(b"a\ntook 3 ms\nb", &ignore), b"a\nb");
+        assert_eq!(filtered(b"took 3 ms\r\n\xff\xd8\n", &ignore), b"\xff\xd8\n");
+        // As text, both are "\u{fffd}\n": an image or an archive on stdout must not pass for another one.
+        assert_ne!(filtered(b"\xff\n", &[]), filtered(b"\xfe\n", &[]));
+        assert_eq!(first_difference(b"a\n\xff\n", b"a\n\xfe\n"), r#"line 2: expected "\xff\n", got "\xfe\n""#);
+        assert_eq!(first_difference(b"a\nb\n", b"a\nc\n"), r#"line 2: expected "b", got "c""#);
+        assert_eq!(first_difference(b"a\n", b""), r#"line 1: expected "a", got <end>"#);
+        assert_eq!(first_difference(b"a\n", b"a"), "line 1: only one of them ends in a newline");
+        let long = [vec![b'x'; 5000], b"1234\n".to_vec()].concat();
+        let other = [vec![b'x'; 5000], b"1235\n".to_vec()].concat();
+        let said = first_difference(&long, &other);
+        assert!(said.len() < 300 && said.contains("1234") && said.contains("1235"), "{said}");
+    }
 }

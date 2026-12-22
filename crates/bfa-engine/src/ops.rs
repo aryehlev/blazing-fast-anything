@@ -542,7 +542,6 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
             bail!("workload {} {} on the unmodified snapshot:\n{}{}", w.name, out.describe(), out.tail(10), cx.store.left_out(&s.id));
         }
         let ignore: Vec<regex::Regex> = w.ignore_lines.iter().filter_map(|r| regex::Regex::new(r).ok()).collect();
-        let kept: Vec<&str> = out.stdout.lines().filter(|l| !ignore.iter().any(|r| r.is_match(l))).collect();
         let observability = if o.profile_command.is_some() {
             "profile"
         } else if crate::adapter::language(&cfg.project.language).is_some() && workload_entry(&cfg.project.language, &w.run).is_some() {
@@ -555,7 +554,7 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
             observability: observability.into(),
             seconds: out.elapsed.as_secs_f64(),
             peak_kb: out.peak_kb,
-            stdout_sha: sha256_hex(kept.join("\n").as_bytes()),
+            stdout_sha: sha256_hex(&verify::filtered(&out.bytes, &ignore)),
             exit: "exit 0".into(),
         });
     }

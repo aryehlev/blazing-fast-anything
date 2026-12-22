@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub struct RunOut {
     pub status: Option<ExitStatus>,
+    /// Stdout as text, for reading; two outputs are the same only if their `bytes` are.
     pub stdout: String,
+    pub bytes: Vec<u8>,
     pub stderr: String,
     pub timed_out: bool,
     pub elapsed: Duration,
@@ -70,9 +72,10 @@ pub fn run(mut cmd: Command, timeout: Duration) -> Result<RunOut> {
         std::thread::sleep(Duration::from_millis(2));
     };
     let elapsed = start.elapsed();
-    let stdout = String::from_utf8_lossy(&t1.join().unwrap_or_default()).into_owned();
+    let bytes = t1.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&bytes).into_owned();
     let stderr = String::from_utf8_lossy(&t2.join().unwrap_or_default()).into_owned();
-    Ok(RunOut { status, stdout, stderr, timed_out, elapsed, peak_kb: None })
+    Ok(RunOut { status, stdout, bytes, stderr, timed_out, elapsed, peak_kb: None })
 }
 
 fn vm_hwm(path: &str) -> Option<u64> {
@@ -155,11 +158,12 @@ pub fn run_measured(argv: &[String], cwd: &Path, env: &BTreeMap<String, String>,
     if let Some(f) = feeder {
         let _ = f.join();
     }
-    let stdout = String::from_utf8_lossy(&t1.join().unwrap_or_default()).into_owned();
+    let bytes = t1.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&bytes).into_owned();
     let stderr = String::from_utf8_lossy(&t2.join().unwrap_or_default()).into_owned();
     let maxrss = ru.ru_maxrss as u64;
     let peak_kb = if cfg!(target_os = "macos") { maxrss / 1024 } else { hwm.unwrap_or(maxrss) };
-    Ok(RunOut { status: Some(ExitStatus::from_raw(raw)), stdout, stderr, timed_out, elapsed, peak_kb: Some(peak_kb) })
+    Ok(RunOut { status: Some(ExitStatus::from_raw(raw)), stdout, bytes, stderr, timed_out, elapsed, peak_kb: Some(peak_kb) })
 }
 
 /// Run a shell command line in `cwd` with extra environment variables.
