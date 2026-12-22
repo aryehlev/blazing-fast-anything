@@ -29,7 +29,7 @@ fn compiler() -> Option<String> {
 const PROBE: &str = r#"#include <cstdio>
 #include <vector>
 #include "kernels.hpp"
-extern "C" void bfa_stats_bfa_kernels_kern_close_pairs(long long out[3]);
+#include "bfa_native/_build/kernels_cpp.h"
 int main() {
     std::vector<double> xs(300);
     long long st[3];

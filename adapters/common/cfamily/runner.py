@@ -317,7 +317,7 @@ class CRunner:
             out.append(f"""
 {ext}__attribute__((visibility("default"))) int bfa_h_status_{sym}(long long *o) {{
 #ifdef BFA_NATIVE_{sym}
-    if (!bfa_current_{key}) {{ o[0] = 3; return 0; }}
+    if (!BFA_CURRENT_{key}) {{ o[0] = 3; return 0; }}
     if (!(BFA_NATIVE_{sym})) {{ o[0] = 2; return 0; }}
     {stats}(o + 1);
     o[0] = 1;

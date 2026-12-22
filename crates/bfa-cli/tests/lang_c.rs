@@ -28,7 +28,7 @@ fn compiler() -> Option<String> {
 const PROBE: &str = r#"#include <stdio.h>
 #include <stddef.h>
 #include "kernels.h"
-void bfa_stats_bfa_kernels_close_pairs(long long out[3]);
+#include "bfa_native/_build/kernels_c.h"
 int main(void) {
     double xs[300];
     long long st[3];

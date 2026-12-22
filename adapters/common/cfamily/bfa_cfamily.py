@@ -618,37 +618,43 @@ static int bfa_h_call_{sym}(void *g{', ' + decl if decl else ''}) {{
                 f"#include \"{inc}\"\n"
                 "#pragma GCC diagnostic push\n"
                 "#pragma GCC diagnostic ignored \"-Wdate-time\"\n"
-                f"static const int bfa_current_{key} __attribute__((unused)) =\n"
+                f"static const int BFA_CURRENT_{key} __attribute__((unused)) =\n"
                 f"    __builtin_strcmp(__TIMESTAMP__, BFA_BUILT_FOR_{key}) == 0;\n"
                 "#pragma GCC diagnostic pop\n"
                 "#endif\n"
                 "#endif\n" + self.comment("clang-format on") + "\n" + self.comment(END) + "\n")
 
+    def cast(self, ctype, x):
+        return f"static_cast<{ctype}>({x})" if self.CXX else f"({ctype}){x}"
+
     def fn_block(self, contract, indent):
         c = contract["adapter"]["c"]
         sym = contract["symbol"]
         glue = bfa_c_glue.entry_symbol("_" + sym)
+
+        def passed(p):  # casts only where a strict compiler would warn (-Wconversion, -Wuseless-cast)
+            return self.cast("long long", p["name"]) if p["kind"] == "u64" else p["name"]
         args = []
         for p in c["params"]:
             if p["role"] == "slice":
                 if p.get("cxx"):
-                    args += [f"{p['name']}.data()", f"(long long){p['name']}.size()"]
+                    args += [f"{p['name']}.data()", self.cast("long long", f"{p['name']}.size()")]
                 else:
-                    ln = next(q for q in c["params"] if q["role"] == "len" and q["group_first"] == p["group_first"])
-                    args += [p["name"], f"(long long){ln['name']}"]
+                    args += [p["name"], passed(next(q for q in c["params"] if q["role"] == "len"
+                                                    and q["group_first"] == p["group_first"]))]
             elif p["role"] == "scalar":
-                k = p["kind"]
-                args.append(p["name"] if k in ("f64", "i32") else f"(int){p['name']}" if k == "bool"
-                            else f"(long long){p['name']}")
+                args.append(passed(p))
         checks = "".join([f" && __builtin_strcmp(BFA_STR({n}), {s}) == 0"
                           for n, s in sorted((c.get("macros") or {}).items())]
                          + [f" && BFA_SAME_TYPE({n}, {t})" for n, t in sorted((c.get("types") or {}).items())])
         rk = c["ret_kind"]
         i1, i2 = indent, indent + "    "
         if rk:
+            out = {"u8": "unsigned char", "u32": "unsigned int", "u64": "unsigned long long"}.get(rk)
+            result = self.cast(out, "bfa_r") if out else "bfa_r"
             call = (f"{i1}{{\n{i2}{front.OUT_C[rk]} bfa_r;\n"
                     f"{i2}if (BFA_NATIVE_{sym}{checks} && {glue}({', '.join(args + ['&bfa_r'])}) == 0)\n"
-                    f"{i2}    return bfa_r;\n{i1}}}\n")
+                    f"{i2}    return {result};\n{i1}}}\n")
         else:
             call = (f"{i1}if (BFA_NATIVE_{sym}{checks} && {glue}({', '.join(args)}) == 0)\n"
                     f"{i1}    return;\n")
