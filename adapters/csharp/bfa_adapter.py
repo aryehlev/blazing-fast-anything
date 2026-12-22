@@ -318,8 +318,10 @@ class CSharpAdapter(bfa_host.HostAdapter):
     def _csproj(self):
         found = sorted(glob.glob(os.path.join(self.root, "*.csproj")))
         if len(found) != 1:
-            raise ValueError(f"the C# adapter needs exactly one .csproj at the project root ({self.root}); found "
-                             f"{len(found)}. Point bfa -C at the directory of the project to optimize.")
+            below = [os.path.dirname(os.path.relpath(p, self.root)) for depth in ("*", "*/*", "*/*/*")
+                     for p in sorted(glob.glob(os.path.join(self.root, depth, "*.csproj")))]
+            raise ValueError(f"found {len(found)} .csproj files here; run BFA in the folder of one project, where its "
+                             ".csproj is" + (f" (here: {', '.join(below[:5])})" if below and not found else ""))
         return found[0]
 
     def _evaluate(self):

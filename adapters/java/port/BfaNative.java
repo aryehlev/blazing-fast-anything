@@ -44,8 +44,11 @@ import java.util.Set;
  * started for a debugger, which can replace a method while it runs (HotSwap),
  * every method stays Java.
  *
- * This class must be compiled with the project (bfa_native/ as a source root, or
- * this file copied into the source tree); without it every method stays Java.
+ * The project's build need not know this class: Build.java compiles it, and each
+ * ported class finds bfa_native/ above its own class file or jar. A program that
+ * is deployed without the project takes bfa_native/ along: next to its jar, or
+ * anywhere with -Dbfa.native.dir. Without it every method stays Java.
+ *
  * It reads _build/kernels.properties (written by Build.java, used only while
  * kernels.json is byte for byte what it was built from) and parses no JSON. CPU
  * extensions come from /proc/cpuinfo on Linux and, on macOS, from sysctl through
@@ -418,8 +421,7 @@ public final class BfaNative {
         }
         Path dir = locate();
         if (dir == null) {
-            builtProblem = "not found (no bfa_native/kernels.json above the working directory or the classes; "
-                    + "set -Dbfa.native.dir)";
+            builtProblem = "not found (no bfa_native/kernels.json above the classes, or in a folder open to everyone; set -Dbfa.native.dir)";
             return null;
         }
         Path props = dir.resolve("_build").resolve("kernels.properties");
@@ -441,29 +443,38 @@ public final class BfaNative {
         return p;
     }
 
-    /** bfa_native/: -Dbfa.native.dir, else above this class's code, else above the working directory. */
+    /**
+     * bfa_native/: -Dbfa.native.dir, else above this class's code. Never the working directory: a program started in
+     * another's folder must not load its libraries.
+     */
     private static Path locate() {
         String set = System.getProperty("bfa.native.dir");
         if (set != null && !set.isEmpty()) {
             Path d = Paths.get(set).toAbsolutePath();
             return Files.isRegularFile(d.resolve("kernels.json")) ? d : null;
         }
-        List<Path> starts = new ArrayList<>();
+        Path code;
         try {
-            starts.add(Paths.get(BfaNative.class.getProtectionDomain().getCodeSource().getLocation().toURI()));
+            code = Paths.get(BfaNative.class.getProtectionDomain().getCodeSource().getLocation().toURI());
         } catch (Exception | Error e) {
-            // no code source
+            return null;    // no code source, or a jar in a jar
         }
-        starts.add(Paths.get(System.getProperty("user.dir")));
-        for (Path s : starts) {
-            for (Path d = s.toAbsolutePath(); d != null; d = d.getParent()) {
-                Path cand = d.resolve("bfa_native");
-                if (Files.isRegularFile(cand.resolve("kernels.json"))) {
-                    return cand;
-                }
+        for (Path d = code.toAbsolutePath(); d != null; d = d.getParent()) {
+            Path cand = d.resolve("bfa_native");
+            if (Files.isRegularFile(cand.resolve("kernels.json"))) {
+                return shared(d) ? null : cand;
             }
         }
         return null;
+    }
+
+    /** Whether d is a folder like /tmp: open to everyone, and what is in it may be anybody's. */
+    private static boolean shared(Path d) {
+        try {
+            return ((int) Files.getAttribute(d, "unix:mode") & 01002) == 01002;
+        } catch (Exception | Error e) {
+            return true;
+        }
     }
 
     private static String hex(byte[] b) {

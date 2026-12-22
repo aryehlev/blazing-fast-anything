@@ -95,6 +95,7 @@ public final class Runner {
     Runner(String root, Path state) {
         this.root = root;
         this.state = state;
+        System.setProperty("bfa.native.dir", new File(root, "bfa_native").getPath());   // the classes are in `state`
         String cp = System.getenv("BFA_JAVA_CLASSPATH");
         if (cp != null && !cp.isEmpty()) {
             for (String p : cp.split(File.pathSeparator)) {

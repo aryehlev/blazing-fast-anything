@@ -34,8 +34,8 @@
 //
 // The project's SDK-style .csproj compiles this file by default (every .cs
 // file under the project directory); bfa_native/ is found next to this file
-// (its path when it was compiled), else above the application's directory or
-// the working directory.
+// (its path when it was compiled, unless that is below a folder open to
+// everyone, like /tmp), else above the application's directory.
 
 #nullable disable
 
@@ -454,7 +454,7 @@ namespace BfaNative
             dir = FindDir();
             if (dir == null)
             {
-                manifestError = "no bfa_native/kernels.json";
+                manifestError = "no bfa_native/kernels.json, or only below a folder open to everyone, like /tmp";
                 return;
             }
             var found = new Dictionary<string, Kernel>();
@@ -487,28 +487,35 @@ namespace BfaNative
 
         static string FindDir()
         {
-            var starts = new List<string>();
-            try
+            // The folder this file was compiled in; that may be long gone, and in /tmp anybody can make it again.
+            var here = Path.GetDirectoryName(Here());
+            if (!string.IsNullOrEmpty(here) && File.Exists(Path.Combine(here, "kernels.json")))
             {
-                var here = Path.GetDirectoryName(Here());
-                if (!string.IsNullOrEmpty(here))
-                    starts.Add(Path.GetDirectoryName(here));
+                var d = here;
+                while (!string.IsNullOrEmpty(d) && !Shared(d))
+                    d = Path.GetDirectoryName(d);
+                if (string.IsNullOrEmpty(d))
+                    return here;
             }
-            catch (Exception)
+            // Never the working directory: a program started in another's folder must not load its libraries.
+            for (var d = AppContext.BaseDirectory; !string.IsNullOrEmpty(d); d = Path.GetDirectoryName(d))
             {
-            }
-            starts.Add(AppContext.BaseDirectory);
-            starts.Add(Directory.GetCurrentDirectory());
-            foreach (var s in starts)
-            {
-                for (var d = s; !string.IsNullOrEmpty(d); d = Path.GetDirectoryName(d))
-                {
-                    var c = Path.Combine(d, "bfa_native");
-                    if (File.Exists(Path.Combine(c, "kernels.json")))
-                        return c;
-                }
+                var c = Path.Combine(d, "bfa_native");
+                if (File.Exists(Path.Combine(c, "kernels.json")))
+                    return Shared(d) ? null : c;
             }
             return null;
+        }
+
+        // Whether `d` is a folder like /tmp: open to everyone, and what is in it may be anybody's.
+        static bool Shared(string d)
+        {
+#if NET7_0_OR_GREATER
+            const UnixFileMode open = UnixFileMode.OtherWrite | UnixFileMode.StickyBit;
+            return OperatingSystem.IsWindows() || (File.GetUnixFileMode(d) & open) == open;
+#else
+            return true;
+#endif
         }
 
         static void Machine(out string arch, out string os)
