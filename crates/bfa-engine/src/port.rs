@@ -91,9 +91,10 @@ pub fn only_adds_hooks(old: &str, new: &str) -> bool {
     let (old, new) = (strip_hook(old), strip_hook(new));
     new == old || (!old.is_empty() && !old.ends_with('\n') && new.strip_suffix('\n') == Some(old.as_str()))
 }
-/// Manifest version 3: kernels and glue are assembly, and `function.txt` says
-/// which text of the function each kernel stands for.
-pub const VERSION: u32 = 3;
+/// Manifest version 4: kernels and glue are assembly, and `function.txt` says
+/// which text of the function each kernel stands for. What the runtime files
+/// and the glue ask of each other belongs to the version too.
+pub const VERSION: u32 = 4;
 /// The runtime files of `bfa_native/` the adapter ships (unchanged), and the
 /// one that builds the kernels.
 fn runtime_files(files: &serde_json::Value) -> (Vec<(String, String)>, String) {
@@ -144,9 +145,9 @@ pub struct Target {
 
 impl Kernel {
     /// The manifest is a file of the project: nothing it names is outside of
-    /// `bfa_native/`.
+    /// the project.
     fn has_plain_names(&self) -> bool {
-        Path::new(&self.dir).components().chain(Path::new(&self.source).components()).all(|c| matches!(c, std::path::Component::Normal(_)))
+        [&self.file, &self.dir, &self.source].iter().all(|p| Path::new(p).components().all(|c| matches!(c, std::path::Component::Normal(_))))
     }
 }
 
@@ -161,21 +162,8 @@ pub fn read_manifest(root: &Path) -> Option<Manifest> {
 fn module_and_file(c: &Contract) -> Result<(String, String, String)> {
     let module = c.adapter.get("module").and_then(|m| m.as_str()).ok_or_else(|| anyhow!("contract has no module"))?.to_string();
     let qualname = c.adapter.get("qualname").and_then(|m| m.as_str()).ok_or_else(|| anyhow!("contract has no qualname"))?.to_string();
-    // Adapters other than Python's name the file themselves.
-    let file = c.adapter.get("file").and_then(|f| f.as_str()).map_or_else(|| module_file(&module), str::to_string);
-    Ok((module.clone(), qualname, file))
-}
-
-/// `pkg.mod` → `pkg/mod.py` (packages: `pkg/__init__.py` handled by caller).
-pub fn module_file(module: &str) -> String {
-    format!("{}.py", module.replace('.', "/"))
-}
-
-fn resolve_file(root: &Path, module: &str, file: &str) -> String {
-    if !file.ends_with(".py") || root.join(file).exists() {
-        return file.to_string();
-    }
-    format!("{}/__init__.py", module.replace('.', "/"))
+    let file = c.adapter.get("file").and_then(|m| m.as_str()).ok_or_else(|| anyhow!("contract has no file"))?.to_string();
+    Ok((module, qualname, file))
 }
 
 /// Insert the hook block into a module's source (idempotent).
@@ -219,18 +207,30 @@ struct Hooked {
     files: BTreeMap<String, String>,
 }
 
-fn place_hook(lab: &mut Lab, text: &str, hook: &str, contract: &Contract, file: &str) -> Result<Hooked> {
+fn place_hook(lab: &mut Lab, text: &str, hook: &str, contract: &Contract, kernel: &Kernel) -> Result<Hooked> {
     // An adapter that places its own hook (or edits the module in another
     // way) says so; Python's goes before `if __name__ == "__main__":`.
     if !lab.adapter.has("port_hook") {
-        return Ok(Hooked { text: add_hook(&strip_hook(text), hook), function: contract.source.clone(), files: BTreeMap::new() });
+        let up = "../".repeat(kernel.file.matches('/').count());
+        let text = add_hook(&strip_hook(text), &hook.replace("{up}", &up));
+        return Ok(Hooked { text, function: contract.source.clone(), files: BTreeMap::new() });
     }
-    let r = lab.call_raw("port_hook", serde_json::json!({"text": text, "hook": hook, "contract": contract, "file": file}), 900)?;
+    let args = serde_json::json!({"text": text, "hook": hook, "contract": contract, "file": kernel.file, "target": kernel.target});
+    let r = lab.call_raw("port_hook", args, 900)?;
     Ok(Hooked {
         text: r["text"].as_str().ok_or_else(|| anyhow!("port_hook returned no text"))?.to_string(),
         function: r["function"].as_str().unwrap_or(&contract.source).to_string(),
         files: serde_json::from_value(r["files"].clone()).unwrap_or_default(),
     })
+}
+
+/// Does this line of a kernel make `symbol` visible to the linker? Where a
+/// port is assembled into the user's own program (the `static_kernel`
+/// capability: Rust), its kernel does not: only the glue next to it calls it,
+/// and the program may hold another version of the same function's kernel.
+fn exports(line: &str, symbol: &str) -> bool {
+    let mut words = line.split_whitespace();
+    matches!(words.next(), Some(".globl" | ".global")) && words.next().is_some_and(|w| w.strip_prefix('_').unwrap_or(w) == symbol)
 }
 
 /// A contract as JSON without the places in the file its adapter notes
@@ -267,6 +267,18 @@ pub fn is_ported(root: &Path, now: &Contract, arch: &str, os: &str) -> bool {
         let ours = |k: &&Kernel| k.function == now.function && (k.target.arch.as_str(), k.target.os.as_str()) == (arch, os);
         m.kernels.iter().find(ours).is_some_and(|k| is_current(&root.join(DIR).join(&k.dir), now))
     })
+}
+
+/// Remove the hooks from the files of these kernels. Another version's hooks
+/// may not fit this version's runtime; kernels that stay get new ones.
+fn unhook(ws: &Path, kernels: &[Kernel]) -> Result<()> {
+    for k in kernels.iter().filter(|k| k.has_plain_names()) {
+        let path = ws.join(&k.file);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            std::fs::write(path, strip_hook(&text))?;
+        }
+    }
+    Ok(())
 }
 
 /// Write (or update) `bfa_native/` and the hooks in a workspace. Kernels
@@ -316,7 +328,7 @@ pub fn write(ws: &Path, lab: &mut Lab, kernels: &[(Contract, Candidate)]) -> Res
         }
         let entry = Kernel {
             function: contract.function.clone(),
-            file: resolve_file(ws, &module, &file),
+            file,
             module,
             qualname,
             symbol: contract.symbol.clone(),
@@ -327,15 +339,26 @@ pub fn write(ws: &Path, lab: &mut Lab, kernels: &[(Contract, Candidate)]) -> Res
             target: Target { arch: lab.tc.arch.clone(), os: lab.tc.os.clone(), features },
             contract_sha: contract.hash(),
         };
-        jobs.push((contract.clone(), entry, header + asm));
+        let private = lab.adapter.has("static_kernel");
+        let asm: String = asm.split_inclusive('\n').filter(|l| !private || !exports(l, &contract.symbol)).collect();
+        jobs.push((contract.clone(), entry, header + &asm));
     }
     let earlier = read_manifest(ws).unwrap_or(Manifest { version: VERSION, kernels: vec![] });
     let shas: BTreeMap<String, String> = earlier.kernels.iter().map(|k| (k.function.clone(), k.contract_sha.clone())).collect();
+    if earlier.version != VERSION {
+        unhook(ws, &earlier.kernels)?;
+    }
     for k in earlier.kernels {
-        if kernels.iter().any(|(c, _)| c.function == k.function) || !k.has_plain_names() {
+        if !k.has_plain_names() {
             continue;
         }
         let base = dir.join(&k.dir);
+        if let Some((_, new, _)) = jobs.iter().find(|(c, _, _)| c.function == k.function) {
+            if new.dir != k.dir {
+                let _ = std::fs::remove_dir_all(&base); // its symbol names what the function was
+            }
+            continue;
+        }
         let read = |f: &str| std::fs::read_to_string(base.join(f)).unwrap_or_default();
         let contract = lab.contract(&k.function).ok();
         // Another version of BFA wrote its own kind of contract: the
@@ -383,7 +406,7 @@ pub fn write(ws: &Path, lab: &mut Lab, kernels: &[(Contract, Candidate)]) -> Res
         }
         let path = ws.join(&k.file);
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let hooked = place_hook(lab, &text, &hook, &contract, &k.file)?;
+        let hooked = place_hook(lab, &text, &hook, &contract, &k)?;
         std::fs::write(&path, hooked.text)?;
         std::fs::write(abs.join("function.txt"), hooked.function)?;
         for (name, text) in &hooked.files {
@@ -426,7 +449,7 @@ pub fn audit(orig: &Path, trial: &Path, lab: &mut Lab, focus: &[String]) -> Resu
     let before = read_manifest(orig).map(|m| m.kernels).unwrap_or_default();
     let mut checks = vec![];
     let mut out = vec![];
-    let mut hooked: BTreeMap<String, Vec<(Contract, std::path::PathBuf)>> = BTreeMap::new();
+    let mut hooked: BTreeMap<String, Vec<(Contract, &Kernel)>> = BTreeMap::new();
     // The runtime decides which CPUs run a kernel: it must be BFA's.
     let files = lab.call_raw("port_files", serde_json::json!({}), 60)?;
     let (runtime, _) = runtime_files(&files);
@@ -468,7 +491,7 @@ pub fn audit(orig: &Path, trial: &Path, lab: &mut Lab, focus: &[String]) -> Resu
             problems.push(format!("names do not match the contract (expected ext {ext})"));
         }
         if let Ok((module, qualname, file)) = module_and_file(&contract) {
-            if k.module != module || k.qualname != qualname || k.file != resolve_file(trial, &module, &file) {
+            if k.module != module || k.qualname != qualname || k.file != file {
                 problems.push("module/file/qualname do not match the function".into());
             }
         }
@@ -481,7 +504,7 @@ pub fn audit(orig: &Path, trial: &Path, lab: &mut Lab, focus: &[String]) -> Resu
             Ok(_) => problems.push("glue.s differs from the generated boundary glue".into()),
             Err(e) => problems.push(format!("cannot regenerate glue: {e:#}")),
         }
-        let source = read(&k.source);
+        let mut source = read(&k.source);
         if k.source != "kernel.s" || source.is_empty() {
             problems.push(format!("the kernel must be assembly, kernel.s (found {:?}): assembly is what is verified and shipped", k.source));
         }
@@ -517,7 +540,14 @@ pub fn audit(orig: &Path, trial: &Path, lab: &mut Lab, focus: &[String]) -> Resu
                 }
             }
         };
-        hooked.entry(k.file.clone()).or_default().push((contract, base));
+        if lab.adapter.has("static_kernel") {
+            if source.lines().any(|l| exports(l, &contract.symbol)) {
+                problems.push(format!("kernel.s must not export {} (.globl): only the glue in the same program calls it", contract.symbol));
+            }
+            // The lab loads it as a library of its own.
+            source = format!("\t.globl\t{}{}\n{source}", if k.target.os == "macos" { "_" } else { "" }, contract.symbol);
+        }
+        hooked.entry(k.file.clone()).or_default().push((contract, k));
         if problems.is_empty() && !verified {
             out.push(Audited { kernel: k.clone(), source });
         }
@@ -546,9 +576,10 @@ pub fn audit(orig: &Path, trial: &Path, lab: &mut Lab, focus: &[String]) -> Resu
         let new = std::fs::read_to_string(trial.join(file)).unwrap_or_default();
         let mut want = if only_adds_hooks(&old, &new) { old } else { strip_hook(&new) };
         let mut differ = vec![];
-        for (contract, base) in kernels {
-            let h = place_hook(lab, &want, hook, contract, file)?;
+        for (contract, k) in kernels {
+            let h = place_hook(lab, &want, hook, contract, k)?;
             want = h.text;
+            let base = trial.join(DIR).join(&k.dir);
             let is = |f: &str, text: &str| std::fs::read_to_string(base.join(f)).is_ok_and(|t| t == text);
             if !is("function.txt", &h.function) || !h.files.iter().all(|(f, text)| is(f, text)) {
                 differ.push(format!("function.txt{} of {}", h.files.keys().map(|f| format!(" or {f}")).collect::<String>(), contract.function));
@@ -598,6 +629,39 @@ mod tests {
         assert_eq!(hook_blocks(a), hook_blocks(b));
         assert_eq!(hook_blocks(a).len(), 2);
         assert_ne!(hook_blocks(a), hook_blocks(&b.replace("f2()", "f3()")));
+    }
+
+    #[test]
+    fn hooks_of_another_version_are_removed_inside_the_project_only() {
+        let dir = std::env::temp_dir().join(format!("bfa-unhook-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        let hooked = "f()\n\n# --- bfa:native x\nold()\n# --- end bfa:native ---\n";
+        let kernel = |file: &str| Kernel {
+            function: "k.f".into(),
+            module: "k".into(),
+            qualname: "f".into(),
+            file: file.into(),
+            symbol: "bfa_k_f".into(),
+            ext: "_bfa_k_f".into(),
+            dir: "kernels/bfa_k_f".into(),
+            source: "kernel.s".into(),
+            provenance: String::new(),
+            target: Target::default(),
+            contract_sha: String::new(),
+        };
+        for f in ["ws/k.py", "outside.py"] {
+            std::fs::write(dir.join(f), hooked).unwrap();
+        }
+        unhook(&dir.join("ws"), &[kernel("k.py"), kernel("../outside.py"), kernel("gone.py")]).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("ws/k.py")).unwrap(), "f()\n");
+        assert_eq!(std::fs::read_to_string(dir.join("outside.py")).unwrap(), hooked);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_line_that_exports_a_kernel_is_found() {
+        assert!(exports("\t.globl\tbfa_f", "bfa_f") && exports(".global _bfa_f # macOS", "bfa_f"));
+        assert!(!exports("\t.globl\tbfa_f2", "bfa_f") && !exports("bfa_f:", "bfa_f"));
     }
 
     #[test]

@@ -881,7 +881,9 @@ class _Writer:
         out = []
         if f.doc:
             out += [f"{t.comment} {line}".rstrip() for line in f.doc.splitlines()]
-        if f.exported:
+        if f.exported == "weak":  # a program may hold it more than once: the linker keeps one
+            out += [f"\t.globl\t{sym}", f"\t.weak_definition\t{sym}"] if t.macho else [f"\t.weak\t{sym}"]
+        elif f.exported:
             out.append(f"\t.globl\t{sym}")
         if not t.macho:
             out.append(f"\t.type\t{sym},@function")

@@ -16,7 +16,9 @@ The functions BFA can call are the library target's (src/lib.rs, or
 [lib] path): a project whose code is all in src/main.rs moves it into a
 library first. Function ids are Rust paths inside the crate, written with
 `.` for `::` (the separator BFA's --focus reads): `kernels.close_pairs` for
-`crate::kernels::close_pairs`, or `dot` for a function in src/lib.rs.
+`crate::kernels::close_pairs`, or `dot` for a function in src/lib.rs. At a
+workspace's root they are the functions of every member with a library, and
+their ids start with its name: `fast.kernels.dot` for `fast::kernels::dot`.
 """
 
 import hashlib
@@ -46,9 +48,14 @@ except ImportError:  # Python < 3.11
     tomllib = None
 
 COPY_SKIP = {"target", ".git", ".bfa", "node_modules", ".hg", ".svn"}
+PROBE = "bfa-probe"     # the profiler, a crate of the instrumented copy
 RUST_MUT = bfa_mutate.Lang(line_comments=("//",), block_comments=(("/*", "*/"),), strings=('"',),
                            not_ops=("!",), range_ops=("..", "..="))
 RUNTIME_BEGIN = "--- bfa:native runtime"
+# Generated code passes in a project that denies every lint (groups first, then lints that belong to none).
+ALLOW = ("unknown_lints, warnings, unused, nonstandard_style, future_incompatible, rust_2018_idioms, "
+         "rust_2024_compatibility, unsafe_code, unused_qualifications, deprecated_in_future, long_running_const_eval, "
+         "clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction")
 
 
 def cargo():
@@ -74,9 +81,12 @@ def read_toml(path):
     return out
 
 
-def symbol_for(lib, function_id):
+def symbol_for(lib, function_id, *meaning):
+    """The kernel's name in the program it is linked into, which may hold two versions of this crate: kernels
+    share a name only if their functions do the same."""
     base = re.sub(r"[^0-9A-Za-z_]", "_", function_id.replace(".", "__"))
-    return f"bfa_{base}_{hashlib.sha1(f'{lib}::{function_id}'.encode()).hexdigest()[:6]}"
+    text = json.dumps([lib, function_id, *meaning], sort_keys=True)
+    return f"bfa_{base}_{hashlib.sha256(text.encode()).hexdigest()[:10]}"
 
 
 def language_facts(params, returns, rust_ret):
@@ -133,40 +143,47 @@ class ModFile:
 
 
 class Crate:
-    """The project's library target and its module tree."""
+    """A package's library target and its module tree. Paths are relative to the project's root."""
 
-    def __init__(self, root):
+    def __init__(self, root, manifest, package, lints):
+        """`package` is `cargo metadata`'s, `lints` the [lints] that hold for it."""
         self.root = root
         self.error = None
-        path = os.path.join(root, "Cargo.toml")
-        try:
-            cargo_toml = read_toml(path)
-        except (OSError, ValueError) as e:
-            raise ValueError(f"cannot read Cargo.toml: {e}")
-        pkg = cargo_toml.get("package")
-        if not isinstance(pkg, dict) or "name" not in pkg:
-            raise ValueError("Cargo.toml has no [package]: run BFA in a crate's directory (a workspace member)")
-        self.toml = cargo_toml
-        self.package = pkg["name"]
-        ed = pkg.get("edition", "2015")
-        self.edition = str(ed) if not isinstance(ed, dict) else "2021"
-        lib = cargo_toml.get("lib") if isinstance(cargo_toml.get("lib"), dict) else {}
-        self.lib = lib.get("name", self.package.replace("-", "_"))
-        self.lib_path = lib.get("path", "src/lib.rs")
+        self.manifest = manifest
+        self.package = package["name"]
         self.files = []     # ModFile
         self.fns = {}       # id -> (ModFile, item, inline modpath within the file, reachable)
         self.consts = {}    # module path tuple -> {name: (type, value)}
-        if not os.path.exists(os.path.join(root, self.lib_path)):
-            self.error = (f"the crate has no library target ({self.lib_path}): BFA calls functions from outside "
-                          "the crate, so they must live in a library (move them from src/main.rs into src/lib.rs "
-                          "and `use` them from main)")
+        libs = [t for t in package["targets"] if any(k.endswith("lib") for k in t["kind"])]
+        self.lib = libs[0]["name"].replace("-", "_") if libs else self.package.replace("-", "_")
+        self.alias = "user_" + self.lib     # the crate's name in BFA's runner
+        self.prefix = "" if manifest == "Cargo.toml" else self.lib + "."    # of its functions' ids
+        self.edition = libs[0]["edition"] if libs else package["edition"]
+        self.lib_path = inside(root, libs[0]["src_path"]) if libs else None
+        if self.lib_path is None:
+            self.error = (f"the crate {self.package} has no library target: BFA calls functions from outside the "
+                          "crate, so they must live in a library (move them from src/main.rs into src/lib.rs and "
+                          "`use` them from main)")
+            return
+        if not {"lib", "rlib", "dylib"} & set(libs[0]["kind"]):
+            self.error = (f"the library of {self.package} is a {' and '.join(libs[0]['kind'])}: for BFA to call it "
+                          "from Rust, its crate-type must also list \"rlib\"")
             return
         self._walk(self.lib_path, [], True, os.path.dirname(self.lib_path))
-        root_file = self.files[0] if self.files else None
-        if root_file is not None:
-            for a in root_file.inner:
-                if a.replace(" ", "") in ("no_std",) or re.match(r"(forbid|deny)\((.*,)?unsafe_code", a.replace(" ", "")):
-                    self.error = f"the crate declares #![{a}]: a port needs `unsafe` blocks and std"
+        refused = []    # lint settings a port does not compile under
+        for a in self.files[0].inner if self.files else []:
+            if a == "no_std":
+                self.error = f"the crate {self.package} is #![no_std]: a port needs std"
+            elif re.match(r"forbid *\(|deny *\(.*\bunsafe_code\b", a):
+                refused.append(f"#![{a}]")
+        for tool, levels in lints.items():
+            for lint, level in levels.items() if isinstance(levels, dict) else []:
+                level = level.get("level") if isinstance(level, dict) else level
+                if level == "forbid" or level == "deny" and lint == "unsafe_code":
+                    refused.append(f"{lint} = \"{level}\" ([lints.{tool}])")
+        if refused:
+            self.error = (f"the crate {self.package} has {', '.join(refused)}: a port needs `unsafe` blocks, and to "
+                          "allow lints in the code it adds (which `deny` permits and `forbid` does not)")
 
     def _walk(self, rel, modpath, pub, child_dir):
         path = os.path.join(self.root, rel)
@@ -196,7 +213,7 @@ class Crate:
                 continue
             name = it["name"][2:] if it["name"].startswith("r#") else it["name"]
             if it["kind"] == "fn":
-                fid = ".".join(modpath + [name])
+                fid = self.prefix + ".".join(modpath + [name])
                 if fid not in self.fns:
                     self.fns[fid] = (mf, it, inline, pub and it["vis"] == "pub")
             elif it["kind"] == "mod":
@@ -217,6 +234,55 @@ class Crate:
                             self._walk(os.path.normpath(cand), modpath + [name], sub_pub,
                                        os.path.join(child_dir, name))
                             break
+
+
+def inside(root, path):
+    """`path` relative to `root`, or None when it is not below it."""
+    for r, p in ((root, path), (os.path.realpath(root), os.path.realpath(path))):
+        rel = os.path.relpath(p, r)
+        if rel.split(os.sep)[0] != os.pardir:
+            return rel
+    return None
+
+
+class Project:
+    """The package at the project's root and the members of its workspace, those with a library target."""
+
+    def __init__(self, root):
+        self.root = root
+        path = os.path.join(root, "Cargo.toml")
+        r = subprocess.run([cargo(), "metadata", "--no-deps", "--format-version=1", "--manifest-path", path], cwd=root,
+                           env=dict(os.environ, CARGO_TERM_COLOR="never"), capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            raise ValueError(f"cannot read the project's Cargo.toml:\n{r.stderr[-3000:]}")
+        self.toml = read_toml(path)
+        self.crates = []
+        self.fns = {}       # id -> (Crate, ModFile, item, inline modpath within the file, reachable)
+        without = []
+        for package in json.loads(r.stdout)["packages"]:
+            manifest = inside(root, package["manifest_path"])
+            if manifest is None:
+                continue    # the project's root is itself a member of a larger workspace
+            lints = read_toml(os.path.join(root, manifest)).get("lints") or {}
+            if lints.get("workspace"):
+                lints = (self.toml.get("workspace") or {}).get("lints") or {}
+            crate = Crate(root, manifest, package, lints)
+            (self.crates if crate.files else without).append(crate)
+        self.crates.sort(key=lambda c: (c.prefix != "", c.manifest))
+        for c in self.crates:
+            for fid, found in c.fns.items():
+                self.fns.setdefault(fid, (c, *found))
+        self.error = without[0].error if without and not self.crates else None
+
+    def find(self, function):
+        if function not in self.fns:
+            if self.error:
+                raise ValueError(f"{function}: {self.error}")
+            names = " or ".join([f"`{c.prefix}…`" for c in self.crates if c.prefix][:3])
+            raise ValueError(f"no function {function!r} in the project's libraries (ids are Rust paths with `.` for "
+                             "`::`, like kernels.dot" + (f"; those of a workspace's members start with {names}" if names
+                                                         else "") + ")")
+        return self.fns[function]
 
 
 # ==================================================================== runner
@@ -240,13 +306,14 @@ class RustAdapter(bfa_host.HostAdapter):
     NAME = "rust"
     DISPLAY = "Rust"
     VERSION = "0.1.0"
-    CAPABILITIES = ["discover", "inspect", "lower", "glue", "execute", "bench", "domain_guards", "port",
+    CAPABILITIES = ["discover", "inspect", "lower", "glue", "execute", "bench", "domain_guards", "port", "static_kernel",
                     "port_hook", "profile", "capture", "replay", "plant"]
 
     def __init__(self):
         super().__init__()
-        self.crate = None
-        self.crate_key = None
+        self.project = None
+        self.project_key = None
+        self.wanted = set()     # the crates the runner is built with
         self.raw_cases = {}
         self.variants = {}      # mutant source -> (runner, dispatch key)
         self.variant_runner = None
@@ -301,7 +368,7 @@ class RustAdapter(bfa_host.HostAdapter):
         return {"ldflags": ["-Wl,-Bsymbolic"]}
 
     # -- source
-    def _crate(self):
+    def _project(self):
         sig = []
         for dirpath, dirnames, filenames in os.walk(self.root):
             dirnames[:] = sorted(d for d in dirnames if d not in COPY_SKIP and d != "bfa_native"
@@ -314,29 +381,25 @@ class RustAdapter(bfa_host.HostAdapter):
                     except OSError:
                         pass
         key = hash(tuple(sig))
-        if self.crate is None or key != self.crate_key:
-            self.crate = Crate(self.root)
-            self.crate_key = key
-        return self.crate
+        if self.project is None or key != self.project_key:
+            self.project = Project(self.root)
+            self.project_key = key
+        return self.project
 
     def functions(self):
-        c = self._crate()
-        if c.error and not c.files:
-            raise ValueError(c.error)
-        return [{"function": fid, "file": mf.rel, "line": it["line"]} for fid, (mf, it, _, _) in c.fns.items()]
+        p = self._project()
+        if p.error:
+            raise ValueError(p.error)
+        return [{"function": fid, "file": mf.rel, "line": it["line"]} for fid, (_, mf, it, _, _) in p.fns.items()]
 
     def _consts(self, c, mf, inline):
         return dict(c.consts.get(tuple(mf.modpath + inline), {}))
 
     # -- contracts
     def analyze(self, function):
-        c = self._crate()
+        c, mf, it, inline, reachable = self._project().find(function)
         if c.error:
             raise ValueError(f"{function}: {c.error}")
-        if function not in c.fns:
-            raise ValueError(f"no function {function!r} in the crate's library (ids are Rust paths with `.` for "
-                             "`::`, like kernels.dot)")
-        mf, it, inline, reachable = c.fns[function]
         if not reachable:
             raise ValueError(f"{function}: not public (`pub fn` in `pub mod`s): BFA's runner calls it from "
                              "outside the crate")
@@ -368,7 +431,7 @@ class RustAdapter(bfa_host.HostAdapter):
         return {
             "function": function,
             "language": "rust",
-            "symbol": symbol_for(c.lib, function),
+            "symbol": symbol_for(c.lib, function, source, params, ret, consts_json, info),
             "params": params,
             "returns": ret,
             "facts": facts,
@@ -396,10 +459,11 @@ class RustAdapter(bfa_host.HostAdapter):
             raise ValueError(str(e))
 
     # -- the runner
-    def _signature_entries(self, crate, only=None):
+    def _signature_entries(self, project, wanted):
+        """What the runner needs to know of the functions `wanted(function, crate)` picks."""
         out = []
-        for fid, (mf, it, inline, reachable) in crate.fns.items():
-            if not reachable or (only is not None and fid not in only):
+        for fid, (c, mf, it, inline, reachable) in project.fns.items():
+            if not reachable or c.error or not wanted(fid, c):
                 continue
             if it["generics"] or it["quals"] or it["body"] is None:
                 continue
@@ -407,27 +471,36 @@ class RustAdapter(bfa_host.HostAdapter):
                 params, ret = front.signature(mf.toks, it)
             except front.Unsupported:
                 continue
-            out.append({"key": fid, "path": "::".join(mf.modpath + inline + [it["name"]]), "params": [(n, t if isinstance(t, str) else list(t))
-                                                            for n, t, _ in params], "ret": ret})
+            out.append({"key": fid, "crate": c.manifest,
+                        "path": "::".join([c.alias] + mf.modpath + inline + [it["name"]]),
+                        "params": [(n, t if isinstance(t, str) else list(t)) for n, t, _ in params], "ret": ret})
         return out
 
     def harness_entries(self):
-        return self._signature_entries(self._crate())
+        project = self._project()
+        if len(project.crates) == 1:
+            self.wanted.add(project.crates[0].manifest)
+        return self._signature_entries(project, lambda _, c: c.manifest in self.wanted)
 
-    def status_paths(self, crate):
-        out = []
-        for mf in crate.files:
-            if RUNTIME_BEGIN in mf.raw and mf.pub:
-                out.append("::".join(mf.modpath + ["bfa_native"]))
-        return out
+    def _want(self, function):
+        """Have the runner include the crate of `function`: a workspace can hold crates that do not build here."""
+        crate = self._project().find(function)[0]
+        if crate.manifest not in self.wanted:
+            self.wanted.add(crate.manifest)
+            self.runner.kill()      # the next call starts it again, with this crate and all it was told
 
     def build_harness(self, crate_root, entries, tag):
-        crate = self._crate() if crate_root == self.root else Crate(crate_root)
+        project = self._project() if crate_root == self.root else Project(crate_root)
+        status = [(c, "::".join([c.alias] + mf.modpath + ["bfa_native"])) for c in project.crates for mf in c.files
+                  if RUNTIME_BEGIN in mf.raw and mf.pub]
+        used = {e["crate"] for e in entries} | {c.manifest for c, _ in status}
+        deps = {c.alias: (os.path.join(crate_root, os.path.dirname(c.manifest)), c.package)
+                for c in project.crates if c.manifest in used}
         key = hashlib.sha1(f"{crate_root}|{tag}".encode()).hexdigest()[:16]
         hdir = os.path.join(self.state_dir, "rust", key)
         os.makedirs(os.path.join(hdir, "src"), exist_ok=True)
-        files = {"Cargo.toml": harness.harness_manifest(crate.package, crate_root, crate.toml),
-                 "src/main.rs": harness.harness_source(entries, self.status_paths(crate))}
+        files = {"Cargo.toml": harness.harness_manifest(deps, crate_root, project.toml),
+                 "src/main.rs": harness.harness_source(entries, [path for _, path in status])}
         try:
             with open(os.path.join(crate_root, "Cargo.lock"), encoding="utf-8") as fh:
                 files["Cargo.lock"] = fh.read()     # the crate's versions of its dependencies
@@ -454,6 +527,10 @@ class RustAdapter(bfa_host.HostAdapter):
         return next(exe for exe in reversed(built) if exe)
 
     # -- kernels
+    def load_corpus(self, id, contract, cases, **kw):
+        self._want(contract["function"])
+        return super().load_corpus(id, contract, cases, **kw)
+
     def load_cases(self, id, cases, **kw):
         self.raw_cases[id] = [[bfa_host.to_runner(a) for a in c] for c in cases]
         return super().load_cases(id, cases, **kw)
@@ -467,6 +544,7 @@ class RustAdapter(bfa_host.HostAdapter):
     def run_cases(self, function, id, impl=None, timeout_ms=2000, start=0, count=None, stop_on_timeout=False, **kw):
         impl = impl or {"kind": "current"}
         if impl.get("kind") != "source":
+            self._want(function)
             return super().run_cases(function, id, impl, timeout_ms, start, count, stop_on_timeout, **kw)
         var = self.variants.get(impl.get("source"))
         if var is None:
@@ -481,8 +559,7 @@ class RustAdapter(bfa_host.HostAdapter):
 
     # -- planted bugs
     def _mutant_py(self, text, function):
-        c = self._crate()
-        mf, it, inline, _ = c.fns[function]
+        c, mf, it, inline, _ = self._project().find(function)
         toks = front.tokenize(text)
         items, _ = front.parse_items(toks)
         fns = [x for x in items if x["kind"] == "fn"]
@@ -530,14 +607,13 @@ class RustAdapter(bfa_host.HostAdapter):
             lines[a["end_line"]:a["end_line"]] = insert
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write("\n".join(lines))
-            modpath = a["module"]
-            entries = self._signature_entries(Crate(croot), only={function})
+            entries = self._signature_entries(Project(croot), lambda fid, _: fid == function)
             if not entries:
                 return {"mutants": []}
             base = entries[0]
             for k in range(len(ok)):
                 entries.append(dict(base, key=f"{function}#mut{k}",
-                                    path=(modpath + "::" if modpath else "") + f"__bfa_mut_{k}"))
+                                    path=base["path"].rsplit("::", 1)[0] + f"::__bfa_mut_{k}"))
             runner = HarnessRunner(self, croot, lambda e=entries: e, "variant")
             try:
                 runner.ensure()
@@ -561,17 +637,18 @@ class RustAdapter(bfa_host.HostAdapter):
 
     # -- workloads: profile and capture run an instrumented copy of the crate
     def _probe(self, run):
-        c = self._crate()
-        if c.error:
-            raise ValueError(c.error)
+        project = self._project()
+        crates = [c for c in project.crates if not c.error]
+        if not crates:
+            raise ValueError(project.error or project.crates[0].error)
         pdir = os.path.join(self.state_dir, "rust", "probe-" + hashlib.sha1(self.root.encode()).hexdigest()[:12])
         croot = os.path.join(pdir, "crate")
         if os.path.isdir(croot):
             shutil.rmtree(croot)
         copy_crate(self.root, croot, self.state_dir)
         ids, edits = [], {}
-        for fid, (mf, it, inline, reachable) in c.fns.items():
-            if it["generics"] or it["quals"] or it["body"] is None or it["name"] == "main":
+        for fid, (c, mf, it, inline, reachable) in project.fns.items():
+            if c.error or it["generics"] or it["quals"] or it["body"] is None or it["name"] == "main":
                 continue
             if any(x.replace(" ", "").startswith(("no_mangle", "export_name", "target_feature", "track_caller"))
                    for x in it["attrs"]):
@@ -602,30 +679,36 @@ class RustAdapter(bfa_host.HostAdapter):
             w = harness.wrapper(k, name, vis, texts, ret_text,
                                 [(n, t if isinstance(t, str) else list(t)) for n, t, _ in params])
             name_tok = next(t for t in toks[it["first_tok"]:it["params"][0]] if t.kind == "ident" and t.text == name)
-            ed = edits.setdefault(mf.rel, [])
+            ed = edits.setdefault(mf.rel, (mf.raw, []))[1]
             ed.append((toks[it["first_tok"]].pos, toks[it["first_tok"]].pos, w))
             ed.append((name_tok.pos, name_tok.end, f"__bfa_inner_{name}"))
         if not ids:
-            raise ValueError("no function in the crate's library can be instrumented")
-        for rel, ed in edits.items():
-            mf = next(f for f in c.files if f.rel == rel)
-            text = mf.raw
+            raise ValueError("no function in the project's libraries can be instrumented")
+        for rel, (text, ed) in edits.items():
             for s, e, rep in sorted(ed, key=lambda x: (x[0], x[1]), reverse=True):
                 text = text[:s] + rep + text[e:]
             with open(os.path.join(croot, rel), "w", encoding="utf-8") as fh:
                 fh.write(text)
-        lib = os.path.join(croot, c.lib_path)
-        with open(os.path.join(os.path.dirname(lib), "__bfa_probe.rs"), "w", encoding="utf-8") as fh:
+        probe = os.path.join(croot, PROBE)
+        os.makedirs(os.path.join(probe, "src"))
+        with open(os.path.join(probe, "Cargo.toml"), "w", encoding="utf-8") as fh:
+            fh.write(f"[package]\nname = \"{PROBE}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n")
+        with open(os.path.join(probe, "src", "lib.rs"), "w", encoding="utf-8") as fh:
             fh.write(harness.probe_module(ids))
-        with open(lib, "a", encoding="utf-8") as fh:
-            fh.write("\n/// BFA's profiler (a copy of the crate made for profiling).\n"
-                     "#[doc(hidden)]\n#[allow(warnings, missing_docs)]\n#[path = \"__bfa_probe.rs\"]\n"
-                     "pub mod __bfa_probe;\n")
+        for c in crates:
+            with open(os.path.join(croot, c.manifest), "a", encoding="utf-8") as fh:
+                fh.write(f"\n[dependencies.{PROBE}]\npath = {harness.toml_value(probe)}\n")
+            with open(os.path.join(croot, c.lib_path), "a", encoding="utf-8") as fh:
+                fh.write("\n/// BFA's profiler (in a copy of the project made for profiling).\n#[doc(hidden)]\n"
+                         f"#[allow(warnings)]\npub extern crate {PROBE.replace('-', '_')} as __bfa_probe;\n")
         argv = list(run or [])
         if not argv:
             raise ValueError("no workload command")
         env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(pdir, "target"), CARGO_TERM_COLOR="never")
         if os.path.basename(argv[0]) == "cargo" and "run" in argv:
+            cut = argv.index("--") if "--" in argv else len(argv)
+            # the copy has one crate more than its lock file
+            argv = [x for x in argv[:cut] if x not in ("--locked", "--frozen")] + argv[cut:]
             cut = argv.index("--") if "--" in argv else len(argv)
             build = [cargo() if x == argv[0] else x for x in argv[:cut]]
             build[build.index("run")] = "build"
@@ -654,12 +737,12 @@ class RustAdapter(bfa_host.HostAdapter):
                 data = json.load(fh)
         finally:
             os.unlink(out)
-        c = self._crate()
+        project = self._project()
         funcs = []
         for f in data.get("functions", []):
             if not f["calls"]:
                 continue
-            mf, it, _, reachable = c.fns[f["function"]]
+            _, mf, it, _, reachable = project.fns[f["function"]]
             self_s, total_s = f["self_ns"] / 1e9, f["total_ns"] / 1e9
             funcs.append({"function": f["function"], "file": mf.rel, "name": it["name"], "line": it["line"],
                           "calls": f["calls"], "self": self_s, "total": total_s,
@@ -696,7 +779,7 @@ class RustAdapter(bfa_host.HostAdapter):
             runtime = fh.read()
         return {"files": {"bfa_native.rs": runtime}, "hook": runtime_block("../"), "build": "bfa_native.rs"}
 
-    def port_hook(self, text, hook=None, contract=None, file=None, **_):
+    def port_hook(self, text, hook=None, contract=None, file=None, target=None, **_):
         """The function's block after its opening line, and the runtime
         module's declaration at the end of the file (once)."""
         a = contract["adapter"]
@@ -717,8 +800,7 @@ class RustAdapter(bfa_host.HostAdapter):
             raise ValueError(f"{function} not found in {file}")
         lines = bfa_host.split_lines(text, keepends=True)
         open_line = toks[it["body"][0]].line
-        block = function_block(contract, up, bfa_host.machine_target(None), os.path.basename(file or a["file"]),
-                               open_line - it["line"] + 1)
+        block = function_block(contract, up, target, os.path.basename(file or a["file"]), open_line - it["line"] + 1)
         function = "".join(lines[it["line"] - 1:open_line] + [block] + lines[open_line:it["end_line"]])
         lines[open_line:open_line] = [block]
         out = "".join(lines)
@@ -744,6 +826,7 @@ def runtime_block(up):
         "functions and bfa_native/ to remove the port) ---\n"
         "/// BlazinglyFastAnything's native kernels: CPU checks and status (generated).\n"
         "#[doc(hidden)]\n"
+        f"#[allow({ALLOW})]\n"
         "#[rustfmt::skip]\n"
         f"#[path = \"{up}bfa_native/bfa_native.rs\"]\n"
         "pub mod bfa_native;\n"
@@ -754,14 +837,19 @@ OUT_TYPE = {"f64": "f64", "i64": "i64", "i32": "i32", "usize": "i64", "bool": "u
 
 
 def function_block(contract, up, target, base, above):
-    """The block for a function of the file `base`, its first line `above` lines below the function's."""
+    """The block for a function of the file `base`, its first line `above` lines below the function's.
+
+    `.ifndef`, `.weak` and `<symbol>_needs`: the program may hold another version of this crate with the same
+    kernel, as one assembly (link-time optimization) or as two; the one that is kept says what CPU it needs."""
     a = contract["adapter"]
     info = a["rust"]
     function = contract["function"]
     sym = contract["symbol"]
     ext = "_" + sym
-    arch, osname = target.arch, target.os
-    cfg_os = {"macos": "macos", "linux": "linux"}.get(osname, osname)
+    arch, osname = target["arch"], target["os"]
+    pre = "_" if osname == "macos" else ""
+    needs = f"{pre}{sym}_needs"
+    linkage = f".globl {needs}\\n.weak_definition {needs}" if pre else f".weak {needs}"
     opts = "options(att_syntax, raw)" if arch == "x86_64" else "options(raw)"
     ext_kw = "unsafe extern \"C\"" if a.get("edition") == "2024" else "extern \"C\""
     params = info["rust_params"]
@@ -795,22 +883,28 @@ def function_block(contract, up, target, base, above):
         f"{ind}// --- bfa:native {function} (generated by BlazinglyFastAnything: runs the verified native kernel; "
         "an edited function runs its own code until it is ported again; delete this block to run only the Rust code "
         "below) ---",
-        f"{ind}#[cfg(all(target_arch = \"{arch}\", target_os = \"{cfg_os}\"))]",
-        f"{ind}#[allow(unsafe_code, unused, non_snake_case, clippy::all, unknown_lints, long_running_const_eval)]",
+        f"{ind}#[cfg(all(target_arch = \"{arch}\", target_os = \"{osname}\"))]",
+        f"{ind}#[allow({ALLOW})]",
         f"{ind}#[rustfmt::skip]",
         f"{ind}let _: () = {{",
         f"{ind}    mod bfa_kernel {{",
-        f"{ind}        ::std::arch::global_asm!(include_str!(\"{up}bfa_native/kernels/{sym}/kernel.s\"), {opts});",
-        f"{ind}        ::std::arch::global_asm!(include_str!(\"{up}bfa_native/kernels/{sym}/glue.s\"), {opts});",
+        f"{ind}        ::std::arch::global_asm!(",
+        f"{ind}            \".ifndef {pre}{sym}\",",
+        f"{ind}            include_str!(\"{up}bfa_native/kernels/{sym}/kernel.s\"),",
+        f"{ind}            include_str!(\"{up}bfa_native/kernels/{sym}/glue.s\"),",
+        f"{ind}            \".text\\n{linkage}\\n{needs}: .asciz \\\"{' '.join(target['features'])}\\\"\\n.endif\",",
+        f"{ind}            {opts});",
         f"{ind}    }}",
         f"{ind}    {ext_kw} {{",
         f"{ind}        fn {ext}_call({', '.join(decl)}) -> u32;",
         f"{ind}        fn {ext}_stats(out: *mut u64);",
+        f"{ind}        static {sym}_needs: u8;",
         f"{ind}    }}",
         f"{ind}    static BFA_STATE: ::std::sync::atomic::AtomicU8 = ::std::sync::atomic::AtomicU8::new(0);",
         f"{ind}    const BFA_UNEDITED: bool = {runtime}::unedited(include_str!({json.dumps(base)}), line!(),",
         f"{ind}        include_str!(\"{up}bfa_native/kernels/{sym}/function.txt\"), @above@);",
-        f"{ind}    if {runtime}::ready(\"{function}\", &BFA_STATE, {ext}_stats, BFA_UNEDITED){guards} {{",
+        f"{ind}    if {runtime}::ready(\"{function}\", &BFA_STATE, {ext}_stats, unsafe {{ &{sym}_needs }}, "
+        f"BFA_UNEDITED){guards} {{",
     ]
     k = next(i for i, x in enumerate(body) if "line!()" in x)
     body[k + 1] = body[k + 1].replace("@above@", str(above + k))

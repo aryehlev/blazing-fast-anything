@@ -97,7 +97,7 @@ fn rust_port_is_verified_applied_and_undone() {
 
     let diff = p.expect(&["diff", "--attempt", &attempt], "ready");
     let patch = text(&diff);
-    for s in ["+++ b/bfa_native/kernels.json", "+++ b/bfa_native/bfa_native.rs", "global_asm!(include_str!(", "pub mod bfa_native;"] {
+    for s in ["+++ b/bfa_native/kernels.json", "+++ b/bfa_native/bfa_native.rs", "global_asm!(", "pub mod bfa_native;"] {
         assert!(patch.contains(s), "{s} missing from the patch:\n{patch}");
     }
     for f in ["kernel.s", "glue.s"] {

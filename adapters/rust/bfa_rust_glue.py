@@ -17,7 +17,9 @@ the kernel works on the copy, which is copied back only when the kernel
 returns BFA_OK, so a fallback after a partial update leaves the caller's
 slice untouched. Every name it defines starts with `<ext>`, so any number
 of kernels can share one assembly module (Rust gives all `global_asm!`
-blocks of a codegen unit to the assembler as one file).
+blocks of a codegen unit to the assembler as one file). `<ext>` names what
+the function does as well (symbol_for in bfa_adapter.py), and both are weak:
+two versions of a crate can bring the same kernel to one program.
 """
 
 import bfa_asm as A
@@ -57,7 +59,7 @@ def generate(contract, ext, target):
         "Called by the hook at the top of the Rust function; uses only malloc, memcpy and free."))
     calls, fallbacks = m.zeros(f"{ext}_calls", 8), m.zeros(f"{ext}_fallbacks", 8)
     classes = [c for c, _ in bfa_lower.abi_args(contract)]
-    f = m.func(f"{ext}_call", classes, ret=I, exported=True,
+    f = m.func(f"{ext}_call", classes, ret=I, exported="weak",
                doc=f"{contract['function']}: 0 = result stored, 1 = run the Rust original")
 
     def bump(name):
@@ -125,7 +127,7 @@ def generate(contract, ext, target):
     bump(fallbacks)
     f.ret(f.li(1))
 
-    s = m.func(f"{ext}_stats", [I], ret=I, exported=True, doc="out[0] = calls, out[1] = fallbacks")
+    s = m.func(f"{ext}_stats", [I], ret=I, exported="weak", doc="out[0] = calls, out[1] = fallbacks")
     out = s.params[0]
     s.store("i64", out, s.load("i64", s.addr(("data", calls))))
     s.store("i64", out, s.load("i64", s.addr(("data", fallbacks))), disp=8)
