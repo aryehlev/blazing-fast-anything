@@ -165,6 +165,7 @@ class GoAdapter(bfa_host.HostAdapter):
         super().__init__()
         self.parse_cache = (None, None)
         self.variants = {}
+        self.go = None
 
     def initialize(self, root, state_dir=None, **kw):
         # The go command resolves symlinks in its working directory (macOS:
@@ -177,10 +178,26 @@ class GoAdapter(bfa_host.HostAdapter):
         os.makedirs(d, exist_ok=True)
         return d
 
+    def _toolchain(self):
+        """(GOTOOLCHAIN for the Go this project builds with, what the compiler's output depends on). go.mod and
+        go.work may choose another Go than the installed one; everything built here is built with the project's,
+        so that it reads the code, and rounds, as the project's own build does."""
+        if self.go is None:
+            build = self._run([go_cmd(), "env", "GOVERSION", "GOAMD64", "GOARM64", "GOEXPERIMENT"], env=os.environ)
+            version = build.split("\n")[0]
+            m = re.search(r"go1\.(\d+)", version)
+            if m is None or int(m[1]) < 19:
+                raise RuntimeError("the Go pack needs Go 1.19 or later; this project builds with "
+                                   + (version or "an older one"))
+            local = self._run([go_cmd(), "env", "GOVERSION"], cwd=tempfile.gettempdir(),
+                              env=dict(os.environ, GOTOOLCHAIN="local", GOWORK="off")).strip()
+            self.go = ("local" if version == local else version.split()[0], build)
+        return self.go
+
     def _env(self):
         env = dict(os.environ)
         env.setdefault("GOFLAGS", "")
-        env["GOTOOLCHAIN"] = env.get("GOTOOLCHAIN", "local")
+        env["GOTOOLCHAIN"] = self._toolchain()[0]
         return env
 
     def _run(self, argv, cwd=None, timeout=900, env=None):
@@ -193,7 +210,7 @@ class GoAdapter(bfa_host.HostAdapter):
     def _goparse(self):
         src = os.path.join(HERE, "harness", "goparse.go")
         with open(src, "rb") as fh:
-            tag = hashlib.sha256(fh.read()).hexdigest()[:16]
+            tag = hashlib.sha256(fh.read() + self._toolchain()[1].encode()).hexdigest()[:16]
         exe = os.path.join(self._cache("tools"), f"goparse-{tag}")
         if not os.path.exists(exe):
             env = self._env()
@@ -490,8 +507,8 @@ class GoAdapter(bfa_host.HostAdapter):
 
     def _build_harness(self, replace_file=None):
         hdir, files = self._harness_sources(replace_file)
-        tag = hashlib.sha256(json.dumps(sorted(files.items())).encode() + self._fingerprint().encode()
-                             ).hexdigest()[:16]
+        tag = hashlib.sha256(json.dumps([self._toolchain()[1], sorted(files.items())]).encode()
+                             + self._fingerprint().encode()).hexdigest()[:16]
         d = self._cache("runner", tag)
         exe = os.path.join(d, "runner")
         if not os.path.exists(exe):
