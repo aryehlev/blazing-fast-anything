@@ -6,7 +6,8 @@
 Each program spins on the clock: for 480 ms in `slow`, a function of its entry file that does its work in a function
 literal where the language has them; for 240 ms in `medium`, a function of a library; and for 120 ms in `add`, a
 method. The profile must name the three with the file and the line they are written in, and with about these shares of
-the program. Then the pack is asked for the arguments of all three and of a function that does not exist: what it
+the program, in one of three tries: a profile counts the time a program has the processor, and on a busy machine others
+take some of it. Then the pack is asked for the arguments of all three and of a function that does not exist: what it
 cannot capture has no samples, and a function of the library has those it was called with.
 
 A language whose tools are missing is skipped; with BFA_REQUIRE_TOOLS set, as in CI, it fails.
@@ -606,24 +607,27 @@ def check(lang, files, argv, build, captured, work):
             what = {"script": argv[1], "args": []}
         else:
             what = {"run": argv, **({"build": build} if build else {})}
-        r = a.call("profile", **what)
-        rows = {(f["file"], f["line"]): f for f in r["functions"]}
-        errors = []
-        if SHOW:
-            for f in r["functions"]:
-                print("    ", f["function"], f'{f["file"]}:{f["line"]}', "self %.3f total %.3f" % (f["self"], f["total"]),
-                      "%.0f %%" % (100 * f["cum_frac"]), "portable" if f.get("portable") else "")
-        ids = {}
-        for name, at in where.items():
-            f = rows.get(at)
-            if f is None:
-                errors.append(f"{name} at {at[0]}:{at[1]} is not in the profile: {sorted(rows)}")
-                continue
-            ids[name] = f["function"]
-            share = f["cum_frac"] * sum(TIMES.values()) / TIMES[name]
-            if not 0.5 <= share <= 1.35:
-                errors.append(f"{name} took {TIMES[name]} of {sum(TIMES.values())} ms, and has {100 * f['cum_frac']:.0f} %"
-                              " in the profile")
+        for left in (2, 1, 0):
+            r = a.call("profile", **what)
+            rows = {(f["file"], f["line"]): f for f in r["functions"]}
+            errors, ids = [], {}
+            if SHOW:
+                for f in r["functions"]:
+                    print("    ", f["function"], f'{f["file"]}:{f["line"]}', "self %.3f total %.3f" % (f["self"], f["total"]),
+                          "%.0f %%" % (100 * f["cum_frac"]), "portable" if f.get("portable") else "")
+            for name, at in where.items():
+                f = rows.get(at)
+                if f is None:
+                    errors.append(f"{name} at {at[0]}:{at[1]} is not in the profile: {sorted(rows)}")
+                    continue
+                ids[name] = f["function"]
+                share = f["cum_frac"] * sum(TIMES.values()) / TIMES[name]
+                if not 0.5 <= share <= 1.35:
+                    errors.append(f"{name} took {TIMES[name]} of {sum(TIMES.values())} ms, and has {100 * f['cum_frac']:.0f} %"
+                                  " in the profile")
+            if not errors or not left:
+                break
+            print(f"     {lang}: again, as {'; '.join(errors)[:300]}")
         if captured and not errors:
             captured = ids.get(captured, captured)
             what["functions"] = sorted({*ids.values(), captured, "no.such"})

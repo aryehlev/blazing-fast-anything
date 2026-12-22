@@ -65,7 +65,7 @@ def commands(lang, path):
         return [["rustc", "--edition", "2021", "-D", "warnings", "-A", "dead_code", "-o", str(d / "shapes"), str(path)],
                 [str(d / "shapes")]] if tool("rustc") else None
     if lang == "cpp":
-        cxx = tool(os.environ.get("CXX"), "g++", "clang++", "c++")
+        cxx = tool(os.environ.get("CXX"), "c++", "clang++", "g++")
         return [[cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-o", str(d / "shapes"), str(path)], [str(d / "shapes")]] if cxx else None
     if lang == "java":
         return [["javac", "-Xlint:all", "-Werror", "-d", str(d), str(path)], ["java", "-cp", str(d), "Shapes"]] if tool("javac") else None
