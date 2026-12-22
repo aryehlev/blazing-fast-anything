@@ -2,16 +2,22 @@
 
 There is no profiler to attach to a C program, and BFA must not edit the
 project's build. So the workload runs in an instrumented *copy* of the
-project: in each source file, every function `f` is renamed
-`bfa_prof_impl_<k>` and followed by a wrapper `f` with the same signature
-that counts and times the call (self and total ticks: rdtsc on x86-64, the
-virtual counter on AArch64) and, for capture, records the arguments of a
-sample of calls (the first ones and every power of two). The runtime is a
-block of static functions put at the top of each file; it calls the C
-library through assembler names (no #include, so the file's own feature
-macros keep their meaning) and writes, at exit, one line per function to
-the file named by BFA_PROF_OUT. The workload command is run unchanged in
-the copy, so whatever builds the project builds the instrumented code.
+project: the body of each function begins with a variable whose attribute
+`cleanup` calls the probe again however the function ends (a return, the end
+of `main`, an exception). The probe counts and times the call (self and total
+ticks: rdtsc on x86-64, the virtual counter on AArch64) and, for capture,
+records the arguments of a sample of calls (the first ones and every power of
+two). It is a header of static functions, which takes the C library through
+assembler names (no #include, so the file's own feature macros keep their
+meaning) and writes, at exit, one line per function to the file named by
+BFA_PROF_OUT. The workload command is run unchanged in the copy, so whatever
+builds the project builds the instrumented code.
+
+Reading the clock twice takes longer than many a function does. Of functions
+that take less than 200 ns on average, one call in about 32 is timed and
+counts for the others; the others only keep the books right. What the probes
+themselves take is measured when the program starts, and the clock that they
+read leaves it out.
 """
 
 import json
@@ -24,7 +30,10 @@ import time
 
 COPY_SKIP = {".git", ".bfa", "_build", "target", "node_modules", "bfa_native", ".cache"}
 
-RUNTIME = r"""/* ---- bfa profiling runtime (instrumented copy for `bfa scan`; never in the project) ---- */
+RUNTIME = r"""/* bfa profiling runtime (instrumented copy for `bfa scan`; never in the project) */
+#ifndef BFA_P_RUNTIME
+#define BFA_P_RUNTIME 1
+#pragma GCC system_header
 #if defined(__APPLE__)
 #define BFA_P_SYM(x) "_" #x
 #define BFA_P_MONO 6
@@ -42,14 +51,25 @@ int bfa_p_fputs(const char *, void *) __asm__(BFA_P_SYM(fputs));
 int bfa_p_fclose(void *) __asm__(BFA_P_SYM(fclose));
 char *bfa_p_getenv(const char *) __asm__(BFA_P_SYM(getenv));
 int bfa_p_getpid(void) __asm__(BFA_P_SYM(getpid));
-__attribute__((weak)) unsigned long long bfa_p_child = 0;
+/* Times are in 1/1024 ticks. */
+struct bfa_p_frame { unsigned long long t0, below; int k, up; unsigned weight; unsigned char outer; };
+/* Of this thread: the time spent below the innermost frame, what the probes took, and that frame's function (from 1). */
+struct bfa_p_state { unsigned long long child, lost; int top; };
+__attribute__((weak)) __thread struct bfa_p_state bfa_p_me = {0, 0, 0};
+/* Of the program (each shared library may have its own). `sum` to `each` are about a function's inner calls (within
+   another call of it) and its outer ones; `since` to `low` about an outer call that is not over. */
+struct bfa_p_table {
+    unsigned long long calls[@N@ + 1], self[@N@ + 1], total[@N@ + 1], seen[@N@ + 1], kept[@N@ + 1], skip[@N@ + 1];
+    unsigned long long sum[2 * @N@ + 2], since[@N@ + 1], low[@N@ + 1], t0, real0, ns0, rand;
+    unsigned long long cost[4]; /* of a function's call of itself, of one not timed, of one timed; what that one sees */
+    unsigned timed[2 * @N@ + 2], by[@N@ + 1];
+    unsigned char open[@N@ + 1], left[2 * @N@ + 2], each[2 * @N@ + 2], done;
+    void *cap;
+};
+__attribute__((weak)) struct bfa_p_table bfa_p;
 #ifdef __cplusplus
 }
 #endif
-static unsigned long long bfa_p_calls[@N@], bfa_p_self[@N@], bfa_p_total[@N@], bfa_p_seen[@N@], bfa_p_kept[@N@],
-    bfa_p_skip[@N@];
-static unsigned long long bfa_p_t0, bfa_p_n0;
-static void *bfa_p_cap;
 static __inline__ __attribute__((unused)) unsigned long long bfa_p_ticks(void) {
 #if defined(__x86_64__) || defined(__i386__)
     return __builtin_ia32_rdtsc();
@@ -68,12 +88,76 @@ static __attribute__((unused)) unsigned long long bfa_p_ns(void) {
     bfa_p_clock(BFA_P_MONO, &t);
     return (unsigned long long)t.s * 1000000000ull + (unsigned long long)t.ns;
 }
-static __attribute__((unused)) void bfa_p_exit(int k, unsigned long long t0, unsigned long long c0) {
-    unsigned long long dt = bfa_p_ticks() - t0;
-    bfa_p_calls[k] += 1;
-    bfa_p_total[k] += dt;
-    bfa_p_self[k] += dt - (bfa_p_child - c0);
-    bfa_p_child = c0 + dt;
+static __inline__ __attribute__((unused)) unsigned long long bfa_p_now(void) {
+    return bfa_p_ticks() * 1024 - bfa_p_me.lost;
+}
+/* How many calls the timed one stands for (17 to 48), and how many there are to the next one. */
+static __attribute__((noinline, unused)) unsigned bfa_p_next(int j) {
+    unsigned w = bfa_p.each[j];
+    bfa_p.rand ^= bfa_p.rand << 13;
+    bfa_p.rand ^= bfa_p.rand >> 7;
+    bfa_p.rand ^= bfa_p.rand << 17;
+    bfa_p.left[j] = bfa_p.each[j] = (unsigned char)(17 + (bfa_p.rand & 31));
+    return w;
+}
+static __inline__ __attribute__((unused)) struct bfa_p_frame bfa_p_enter(int k) {
+    struct bfa_p_frame f;
+    int j;
+    bfa_p.calls[k] += 1;
+    f.t0 = 0;
+    f.below = bfa_p_me.child;
+    f.up = bfa_p_me.top;
+    f.weight = 0;
+    f.outer = 0;
+    f.k = -1;
+    if (f.up == k + 1) return f; /* calls itself: the frame it has is enough */
+    f.k = k;
+    f.outer = !bfa_p.open[k];
+    bfa_p.open[k] = 1;
+    bfa_p_me.top = k + 1;
+    j = 2 * k + f.outer;
+    if (!bfa_p.left[j]) f.weight = 1;
+    else if (!--bfa_p.left[j]) f.weight = bfa_p_next(j);
+    if (!f.weight) return f;
+    if (f.outer) {
+        bfa_p.by[k] = f.weight;
+        bfa_p.low[k] = f.below;
+        bfa_p.since[k] = bfa_p_now();
+    }
+    f.t0 = bfa_p_now();
+    return f;
+}
+static __attribute__((noinline, unused)) void bfa_p_time(const struct bfa_p_frame *f, unsigned long long t1) {
+    int k = f->k, j = 2 * k + f->outer;
+    unsigned long long dt = t1 - f->t0 - bfa_p.cost[3];
+    bfa_p.self[k] += f->weight * (dt - (bfa_p_me.child - f->below));
+    bfa_p_me.child = f->below + f->weight * dt;
+    if (f->outer) {
+        bfa_p.total[k] += f->weight * dt;
+        bfa_p.since[k] = 0;
+    }
+    bfa_p.sum[j] += dt;
+    if (++bfa_p.timed[j] % 256 == 0) {
+        double mean = (double)(long long)bfa_p.sum[j] / 256 / 1024;
+        if (mean * (double)(bfa_p_ns() - bfa_p.ns0) / (double)(bfa_p_ticks() - bfa_p.real0) >= 200) bfa_p.left[j] = 0;
+        else if (!bfa_p.left[j]) bfa_p_next(j);
+        bfa_p.sum[j] = 0;
+    }
+    bfa_p_me.lost += bfa_p.cost[2];
+}
+static __inline__ __attribute__((unused)) void bfa_p_leave(struct bfa_p_frame *f) {
+    if (f->k < 0) {
+        bfa_p_me.lost += bfa_p.cost[0];
+        return;
+    }
+    if (f->weight) {
+        bfa_p_time(f, bfa_p_now());
+    } else {
+        bfa_p_me.child = f->below; /* those that are timed count for it */
+        bfa_p_me.lost += bfa_p.cost[1];
+    }
+    bfa_p_me.top = f->up;
+    if (f->outer) bfa_p.open[f->k] = 0;
 }
 static __attribute__((unused)) char *bfa_p_dec(char *p, long long v) {
     char tmp[24];
@@ -92,13 +176,13 @@ static __attribute__((unused)) char *bfa_p_hex(char *p, unsigned long long v, in
     return p;
 }
 static __attribute__((unused)) void bfa_p_put(const char *s) {
-    if (!bfa_p_cap) {
+    if (!bfa_p.cap) {
         const char *path = bfa_p_getenv("BFA_CAP_OUT");
         if (!path) return;
-        bfa_p_cap = bfa_p_fopen(path, "a");
-        if (!bfa_p_cap) return;
+        bfa_p.cap = bfa_p_fopen(path, "a");
+        if (!bfa_p.cap) return;
     }
-    bfa_p_fputs(s, bfa_p_cap);
+    bfa_p_fputs(s, bfa_p.cap);
 }
 static __attribute__((unused)) void bfa_p_f64(double x) {
     char b[32], *p = b;
@@ -129,88 +213,113 @@ static __attribute__((unused)) void bfa_p_bytes(const unsigned char *d, long lon
     bfa_p_put("\"}");
 }
 static __attribute__((unused)) int bfa_p_take(int k, int nslices, const long long *lens) {
-    unsigned long long c = ++bfa_p_seen[k];
+    unsigned long long c = ++bfa_p.seen[k];
     int i;
-    if (bfa_p_kept[k] >= @CAP@ || !(c <= 8 || (c & (c - 1)) == 0)) return 0;
+    if (bfa_p.kept[k] >= @CAP@ || !(c <= 8 || (c & (c - 1)) == 0)) return 0;
     for (i = 0; i < nslices; i++) {
-        if (lens[i] < 0 || lens[i] > @MAXE@) { bfa_p_skip[k]++; return 0; }
+        if (lens[i] < 0 || lens[i] > @MAXE@) { bfa_p.skip[k]++; return 0; }
     }
-    bfa_p_kept[k]++;
+    bfa_p.kept[k]++;
     return 1;
 }
+/* What a probe takes: the least of some rounds of calls of an empty function, without and with one. In real code the
+   processor does more of it at the same time, so half is taken off of calls that are not timed: a function that makes
+   very many may seem slower than it is, but not faster. */
+static __attribute__((noinline, unused)) void bfa_p_bare(void) { __asm__ __volatile__("" : : : "memory"); }
+static __attribute__((noinline, unused)) void bfa_p_empty(void) {
+    struct bfa_p_frame f __attribute__((cleanup(bfa_p_leave))) = bfa_p_enter(@N@); /* the table has room for it */
+    __asm__ __volatile__("" : : : "memory");
+}
+static __attribute__((noinline, unused)) void bfa_p_measure(void) {
+    unsigned long long cost[4] = {0, 0, 0, 0}, bare = 0;
+    struct bfa_p_state was = bfa_p_me;
+    int kind, round, i;
+    for (kind = -1; kind < 3; kind++) {
+        unsigned long long best = ~0ull;
+        for (round = 0; round < 16; round++) {
+            unsigned long long t;
+            bfa_p.self[@N@] = 0;
+            bfa_p_me.top = kind ? 0 : @N@ + 1;
+            bfa_p.left[2 * @N@ + 1] = kind == 1 ? 255 : 0;
+            t = bfa_p_ticks();
+            for (i = 0; i < 64; i++) {
+                if (kind < 0) bfa_p_bare();
+                else bfa_p_empty();
+            }
+            t = (bfa_p_ticks() - t) * (1024 / 64);
+            if (t < best) {
+                best = t;
+                if (kind == 2) cost[3] = bfa_p.self[@N@] / 64;
+            }
+        }
+        if (kind < 0) bare = best;
+        else cost[kind] = best > bare ? (best - bare) / (kind == 2 ? 1 : 2) : 0;
+    }
+    for (i = 0; i < 4; i++) bfa_p.cost[i] = cost[i];
+    bfa_p_me = was;
+}
 __attribute__((constructor)) static void bfa_p_start(void) {
-    bfa_p_t0 = bfa_p_ticks();
-    bfa_p_n0 = bfa_p_ns();
+    if (bfa_p.t0) return;
+    bfa_p.rand = 88172645463325252ull;
+    bfa_p.real0 = bfa_p_ticks();
+    bfa_p.ns0 = bfa_p_ns();
+    bfa_p_measure();
+    bfa_p.real0 = bfa_p_ticks();
+    bfa_p.ns0 = bfa_p_ns();
+    bfa_p.t0 = bfa_p_now();
+}
+/* The outer calls that are not over: exit() was called in them. The latest first: it was called by the others. */
+static __attribute__((noinline, unused)) void bfa_p_unfinished(unsigned long long now) {
+    unsigned long long child = bfa_p_me.child;
+    for (;;) {
+        unsigned long long dt;
+        int k, last = -1;
+        for (k = 0; k < @N@; k++)
+            if (bfa_p.open[k] && bfa_p.since[k] && (last < 0 || bfa_p.since[k] > bfa_p.since[last])) last = k;
+        if (last < 0) return;
+        dt = now - bfa_p.since[last];
+        bfa_p.self[last] += bfa_p.by[last] * (dt - (child - bfa_p.low[last]));
+        bfa_p.total[last] += bfa_p.by[last] * dt;
+        child = bfa_p.low[last] + bfa_p.by[last] * dt;
+        bfa_p.since[last] = 0;
+    }
 }
 __attribute__((destructor)) static void bfa_p_dump(void) {
     char line[160], *p;
     int k;
+    unsigned long long now = bfa_p_now(), ns = bfa_p_ns() - bfa_p.ns0, real = (bfa_p_ticks() - bfa_p.real0) * 1024 + 1;
     const char *path = bfa_p_getenv("BFA_PROF_OUT");
-    void *f = path ? bfa_p_fopen(path, "a") : 0;
-    if (bfa_p_cap) bfa_p_fclose(bfa_p_cap);
-    bfa_p_cap = 0;
+    void *f;
+    if (bfa_p.done) return;
+    bfa_p.done = 1;
+    f = path ? bfa_p_fopen(path, "a") : 0;
+    if (bfa_p.cap) bfa_p_fclose(bfa_p.cap);
+    bfa_p.cap = 0;
     if (!f) return;
+    if (!@JUMPS@) bfa_p_unfinished(now);
+    now -= bfa_p.t0;
     p = line; *p++ = 'L'; *p++ = ' ';
     p = bfa_p_dec(p, bfa_p_getpid()); *p++ = ' ';
-    p = bfa_p_dec(p, (long long)(bfa_p_ns() - bfa_p_n0)); *p++ = ' ';
-    p = bfa_p_dec(p, (long long)(bfa_p_ticks() - bfa_p_t0)); *p++ = '\n'; *p = 0;
+    p = bfa_p_dec(p, (long long)((double)ns * (double)now / (double)real)); *p++ = ' ';
+    p = bfa_p_dec(p, (long long)now); *p++ = '\n'; *p = 0;
     bfa_p_fputs(line, f);
     for (k = 0; k < @N@; k++) {
-        if (!bfa_p_calls[k] && !bfa_p_seen[k]) continue;
+        if (!bfa_p.calls[k] && !bfa_p.seen[k]) continue;
         p = line; *p++ = 'P'; *p++ = ' ';
         p = bfa_p_dec(p, k); *p++ = ' ';
-        p = bfa_p_dec(p, (long long)bfa_p_calls[k]); *p++ = ' ';
-        p = bfa_p_dec(p, (long long)bfa_p_self[k]); *p++ = ' ';
-        p = bfa_p_dec(p, (long long)bfa_p_total[k]); *p++ = ' ';
-        p = bfa_p_dec(p, (long long)bfa_p_skip[k]); *p++ = '\n'; *p = 0;
+        p = bfa_p_dec(p, (long long)bfa_p.calls[k]); *p++ = ' ';
+        p = bfa_p_dec(p, (long long)bfa_p.self[k]); *p++ = ' ';
+        p = bfa_p_dec(p, (long long)bfa_p.total[k]); *p++ = ' ';
+        p = bfa_p_dec(p, (long long)bfa_p.skip[k]); *p++ = '\n'; *p = 0;
         bfa_p_fputs(line, f);
     }
     bfa_p_fclose(f);
 }
-/* ---- end of the bfa profiling runtime ---- */
+#endif
 """
 
 
-def split_params(s):
-    """Top-level comma split of a parameter list."""
-    out, depth, cur = [], 0, ""
-    for ch in s:
-        if ch in "(<[":
-            depth += 1
-        elif ch in ")>]":
-            depth -= 1
-        if ch == "," and depth == 0:
-            out.append(cur)
-            cur = ""
-        else:
-            cur += ch
-    if cur.strip():
-        out.append(cur)
-    return [x.strip() for x in out]
-
-
-def param_names(plist):
-    plist = plist.strip()
-    if plist in ("", "void"):
-        return []
-    names = []
-    for p in split_params(plist):
-        if p == "..." or "=" in p:
-            return None
-        m = re.search(r"\(\s*[*&]\s*(\w+)\s*\)", p)
-        if m:
-            names.append(m.group(1))
-            continue
-        p = re.sub(r"\[[^\]]*\]", "", p).strip()
-        m = re.search(r"(\w+)\s*$", p)
-        if not m or m.group(1) in ("int", "double", "char", "long", "short", "unsigned", "signed", "float", "void",
-                                   "const", "size_t", "bool", "_Bool"):
-            return None
-        names.append(m.group(1))
-    return names
-
-
-def capture_code(k, c, names):
+def capture_code(k, c):
     """The statement recording one call's arguments in contract order."""
     params = c["params"]
     lens, parts = [], []
@@ -256,56 +365,20 @@ def capture_code(k, c, names):
             f'bfa_p_put("C {k} ["); ' + " ".join(parts) + ' bfa_p_put("]\\n"); } }')
 
 
-def instrument(text, items, n, cxx, cap=320, max_elems=1 << 16):
-    """The file with each function in items ([(k, item)]) renamed and wrapped."""
-    from bfa_c_front import blank_code
-    code = blank_code(text)
-    edits = []  # (offset, remove_len, insert)
-    done = 0
+def instrument(text, items, header):
+    """The file with a probe at the start of the body of each function in items ([(k, item)]); its lines stay."""
+    probes = []
     for k, it in items:
-        if "#" in text[it["start"]:it["open"]]:
-            continue
-        head = code[it["start"]:it["open"]]
-        name = it["name"]
-        if it.get("qual", name) == "main":
-            continue  # main returns 0 by falling off its end, which a renamed copy may not do
-        rel = it["name_pos"] - it["start"]
-        if head[rel:rel + len(name)] != name:
-            continue
-        before = head[:rel]
-        m = re.match(r"\s*\((.*)\)([^()]*)$", head[rel + len(name):], re.S)
-        if not m:
-            continue
-        names = param_names(m.group(1))
-        if names is None or (not cxx and "inline" in before and "static" not in before):
-            continue
-        if re.search(r"\b(template|operator)\b", head):
-            continue
-        is_void = bool(re.search(r"\bvoid\s*$", re.sub(r"\b(static|inline|extern|__inline__|__inline)\b", "", before)))
-        impl = f"bfa_prof_impl_{k}"
-        args = ", ".join(names)
-        cap_stmt = capture_code(k, it["c"], names) if it.get("c") and it.get("capture") else ""
-        call = f"{impl}({args})"
-        if is_void:
-            body = f"{call};\n    bfa_p_exit({k}, bfa_t0, bfa_c0);"
-        else:
-            decl = f"auto &&bfa_r = {call};" if cxx else f"__typeof__({call}) bfa_r = {call};"
-            body = f"{decl}\n    bfa_p_exit({k}, bfa_t0, bfa_c0);\n    return bfa_r;"
-        wrapper = (f"\n{head.rstrip()};\n{head.rstrip()} {{\n"
-                   f"    unsigned long long bfa_c0 = bfa_p_child, bfa_t0;\n"
-                   + (f"    {cap_stmt}\n" if cap_stmt else "")
-                   + f"    bfa_t0 = bfa_p_ticks();\n    {body}\n}}\n")
-        edits.append((it["name_pos"], len(name), impl))
-        edits.append((it["close"] + 1, 0, wrapper))
-        done += 1
-    if not done:
-        return None
+        begin = f"bfa_p_enter({k})"
+        probes += [(at, f"{k}_{at}", begin) for at in it.get("lambdas") or [] if not it.get("capture")]
+        if it.get("capture"):
+            begin = f"__extension__ ({{ {capture_code(k, it['c'])} {begin}; }})"
+        probes.append((it["open"], k, begin))
     out = text
-    for at, rm, ins in sorted(edits, key=lambda e: e[0], reverse=True):
-        out = out[:at] + ins + out[at + rm:]
-    rt = RUNTIME.replace("@N@", str(max(n, 1))).replace("@CAP@", str(cap)).replace("@MAXE@", str(max_elems))
-    # Once per translation unit: a source file and the headers it includes may all be instrumented.
-    return "#ifndef BFA_P_RUNTIME\n#define BFA_P_RUNTIME 1\n" + rt + "#endif\n#line 1\n" + out
+    for at, name, begin in sorted(probes, key=lambda x: -x[0]):
+        out = (out[:at + 1] + f" struct bfa_p_frame bfa_p_here_{name} __attribute__((cleanup(bfa_p_leave), unused)) = {begin};"
+               + out[at + 1:])
+    return f'#include "{header}"\n#line 1\n' + out
 
 
 def _copy(root, dst):
@@ -314,7 +387,12 @@ def _copy(root, dst):
     shutil.copytree(root, dst, symlinks=True, ignore=ignore)
 
 
-def run_instrumented(r, plan, run, capture=False, limit=160, max_elems=1 << 16):
+class NotBuilt(RuntimeError):
+    pass
+
+
+def run_instrumented(r, plan, run, build, capture=False, limit=160, max_elems=1 << 16):
+    """The workload in a copy of the project with probes in its functions, built by its own command or by `build`."""
     base = os.path.join(r.cache, f"probe-{os.getpid()}-{int(time.time() * 1000)}")
     proj = os.path.join(base, "project")
     os.makedirs(base)
@@ -322,31 +400,38 @@ def run_instrumented(r, plan, run, capture=False, limit=160, max_elems=1 << 16):
         _copy(r.root, proj)
         by_file = {}
         for k, it in enumerate(plan):
-            if capture:
-                it = dict(it, capture=True)
-            by_file.setdefault(it["file"], []).append((k, it))
-        cxx = r.lang == "c++"
+            if not it.get("left_out"):
+                by_file.setdefault(it["file"], []).append((k, dict(it, capture=True) if capture else it))
+        header = os.path.join(base, "bfa_probe.h")
+        jumps = False       # functions that the program jumps out of are never over
         for rel, items in by_file.items():
             path = os.path.join(proj, rel)
-            with open(path, encoding="utf-8", errors="replace") as fh:
+            with open(path, encoding="latin-1", newline="") as fh:      # its bytes, as the plan counts them
                 text = fh.read()
-            new = instrument(text, items, len(plan), cxx, cap=max(2 * limit, 16), max_elems=max_elems)
-            if new is not None:
-                with open(path, "w", encoding="utf-8") as fh:
-                    fh.write(new)
+            jumps = jumps or bool(re.search(r"\b(?:_?_?(?:sig)?longjmp|setcontext|swapcontext)\b", text))
+            with open(path, "w", encoding="latin-1", newline="") as fh:
+                fh.write(instrument(text, items, header))
+        with open(header, "w") as fh:
+            fh.write(RUNTIME.replace("@N@", str(len(plan))).replace("@CAP@", str(max(2 * limit, 16)))
+                     .replace("@MAXE@", str(max_elems)).replace("@JUMPS@", str(int(jumps))))
         prof = os.path.join(base, "profile.txt")
         cap = os.path.join(base, "capture.txt")
         env = dict(os.environ, BFA_PROF_OUT=prof)
         if capture:
             env["BFA_CAP_OUT"] = cap
         env.pop("BFA_RUNNER_FDS", None)
+        if build:
+            p = subprocess.run(build, cwd=proj, env={k: v for k, v in env.items() if k not in ("BFA_PROF_OUT", "BFA_CAP_OUT")},
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=3600)
+            if p.returncode != 0:
+                raise NotBuilt(f"the build failed in the instrumented copy (exit {p.returncode}):\n" + (p.stderr or p.stdout)[-1500:])
         t0 = time.monotonic()
         p = subprocess.run(run, cwd=proj, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
                            timeout=3600)
         wall = time.monotonic() - t0
         if p.returncode != 0:
-            raise RuntimeError(f"the workload failed in the instrumented copy (exit {p.returncode}):\n"
-                               + (p.stderr or p.stdout)[-1500:])
+            raise (RuntimeError if build else NotBuilt)(f"the workload failed in the instrumented copy (exit {p.returncode}):\n"
+                                                        + (p.stderr or p.stdout)[-1500:])
         lines = open(prof).read().splitlines() if os.path.exists(prof) else []
         caps = open(cap).read().splitlines() if capture and os.path.exists(cap) else []
         return wall, lines, caps
@@ -380,18 +465,26 @@ def profile(r, p):
     run = p["run"]
     if not run:
         raise ValueError("no workload command")
-    wall, lines, _ = run_instrumented(r, plan, run)
+    try:
+        wall, lines, _ = run_instrumented(r, plan, run, p.get("build"))
+    except NotBuilt:        # code that does not compile with a probe in it: then only plain functions have one
+        plain = [dict(it, left_out=not it.get("plain")) for it in plan]
+        if all(it["left_out"] for it in plain) or not any(it["left_out"] for it in plain):
+            raise
+        wall, lines, _ = run_instrumented(r, plain, run, p.get("build"))
     ns, ticks, stats = _parse(plan, lines)
     if not ticks:
-        raise RuntimeError("the instrumented workload wrote no profile (does it exit normally, through "
-                           "return from main or exit()?)")
+        raise RuntimeError("the instrumented workload wrote no profile: it must be built by its own command or by "
+                           "`[checks] build`, and exit through a return from main or exit()")
     per_tick = ns / ticks / 1e9
     funcs = []
     for k, (calls, self_t, total_t, _skip) in stats.items():
         it = plan[k]
+        total_t = max(total_t, 0)
+        self_t = min(max(self_t, 0), total_t)       # threads: `total` is while any of them was in it
         funcs.append({"function": it["function"], "file": it["file"], "line": it["line"], "calls": calls,
                       "self": self_t * per_tick, "total": total_t * per_tick,
-                      "self_frac": self_t / ticks, "cum_frac": total_t / ticks,
+                      "self_frac": min(1.0, self_t / ticks), "cum_frac": min(1.0, total_t / ticks),
                       "portable": bool(it.get("portable", True))})
     funcs.sort(key=lambda f: -f["self"])
     return {"wall_s": wall, "profiled_s": ns / 1e9, "functions": funcs}
@@ -399,7 +492,7 @@ def profile(r, p):
 
 def capture(r, p):
     plan = p["plan"]
-    wall, lines, caps = run_instrumented(r, plan, p["run"], capture=True, limit=p.get("limit", 160),
+    wall, lines, caps = run_instrumented(r, plan, p["run"], p.get("build"), capture=True, limit=p.get("limit", 160),
                                          max_elems=p.get("max_elems", 1 << 16))
     _, _, stats = _parse(plan, lines)
     samples, calls, skipped, distinct = {}, {}, {}, {}

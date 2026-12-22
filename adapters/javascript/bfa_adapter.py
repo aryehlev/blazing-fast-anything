@@ -29,6 +29,7 @@ import bfa_host  # noqa: E402
 import bfa_js_front as front  # noqa: E402
 import bfa_js_glue  # noqa: E402
 import bfa_js_parse as parse  # noqa: E402
+import bfa_js_profile  # noqa: E402
 import bfa_mutate  # noqa: E402
 
 SKIP_DIRS = {".git", ".bfa", "bfa_native", "node_modules", "test", "tests", "__tests__", "coverage", "dist",
@@ -46,10 +47,6 @@ HOOK = (
 )
 HOOK_CONSTS = re.compile(r"\.install\(module, __filename, \{([^}\n]*)\}\)")
 MAIN_GUARD = re.compile(r"^if\s*\(\s*(require\.main\s*===?\s*module|module\s*===?\s*require\.main)\s*\)")
-
-JS = bfa_mutate.Lang(line_comments=("//",), block_comments=(("/*", "*/"),), strings=('"', "'", "`"),
-                     not_ops=("!",), extra_ops=("===", "!==", ">>>", ">>>=", "++", "--", "&&=", "||=", "??=",
-                                                "??", "?.", "**="))
 
 
 def symbol_for(function_id):
@@ -300,17 +297,21 @@ class JsAdapter(bfa_host.HostAdapter):
 
     # -- workloads
     def profile(self, run=None, **_):
-        r = self.runner.call("profile", {"run": run or []}, timeout=3600)
-        if not self.index:
-            self.functions()
-        for f in r.get("functions") or []:
-            hit = self.index.get(f["function"])
-            if hit:
-                _, scan, _ = self._scan(hit[0])
-                f["line"] = scan["functions"][hit[2]][0]["line"]
-            else:
-                f["portable"] = False  # not a function declaration this pack can read
-        return r
+        profiles, wall = bfa_js_profile.run(run or [], self.root)
+        # The function a port would replace is the one that other modules get: not one of the script they start from.
+        entry = next((a for a in (run or [])[1:] if os.path.isfile(os.path.join(self.root, a))), None)
+        ports = {(f["file"], f["line"]): f["function"] for f in self.functions()
+                 if not entry or f["file"] != os.path.normpath(entry)}
+        rows = []
+        for r in bfa_js_profile.functions(profiles, bfa_js_profile.Places(self.root, self._text)):
+            rel, f = r["file"], r["function"]
+            t = self._text(rel)
+            line = t.name_line(f)
+            port = ports.get((rel, line)) or ports.get((rel, t.first_line(f)))
+            rows.append({"function": port or self.edit_id(rel, t, f), "file": rel, "name": f.name, "line": line, "calls": 0,
+                         "self": r["self"], "total": r["total"], "self_frac": min(1.0, r["self"] / wall),
+                         "cum_frac": min(1.0, r["total"] / wall), "portable": bool(port), "callers": []})
+        return {"wall_s": wall, "profiled_s": sum(r["self"] for r in rows), "functions": rows}
 
     def capture(self, functions, run=None, limit=160, max_elems=1 << 16, seed=0, **_):
         specs = {}
@@ -331,7 +332,7 @@ class JsAdapter(bfa_host.HostAdapter):
     # -- replay
     def plant(self, function, count=3, seed=0, **_):
         src = self.function_source(function)
-        return {"mutants": bfa_mutate.plant(src["source"], JS, count, seed, first_line=src["line"])}
+        return {"mutants": bfa_mutate.plant(src["source"], bfa_mutate.JS, count, seed, first_line=src["line"])}
 
     # -- port
     def port_files(self, **_):

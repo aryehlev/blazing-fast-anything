@@ -51,6 +51,12 @@ R = Lang(line_comments=("#",), not_ops=("!",), extra_ops=("<-", "%%", "%/%", "&&
          assign_re=re.compile(r"^\s*[A-Za-z_.][\w.]*(\s*\[[^\]]*\])?\s*(<-|=)(?!=)\s*\S"))
 PHP = Lang(line_comments=("//", "#"), block_comments=(("/*", "*/"),), words_logic=("and", "or"),
            not_ops=("!",), extra_ops=("===", "!==", "<=>", "??", "?->"))
+JS = Lang(line_comments=("//",), block_comments=(("/*", "*/"),), strings=('"', "'", "`"), not_ops=("!",),
+          extra_ops=("===", "!==", ">>>", ">>>=", "++", "--", "&&=", "||=", "??=", "??", "?.", "**="))
+JAVA = Lang(line_comments=("//",), block_comments=(("/*", "*/"),), strings=('"', "'"), not_ops=("!",),
+            extra_ops=(">>>=", ">>>", "++", "--", "->", "::", "&=", "|=", "^="))
+RUST = Lang(line_comments=("//",), block_comments=(("/*", "*/"),), strings=('"',), not_ops=("!",),
+            range_ops=("..", "..="))
 
 
 def tokenize(src, lang):
@@ -117,17 +123,48 @@ def _significant(toks, k, step):
     return toks[k] if 0 <= k < len(toks) else None
 
 
-def sites(src, lang, first_line=1):
+# Calls that say yes or no.
+ASKS = {"includes", "contains", "Contains", "include?", "in_array", "has", "some", "every", "any", "any?", "all?", "none?", "key?",
+        "member?", "containsKey", "ContainsKey", "contains_key", "array_key_exists", "is_empty", "isEmpty", "empty?", "anyMatch",
+        "allMatch", "noneMatch", "Any", "All", "test", "matches", "match?", "preg_match", "equals", "Equals", "startsWith", "endsWith",
+        "StartsWith", "EndsWith", "starts_with", "ends_with", "start_with?", "end_with?", "str_contains", "is_some", "is_none"}
+# A line that is one call and nothing else: `x.add(y);`, `x << y`.
+CALL = re.compile(r"^\s*(?!(?:return|throw|raise|new|await|yield|super|this|if|while|for|switch|else)\b)[\w$@][\w$@.:?>-]*(?:\(.*\)|\s*<<\s*[\w$@.]+)\s*;?\s*$")
+
+
+def _receiver(toks, k):
+    """The token that `a.b(c).name` begins with, for the one of `name`."""
+    while k > 1 and toks[k - 1][1] in (".", "?.", "->", "?->", "::"):
+        k -= 2
+        while toks[k][1] in (")", "]"):
+            depth = 0
+            while k > 0:
+                depth += (toks[k][1] in (")", "]")) - (toks[k][1] in ("(", "["))
+                if not depth:
+                    break
+                k -= 1
+            k -= 1 if k and toks[k - 1][0] == "word" or k and toks[k - 1][1] in (")", "]") else 0
+    return k - 2 if k > 1 and toks[k - 1][0] == "ws" and toks[k - 2][1] == "new" else k
+
+
+def sites(src, lang, within=None, skip=()):
     """(kind, start, end, replacement, line, description) for every edit; the
-    function's first line (its signature) and last line are never edited."""
+    function's first line (its signature) and last line are never edited.
+
+    For checks that run the whole program: nothing outside of the part
+    `within`: (start, end), nor at the offsets `skip`, but calls are dropped
+    too, those that say yes or no are negated, and `unless` becomes `if`."""
     toks = tokenize(src, lang)
     last_line = src.rstrip().count("\n") + 1
+
+    def outside(line, start):
+        return not within[0] <= start < within[1] if within else line in (1, last_line)
     out = []
     flip = {"<": "<=", "<=": "<", ">": ">=", ">=": ">", "==": "!=", "!=": "==", "~=": "==", "===": "!==",
             "!==": "==="}
     arith = {"+": "-", "-": "+", "*": "+", "+=": "-=", "-=": "+=", "*=": "+="}
     for k, (kind, text, start, line) in enumerate(toks):
-        if line == 1 or line == last_line or kind in ("ws", "comment", "str"):
+        if outside(line, start) or kind in ("ws", "comment", "str") or start in skip:
             continue
         end = start + len(text)
         prev = _significant(toks, k, -1)
@@ -144,7 +181,7 @@ def sites(src, lang, first_line=1):
         if kind == "op" and text in arith:
             unary = prev is None or (prev[0] == "op" and prev[1] not in (")", "]", "}")) or \
                 (prev[0] == "word" and prev[1] in ("return", "and", "or", "not", "if", "then", "else", "in"))
-            if not (unary and text in ("+", "-")):
+            if not unary:       # nor is a `*` there a product: it follows a pointer
                 out.append(("arith", start, end, arith[text], line, f"{text} -> {arith[text]}"))
         if kind == "op" and text in ("&&", "||"):
             other = "||" if text == "&&" else "&&"
@@ -155,11 +192,18 @@ def sites(src, lang, first_line=1):
                 out.append(("logic", start, end, other, line, f"{text} -> {other}"))
         if text in lang.not_ops and kind in ("op", "word") and not (nxt and nxt[1] == "="):
             out.append(("logic", start, end, "", line, f"drop `{text}`"))
+        if within and lang is RUBY and kind == "word" and text == "unless":
+            out.append(("logic", start, end, "if", line, "unless -> if"))
+        if within and kind == "word" and text in ASKS and nxt and nxt[1] == "(":
+            j = _receiver(toks, k)
+            before = _significant(toks, j, -1)
+            if toks[j][2] >= within[0] and not (before and before[1] in lang.not_ops):
+                out.append(("logic", toks[j][2], toks[j][2], "!", line, f"negate {text}()"))
     lines = src.split("\n")
     pos = 0
     for i, text in enumerate(lines):
         ln = i + 1
-        if 1 < ln < last_line and lang.assign_re.match(text):
+        if 1 < ln < last_line and not outside(ln, pos) and (lang.assign_re.match(text) or within and CALL.match(text)):
             body = text.strip()
             indent = text[: len(text) - len(text.lstrip())]
             out.append(("drop", pos, pos + len(text), indent + lang.drop_with, ln, f"drop `{body[:40]}`"))
@@ -167,11 +211,11 @@ def sites(src, lang, first_line=1):
     return out
 
 
-def plant(src, lang, count=3, seed=0, first_line=1):
+def plant(src, lang, count=3, seed=0, first_line=1, within=None, skip=()):
     """Up to `count` mutants: [{kind, line, description, source}] (line in
     the file, counting from `first_line`)."""
     rng = random.Random(seed)
-    all_sites = sites(src, lang)
+    all_sites = sites(src, lang, within, skip)
     by_kind = {k: [s for s in all_sites if s[0] == k] for k in KINDS}
     for k in by_kind:
         rng.shuffle(by_kind[k])

@@ -19,12 +19,14 @@ library first. Function ids are Rust paths inside the crate, written with
 `crate::kernels::close_pairs`, or `dot` for a function in src/lib.rs. At a
 workspace's root they are the functions of every member with a library, and
 their ids start with its name: `fast.kernels.dot` for `fast::kernels::dot`.
+The profile also has methods, generic functions and those of programs.
 """
 
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -36,6 +38,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "common"))
 sys.path.insert(0, HERE)
 
+import bfa_edits  # noqa: E402
 import bfa_host  # noqa: E402
 import bfa_mutate  # noqa: E402
 import bfa_rust_front as front  # noqa: E402
@@ -49,8 +52,6 @@ except ImportError:  # Python < 3.11
 
 COPY_SKIP = {"target", ".git", ".bfa", "node_modules", ".hg", ".svn"}
 PROBE = "bfa-probe"     # the profiler, a crate of the instrumented copy
-RUST_MUT = bfa_mutate.Lang(line_comments=("//",), block_comments=(("/*", "*/"),), strings=('"',),
-                           not_ops=("!",), range_ops=("..", "..="))
 RUNTIME_BEGIN = "--- bfa:native runtime"
 # Generated code passes in a project that denies every lint (groups first, then lints that belong to none).
 ALLOW = ("unknown_lints, warnings, unused, nonstandard_style, future_incompatible, rust_2018_idioms, "
@@ -145,8 +146,9 @@ class ModFile:
 class Crate:
     """A package's library target and its module tree. Paths are relative to the project's root."""
 
-    def __init__(self, root, manifest, package, lints):
-        """`package` is `cargo metadata`'s, `lints` the [lints] that hold for it."""
+    def __init__(self, root, manifest, package, lints, program=None):
+        """`package` is `cargo metadata`'s, `lints` the [lints] that hold for it. Of a `program` (one of its other
+        targets), which nothing outside of it can call, only the files are of interest."""
         self.root = root
         self.error = None
         self.manifest = manifest
@@ -154,7 +156,7 @@ class Crate:
         self.files = []     # ModFile
         self.fns = {}       # id -> (ModFile, item, inline modpath within the file, reachable)
         self.consts = {}    # module path tuple -> {name: (type, value)}
-        libs = [t for t in package["targets"] if any(k.endswith("lib") for k in t["kind"])]
+        libs = [program] if program else [t for t in package["targets"] if any(k.endswith("lib") for k in t["kind"])]
         self.lib = libs[0]["name"].replace("-", "_") if libs else self.package.replace("-", "_")
         self.alias = "user_" + self.lib     # the crate's name in BFA's runner
         self.prefix = "" if manifest == "Cargo.toml" else self.lib + "."    # of its functions' ids
@@ -164,6 +166,9 @@ class Crate:
             self.error = (f"the crate {self.package} has no library target: BFA calls functions from outside the "
                           "crate, so they must live in a library (move them from src/main.rs into src/lib.rs and "
                           "`use` them from main)")
+            return
+        if program:
+            self._walk(self.lib_path, [], False, os.path.dirname(self.lib_path))
             return
         if not {"lib", "rlib", "dylib"} & set(libs[0]["kind"]):
             self.error = (f"the library of {self.package} is a {' and '.join(libs[0]['kind'])}: for BFA to call it "
@@ -246,17 +251,22 @@ def inside(root, path):
 
 
 class Project:
-    """The package at the project's root and the members of its workspace, those with a library target."""
+    """The package at the project's root and the members of its workspace, those with a library target. `programs` are
+    the crates of their executables."""
 
     def __init__(self, root):
         self.root = root
         path = os.path.join(root, "Cargo.toml")
+        if not os.path.exists(path):
+            raise ValueError("the project has no Cargo.toml: BFA replays and ports functions of Cargo packages; those of "
+                             "others it can edit, and judge the edit by the whole program")
         r = subprocess.run([cargo(), "metadata", "--no-deps", "--format-version=1", "--manifest-path", path], cwd=root,
                            env=dict(os.environ, CARGO_TERM_COLOR="never"), capture_output=True, text=True, errors="replace", timeout=300)
         if r.returncode != 0:
             raise ValueError(f"cannot read the project's Cargo.toml:\n{r.stderr[-3000:]}")
         self.toml = read_toml(path)
         self.crates = []
+        self.programs = []
         self.fns = {}       # id -> (Crate, ModFile, item, inline modpath within the file, reachable)
         without = []
         for package in json.loads(r.stdout)["packages"]:
@@ -268,6 +278,9 @@ class Project:
                 lints = (self.toml.get("workspace") or {}).get("lints") or {}
             crate = Crate(root, manifest, package, lints)
             (self.crates if crate.files else without).append(crate)
+            for target in package["targets"]:
+                if {"bin", "example", "bench"} & set(target["kind"]) and inside(root, target["src_path"]) is not None:
+                    self.programs.append(Crate(root, manifest, package, lints, target))
         self.crates.sort(key=lambda c: (c.prefix != "", c.manifest))
         for c in self.crates:
             for fid, found in c.fns.items():
@@ -339,7 +352,7 @@ class RustAdapter(bfa_host.HostAdapter):
             "language": self.NAME,
             "runtime": self.runtime_version(),
             "pinned_cpu": pinned,
-            "capabilities": list(self.CAPABILITIES),
+            "capabilities": self.CAPABILITIES + self.EDIT_CAPABILITIES,
             "glue": self.glue_flags(),
         }
 
@@ -572,7 +585,7 @@ class RustAdapter(bfa_host.HostAdapter):
         c = self.contracts.get(function) or self.inspect(function)
         a = c["adapter"]
         name = a["qualname"]
-        cands = bfa_mutate.plant(c["source"], RUST_MUT, count * 4, seed, first_line=a["line"])
+        cands = bfa_mutate.plant(c["source"], bfa_mutate.RUST, count * 4, seed, first_line=a["line"])
         ok = []
         for m in cands:
             try:
@@ -636,19 +649,38 @@ class RustAdapter(bfa_host.HostAdapter):
         return {"mutants": []}
 
     # -- workloads: profile and capture run an instrumented copy of the crate
-    def _probe(self, run):
-        project = self._project()
-        crates = [c for c in project.crates if not c.error]
-        if not crates:
-            raise ValueError(project.error or project.crates[0].error)
-        pdir = os.path.join(self.state_dir, "rust", "probe-" + hashlib.sha1(self.root.encode()).hexdigest()[:12])
-        croot = os.path.join(pdir, "crate")
-        if os.path.isdir(croot):
-            shutil.rmtree(croot)
-        copy_crate(self.root, croot, self.state_dir)
+    def _guarded(self, c):
+        """Of a crate's files, [(row of the profile, file, where its body begins)] of the functions that take any time:
+        methods and generic ones too."""
+        own = {(mf.rel, it["line"], it["name"]): (fid, reachable)
+               for fid, (_, mf, it, _, reachable) in (self.project.fns if self.project else {}).items()}
+        for rel in dict.fromkeys(mf.rel for mf in c.files):
+            try:
+                t = self._text(rel)
+            except (OSError, ValueError):
+                continue
+            # What a macro is given is not always code of this crate.
+            macros = [(k + 1, t.mate[k + 1]) for k in range(1, len(t.toks) - 1) if t.text(k) == "!" and t.is_word(k - 1)
+                      and k + 1 in t.mate]
+            macros += [(k + 3, t.mate[k + 3]) for k in range(len(t.toks) - 3) if t.text(k) == "macro_rules" and k + 3 in t.mate]
+            for f in t.functions:
+                a, b = f.body
+                before = {t.text(k) for k in range(f.first, next((k for k in range(f.first, a) if t.text(k) == "fn"), a))}
+                if t.text(a) != "{" or t.text(a + 1) == "#" or {"const", "async"} & before \
+                        or any(x < a < y for x, y in macros):
+                    continue
+                name = bfa_edits.last_name(f.name)
+                if name != "main" and bfa_edits.trivial(t.code(a, b)):
+                    continue
+                fid, reachable = own.get((rel, t.name_line(f), name)) or (self.edit_id(rel, t, f), False)
+                yield {"function": fid, "file": rel, "name": name, "line": t.name_line(f), "portable": reachable}, rel, t.toks[a].end
+
+    def _wrapped(self, functions):
+        """({file: its text with a function around each of those named that records its arguments}, their ids)"""
         ids, edits = [], {}
-        for fid, (c, mf, it, inline, reachable) in project.fns.items():
-            if c.error or it["generics"] or it["quals"] or it["body"] is None or it["name"] == "main":
+        for fid in functions:
+            c, mf, it, _, _ = self.project.fns.get(fid) or (None,) * 5
+            if c is None or c.error or it["generics"] or it["quals"] or it["body"] is None or it["name"] == "main":
                 continue
             if any(x.replace(" ", "").startswith(("no_mangle", "export_name", "target_feature", "track_caller"))
                    for x in it["attrs"]):
@@ -682,40 +714,108 @@ class RustAdapter(bfa_host.HostAdapter):
             ed = edits.setdefault(mf.rel, (mf.raw, []))[1]
             ed.append((toks[it["first_tok"]].pos, toks[it["first_tok"]].pos, w))
             ed.append((name_tok.pos, name_tok.end, f"__bfa_inner_{name}"))
-        if not ids:
-            raise ValueError("no function in the project's libraries can be instrumented")
+        out = {}
         for rel, (text, ed) in edits.items():
             for s, e, rep in sorted(ed, key=lambda x: (x[0], x[1]), reverse=True):
                 text = text[:s] + rep + text[e:]
-            with open(os.path.join(croot, rel), "w", encoding="utf-8") as fh:
+            out[rel] = text
+        return out, ids
+
+    def _probe(self, run, build=None, functions=None):
+        """A copy of the project, built, that measures all functions, or records the arguments of `functions`."""
+        try:
+            project = self._project()
+            crates = [c for c in project.crates if not c.error]
+            crates += [] if functions else [c for c in project.crates if c.error and c.lib_path] + project.programs
+        except ValueError:
+            # Programs that rustc builds: the commands name the files that their crates begin with.
+            roots = [os.path.normpath(x) for x in [*(build or []), *(run or [])]
+                     if x.endswith(".rs") and os.path.isfile(os.path.join(self.root, x))]
+            if functions or not roots:
+                raise
+            project = self.project = None
+            crates = [Crate(self.root, None, {"name": x}, {}, {"name": "", "edition": "", "kind": ["bin"],
+                                                              "src_path": os.path.join(self.root, x)}) for x in roots]
+        pdir = os.path.join(self.state_dir, "rust", "probe-" + hashlib.sha1(self.root.encode()).hexdigest()[:12])
+        croot = os.path.join(pdir, "crate")
+        if os.path.isdir(croot):
+            shutil.rmtree(croot)
+        copy_crate(self.root, croot, self.state_dir)
+        if functions:
+            texts, rows = self._wrapped(functions)
+        else:
+            texts, rows, begins = {}, [], {}
+            for c in crates:
+                for row, rel, at in self._guarded(c):
+                    if at not in begins.setdefault(rel, {}):
+                        begins[rel][at] = len(rows)
+                        rows.append(row)
+            for rel, at in begins.items():
+                text = self._text(rel).src
+                for k in sorted(at, reverse=True):
+                    text = text[:k] + f" let _bfa_guard = crate::__bfa_probe::enter({at[k]});" + text[k:]
+                texts[rel] = text
+        if not rows:
+            raise ValueError(project.error if project and project.error else "no function of the project can be instrumented")
+        for rel, text in texts.items():
+            with open(os.path.join(croot, rel), "w", encoding="utf-8", newline="") as fh:
                 fh.write(text)
+        module = harness.probe_module(rows if functions else [""] * len(rows))
+        if not project:         # where the crate forbids unsafe code, nothing may be allowed again
+            module = module.replace("#![allow(warnings)]\n", "", 1)
         probe = os.path.join(croot, PROBE)
         os.makedirs(os.path.join(probe, "src"))
         with open(os.path.join(probe, "Cargo.toml"), "w", encoding="utf-8") as fh:
             fh.write(f"[package]\nname = \"{PROBE}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n")
         with open(os.path.join(probe, "src", "lib.rs"), "w", encoding="utf-8") as fh:
-            fh.write(harness.probe_module(ids))
-        for c in crates:
-            with open(os.path.join(croot, c.manifest), "a", encoding="utf-8") as fh:
+            fh.write(module)
+        for manifest in dict.fromkeys(c.manifest for c in crates if project):
+            with open(os.path.join(croot, manifest), "a", encoding="utf-8") as fh:
                 fh.write(f"\n[dependencies.{PROBE}]\npath = {harness.toml_value(probe)}\n")
-            with open(os.path.join(croot, c.lib_path), "a", encoding="utf-8") as fh:
-                fh.write("\n/// BFA's profiler (in a copy of the project made for profiling).\n#[doc(hidden)]\n"
-                         f"#[allow(warnings)]\npub extern crate {PROBE.replace('-', '_')} as __bfa_probe;\n")
+        for root in dict.fromkeys(c.lib_path for c in crates):
+            with open(os.path.join(croot, root), "a", encoding="utf-8") as fh:
+                fh.write("\n// BFA's profiler (in a copy of the project made for profiling).\n" + (
+                    f"extern crate {PROBE.replace('-', '_')} as __bfa_probe;\n" if project else
+                    f"mod __bfa_probe {{\n{module}}}\n"))
         argv = list(run or [])
         if not argv:
             raise ValueError("no workload command")
-        env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(pdir, "target"), CARGO_TERM_COLOR="never")
+        # No lint of the project is about the guards.
+        rustc = os.path.join(pdir, "rustc.sh")
+        with open(rustc, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexec " + shlex.quote(os.environ.get("RUSTC_WORKSPACE_WRAPPER") or "env")
+                     + ' "$@" --cap-lints=warn\n')
+        os.chmod(rustc, 0o755)
+        env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(pdir, "target"), CARGO_TERM_COLOR="never",
+                   RUSTC_WORKSPACE_WRAPPER=rustc)
+
+        def unlocked(argv):
+            """The copy has one crate more than its lock file."""
+            cut = argv.index("--") if "--" in argv else len(argv)
+            return [x for x in argv[:cut] if x not in ("--locked", "--frozen")] + argv[cut:]
+        build = list(build or [])
         if os.path.basename(argv[0]) == "cargo" and "run" in argv:
-            cut = argv.index("--") if "--" in argv else len(argv)
-            # the copy has one crate more than its lock file
-            argv = [x for x in argv[:cut] if x not in ("--locked", "--frozen")] + argv[cut:]
-            cut = argv.index("--") if "--" in argv else len(argv)
-            build = [cargo() if x == argv[0] else x for x in argv[:cut]]
+            argv = unlocked(argv)
+            build = argv[:argv.index("--") if "--" in argv else len(argv)]
             build[build.index("run")] = "build"
+        elif build:
+            # Its products go where the workload's command looks for them, and are kept for the next time.
+            made = os.path.normpath(os.path.join(croot, os.environ.get("CARGO_TARGET_DIR") or "target"))
+            env["CARGO_TARGET_DIR"] = made
+            if made.startswith(croot + os.sep) and not os.path.lexists(made):
+                os.makedirs(os.path.join(pdir, "target"), exist_ok=True)
+                os.makedirs(os.path.dirname(made), exist_ok=True)
+                os.symlink(os.path.join(pdir, "target"), made)
+            build = unlocked(build)
+            if os.path.basename(build[0]) == "rustc":
+                build.append("--cap-lints=warn")
+        if build:
+            if os.path.basename(build[0]) == "cargo":
+                build[0] = cargo()
             r = subprocess.run(build, cwd=croot, env=env, capture_output=True, text=True, errors="replace", timeout=3600)
             if r.returncode != 0:
                 raise ValueError("building the instrumented copy failed:\n" + r.stderr[-3000:])
-        return croot, env, argv, ids
+        return croot, env, argv, rows
 
     def _run_probe(self, croot, env, argv):
         t0 = time.monotonic()
@@ -726,33 +826,41 @@ class RustAdapter(bfa_host.HostAdapter):
             raise ValueError(f"the workload failed ({r.returncode}):\n" + (r.stderr or "")[-3000:])
         return wall
 
-    def profile(self, run=None, **_):
-        croot, env, argv, ids = self._probe(run)
+    def profile(self, run=None, build=None, **_):
+        croot, env, argv, rows = self._probe(run, build)
         fd, out = tempfile.mkstemp(prefix="bfa-prof-", suffix=".json")
         os.close(fd)
         try:
             env["BFA_PROFILE_OUT"] = out
             wall = self._run_probe(croot, env, argv)
             with open(out, encoding="utf-8") as fh:
-                data = json.load(fh)
+                runs = [json.loads(line) for line in fh]
         finally:
             os.unlink(out)
-        project = self._project()
+        if not runs:
+            raise ValueError("the instrumented program wrote no profile: the workload must run what its own command or "
+                             "`[checks] build` builds, and end with a return from main or std::process::exit")
+        time_s = max(wall - sum(x["lost_ns"] for x in runs) / 1e9, 1e-9)      # without what the measuring took
         funcs = []
-        for f in data.get("functions", []):
-            if not f["calls"]:
-                continue
-            _, mf, it, _, reachable = project.fns[f["function"]]
-            self_s, total_s = f["self_ns"] / 1e9, f["total_ns"] / 1e9
-            funcs.append({"function": f["function"], "file": mf.rel, "name": it["name"], "line": it["line"],
-                          "calls": f["calls"], "self": self_s, "total": total_s,
-                          "self_frac": min(1.0, self_s / wall), "cum_frac": min(1.0, total_s / wall),
-                          "portable": reachable, "callers": []})
+        for k, row in enumerate(rows):
+            calls, self_s, total_s = (sum(x["functions"][k][key] for x in runs) for key in ("calls", "self_ns", "total_ns"))
+            if calls:
+                total_s = max(total_s / 1e9, 0.0)
+                self_s = min(max(self_s / 1e9, 0.0), total_s)       # threads: `total` is while any of them was in it
+                funcs.append({**row, "calls": calls, "self": self_s, "total": total_s,
+                              "self_frac": min(1.0, self_s / time_s), "cum_frac": min(1.0, total_s / time_s), "callers": []})
         funcs.sort(key=lambda x: -x["self"])
         return {"wall_s": wall, "profiled_s": sum(f["self"] for f in funcs), "functions": funcs}
 
-    def capture(self, functions, run=None, limit=160, max_elems=1 << 16, seed=0, **_):
-        croot, env, argv, ids = self._probe(run)
+    def capture(self, functions, run=None, limit=160, max_elems=1 << 16, seed=0, build=None, **_):
+        samples = {f: [] for f in functions}
+        calls = {f: 0 for f in functions}
+        skipped = {f: 0 for f in functions}
+        distinct = {f: 0 for f in functions}
+        self._project()
+        if not self._wrapped(functions)[1]:
+            return {"samples": samples, "calls": calls, "skipped": skipped, "distinct": distinct}
+        croot, env, argv, _ids = self._probe(run, build, functions)
         fd, out = tempfile.mkstemp(prefix="bfa-capture-", suffix=".json")
         os.close(fd)
         try:
@@ -763,10 +871,6 @@ class RustAdapter(bfa_host.HostAdapter):
                 data = json.load(fh) if os.path.getsize(out) else {"functions": []}
         finally:
             os.unlink(out)
-        samples = {f: [] for f in functions}
-        calls = {f: 0 for f in functions}
-        skipped = {f: 0 for f in functions}
-        distinct = {f: 0 for f in functions}
         for f in data.get("functions", []):
             fid = f["function"]
             samples[fid] = [[bfa_host.from_runner(x) for x in case] for case in f["samples"]]

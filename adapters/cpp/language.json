@@ -3,6 +3,7 @@
   "display": "C++",
   "fence": "cpp",
   "exts": ["cpp", "cc", "cxx", "hpp"],
+  "edit_exts": ["h", "hh", "hxx", "ipp", "inl"],
   "comment": "//",
   "script": "bfa_adapter.py",
   "runtime": ["c++", "--version"],

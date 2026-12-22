@@ -3,13 +3,16 @@
 // a workload it profiles or whose arguments it captures. The workload runs
 // as itself, in a process of its own; nothing is installed.
 //
-// BFA_PHP_INSTRUMENT names a JSON file: {mode, out, files: {path: {sha1,
+// BFA_PHP_INSTRUMENT names a JSON file: {mode, out, main, files: {path: {sha1,
 // edits: [[offset, text], ...]}}, limit, max_elems, seed}. A `file` stream
 // wrapper serves those project files with the edits applied (the adapter
 // computed them: a call at the top of each function body, a `finally` at its
 // end, all on the same lines), when the file on disk is still the one the
 // edits were made for. Everything else is passed through to the real file
 // system. The results go to `out` as JSON at shutdown.
+//
+// PHP opens the script it was started with before this file runs, so past the
+// wrapper. If `main` names it, this file includes it instead, as its last act.
 
 final class BfaInstrumentStream
 {
@@ -20,6 +23,7 @@ final class BfaInstrumentStream
     /** @var resource|null */
     private $d;
     public static array $files = [];
+    public static ?string $main = null;
 
     private static function off(): void
     {
@@ -54,6 +58,10 @@ final class BfaInstrumentStream
                     usort($edits, static fn($a, $b) => $b[0] <=> $a[0]);
                     foreach ($edits as [$at, $text]) {
                         $src = substr($src, 0, $at) . $text . substr($src, $at);
+                    }
+                    if ($real === self::$main) {
+                        // In an included file, a first line `#!...` would be output. The lines keep their numbers.
+                        $src = preg_replace('/^#![^\n]*\n<\?php(?=\s)/i', "<?php\n", $src, 1);
                     }
                     $this->h = fopen('php://memory', 'w+b');
                     fwrite($this->h, $src);
@@ -382,6 +390,7 @@ final class BfaCap
     }
     $cfg = json_decode((string)file_get_contents($cfgPath), true);
     BfaInstrumentStream::$files = $cfg['files'];
+    BfaInstrumentStream::$main = $cfg['main'] ?? null;
     BfaCap::$limit = (int)($cfg['limit'] ?? 160);
     BfaCap::$maxElems = (int)($cfg['max_elems'] ?? 65536);
     BfaCap::$rng = ((int)($cfg['seed'] ?? 0) * 2654435761 + 88172645463325252) | 1;
@@ -403,3 +412,8 @@ final class BfaCap
     stream_wrapper_unregister('file');
     stream_wrapper_register('file', BfaInstrumentStream::class);
 })();
+
+if (BfaInstrumentStream::$main !== null) {
+    require BfaInstrumentStream::$main;
+    exit;
+}

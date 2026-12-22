@@ -31,6 +31,9 @@ pub struct Language {
     pub fence: String,
     /// Source file extensions.
     pub exts: Vec<String>,
+    /// More extensions, of files whose functions can be edited but not ported.
+    #[serde(default)]
+    pub edit_exts: Vec<String>,
     /// The adapter program, relative to `adapters/<name>/`.
     pub script: String,
     /// The runtime's command and a flag printing its version (`bfa doctor`).
@@ -135,10 +138,15 @@ pub fn fence(name: &str) -> &'static str {
     language(name).map_or("", |l| l.fence.as_str())
 }
 
-/// The language whose source files have this extension.
-pub fn language_for_file(path: &str) -> Option<&'static Language> {
-    let ext = path.rsplit_once('.')?.1;
-    languages().iter().find(|l| l.exts.iter().any(|x| x == ext))
+impl Language {
+    pub fn reads(&self, path: &str) -> bool {
+        path.rsplit_once('.').is_some_and(|(_, ext)| self.exts.iter().chain(&self.edit_exts).any(|x| x == ext))
+    }
+}
+
+/// The language whose source files have this extension: the project's own, if it is one of them.
+pub fn language_for_file(path: &str, project: &str) -> Option<&'static Language> {
+    language(project).filter(|l| l.reads(path)).or_else(|| languages().iter().find(|l| l.reads(path)))
 }
 
 /// The command that assembles a port's kernels, with `python3` meaning the

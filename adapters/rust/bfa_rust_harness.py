@@ -771,7 +771,7 @@ fn main() {
 
 # ------------------------------------------------------------------ probe
 def wrapper(k, name, vis, params_text, ret_text, params):
-    """A function named `name` that records the call `k` and calls
+    """A function named `name` that records the arguments of its call as those of the function `k`, and calls
     `__bfa_inner_<name>` (the original body)."""
     names = [f"bfa_a{i}" for i in range(len(params))]
     sig = ", ".join(f"{n}: {t}" for n, t in zip(names, params_text))
@@ -803,7 +803,6 @@ def wrapper(k, name, vis, params_text, ret_text, params):
     lines.append(f"        crate::__bfa_probe::capture({k}, h.finish(), {' + '.join(sizes) or '0'}, "
                  f"&|| format!(\"[{{}}]\", {enc}));")
     lines.append("    }")
-    lines.append(f"    let _bfa_guard = crate::__bfa_probe::enter({k});")
     lines.append(f"    __bfa_inner_{name}({', '.join(names)})")
     lines.append("}")
     return "\n".join(lines) + "\n"
@@ -812,24 +811,46 @@ def wrapper(k, name, vis, params_text, ret_text, params):
 def probe_module(ids):
     n = len(ids)
     return PROBE_RS.replace("@N@", str(max(n, 1))).replace(
-        "@IDS@", ", ".join(json.dumps(i) for i in ids) or "\"\"")
+        "@IDS@", ", ".join(json.dumps(i, ensure_ascii=False) for i in ids) or "\"\"")
 
 
 PROBE_RS = r'''// Profiling and argument capture for BFA (generated; test scaffolding in a copy of the project).
+//
+// A function's body begins with `let _guard = enter(k)`: the call is counted, and timed until the guard is dropped.
+// The books are those of the C and C++ packs' probe: of short functions one call in about 32 is timed and counts for
+// the others, and what the probes themselves take is measured first and left out. Times are in 1/1024 ticks.
 #![allow(warnings)]
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::Instant;
 
 pub const IDS: [&str; @N@] = [@IDS@];
+const N: usize = @N@; // one place more in the tables is for the probe's own function
+const NONE: usize = usize::MAX;
 const Z: AtomicU64 = AtomicU64::new(0);
-static CALLS: [AtomicU64; @N@] = [Z; @N@];
-static SELF_NS: [AtomicU64; @N@] = [Z; @N@];
-static TOTAL_NS: [AtomicU64; @N@] = [Z; @N@];
-static MODE: AtomicU8 = AtomicU8::new(0); // 1 profile, 2 capture
+const B: AtomicU8 = AtomicU8::new(0);
+static CALLS: [AtomicU64; N + 1] = [Z; N + 1];
+static OWN: [AtomicU64; N + 1] = [Z; N + 1];
+static TOTAL: [AtomicU64; N + 1] = [Z; N + 1];
+static OPEN: [AtomicU8; N + 1] = [B; N + 1];
+// About an outer call (one that is not within another call of the function) that is not over.
+static SINCE: [AtomicU64; N + 1] = [Z; N + 1];
+static LOW: [AtomicU64; N + 1] = [Z; N + 1];
+static BY: [AtomicU64; N + 1] = [Z; N + 1];
+// About a function's inner calls (even places) and its outer ones (odd places).
+static SUM: [AtomicU64; 2 * N + 2] = [Z; 2 * N + 2];
+static TIMED: [AtomicU64; 2 * N + 2] = [Z; 2 * N + 2];
+static LEFT: [AtomicU8; 2 * N + 2] = [B; 2 * N + 2];
+static EACH: [AtomicU8; 2 * N + 2] = [B; 2 * N + 2];
+// What a probe takes: of a function's call of itself, of one not timed, of one timed; what that one sees of it.
+static COST: [AtomicU64; 4] = [Z; 4];
+static REAL0: AtomicU64 = AtomicU64::new(0);
+static RAND: AtomicU64 = AtomicU64::new(88172645463325252);
+static START: OnceLock<Instant> = OnceLock::new();
+static MODE: AtomicU8 = AtomicU8::new(0); // 1 profile, 2 capture, 3 neither
 static INIT: Once = Once::new();
 
 struct Cap {
@@ -845,19 +866,35 @@ struct Cap {
 
 static CAP: Mutex<Option<Cap>> = Mutex::new(None);
 
+/// Of a thread: the time spent below its innermost guard, what the probes took, and that guard's function (from 1).
+struct Me {
+    child: Cell<u64>,
+    lost: Cell<u64>,
+    top: Cell<usize>,
+}
+
 thread_local! {
-    static STACK: RefCell<Vec<(usize, Instant, u64)>> = RefCell::new(Vec::new());
-    static DEPTH: RefCell<Vec<u32>> = RefCell::new(vec![0; @N@]);
+    static ME: Me = const { Me { child: Cell::new(0), lost: Cell::new(0), top: Cell::new(0) } };
+}
+
+/// It has no destructor, so it is there as long as its thread. (`with` with all of a guard in it is not inlined.)
+#[inline(always)]
+fn me<'a>() -> &'a Me {
+    unsafe { &*ME.with(|me| me as *const Me) }
 }
 
 extern "C" {
     fn atexit(f: extern "C" fn()) -> i32;
 }
 
+#[cold]
 fn init() {
     INIT.call_once(|| {
+        let _ = START.set(Instant::now());
         if std::env::var_os("BFA_PROFILE_OUT").is_some() {
             MODE.store(1, Relaxed);
+            set(&REAL0, ticks());
+            measure();
         } else if std::env::var_os("BFA_CAPTURE_OUT").is_some() {
             let ids: Vec<String> = std::env::var("BFA_CAPTURE_IDS").unwrap_or_default().split('\n').map(|s| s.to_string()).collect();
             let num = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(d);
@@ -866,13 +903,14 @@ fn init() {
                 limit: num("BFA_CAPTURE_LIMIT", 160) as usize,
                 max: num("BFA_CAPTURE_MAX", 1 << 16) as usize,
                 rng: num("BFA_CAPTURE_SEED", 0) ^ 0x9E37_79B9_7F4A_7C15,
-                seen: vec![0; @N@],
-                skipped: vec![0; @N@],
-                distinct: (0..@N@).map(|_| HashSet::new()).collect(),
-                samples: vec![Vec::new(); @N@],
+                seen: vec![0; N],
+                skipped: vec![0; N],
+                distinct: (0..N).map(|_| HashSet::new()).collect(),
+                samples: vec![Vec::new(); N],
             });
             MODE.store(2, Relaxed);
         } else {
+            MODE.store(3, Relaxed);
             return;
         }
         unsafe {
@@ -881,46 +919,219 @@ fn init() {
     });
 }
 
-pub struct Guard {
-    on: bool,
+#[inline(always)]
+fn get(a: &AtomicU64) -> u64 {
+    a.load(Relaxed)
+}
+#[inline(always)]
+fn set(a: &AtomicU64, v: u64) {
+    a.store(v, Relaxed)
+}
+#[inline(always)]
+fn add(a: &AtomicU64, v: u64) {
+    a.store(a.load(Relaxed).wrapping_add(v), Relaxed)
 }
 
-#[inline]
-pub fn enter(k: usize) -> Guard {
-    init();
-    if MODE.load(Relaxed) != 1 {
-        return Guard { on: false };
+#[inline(always)]
+fn ticks() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_rdtsc()
     }
-    CALLS[k].fetch_add(1, Relaxed);
-    DEPTH.with(|d| d.borrow_mut()[k] += 1);
-    STACK.with(|s| s.borrow_mut().push((k, Instant::now(), 0)));
-    Guard { on: true }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let v: u64;
+        std::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack));
+        v
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        START.get().map_or(0, |t| t.elapsed().as_nanos() as u64)
+    }
+}
+
+#[inline(always)]
+fn now(me: &Me) -> u64 {
+    ticks().wrapping_mul(1024).wrapping_sub(me.lost.get())
+}
+
+fn real_ns() -> f64 {
+    START.get().map_or(0.0, |t| t.elapsed().as_nanos() as f64)
+}
+
+/// How long 1/1024 ticks are.
+fn unit_ns() -> f64 {
+    real_ns() / (ticks().wrapping_sub(get(&REAL0)) as f64 * 1024.0).max(1.0)
+}
+
+pub struct Guard {
+    t0: u64,
+    below: u64,
+    weight: u64,
+    k: usize,
+    up: usize,
+    outer: bool,
+}
+
+#[inline(always)]
+pub fn enter(k: usize) -> Guard {
+    if MODE.load(Relaxed) == 0 {
+        init();
+    }
+    add(&CALLS[k], 1);
+    let me = me();
+    let mut f = Guard { t0: 0, below: me.child.get(), weight: 0, k: NONE, up: me.top.get(), outer: false };
+    if f.up == k + 1 {
+        return f; // calls itself: the guard it has is enough
+    }
+    f.k = k;
+    f.outer = OPEN[k].load(Relaxed) == 0;
+    OPEN[k].store(1, Relaxed);
+    me.top.set(k + 1);
+    let j = 2 * k + f.outer as usize;
+    let left = LEFT[j].load(Relaxed);
+    if left == 0 {
+        f.weight = 1;
+    } else {
+        LEFT[j].store(left - 1, Relaxed);
+        if left == 1 {
+            f.weight = next(j);
+        }
+    }
+    if f.weight == 0 {
+        return f;
+    }
+    if f.outer {
+        set(&BY[k], f.weight);
+        set(&LOW[k], f.below);
+        set(&SINCE[k], now(me));
+    }
+    f.t0 = now(me);
+    f
+}
+
+/// How many calls the timed one stands for (17 to 48), and how many there are to the next one.
+#[inline(never)]
+fn next(j: usize) -> u64 {
+    let mut r = get(&RAND);
+    r ^= r << 13;
+    r ^= r >> 7;
+    r ^= r << 17;
+    set(&RAND, r);
+    let n = 17 + (r & 31) as u8;
+    LEFT[j].store(n, Relaxed);
+    EACH[j].swap(n, Relaxed) as u64
+}
+
+#[inline(never)]
+fn time(f: &Guard, t1: u64, me: &Me) {
+    let j = 2 * f.k + f.outer as usize;
+    let dt = t1.wrapping_sub(f.t0).wrapping_sub(get(&COST[3]));
+    let below = me.child.get().wrapping_sub(f.below);
+    add(&OWN[f.k], f.weight.wrapping_mul(dt.wrapping_sub(below)));
+    me.child.set(f.below.wrapping_add(f.weight.wrapping_mul(dt)));
+    if f.outer {
+        add(&TOTAL[f.k], f.weight.wrapping_mul(dt));
+        set(&SINCE[f.k], 0);
+    }
+    add(&SUM[j], dt);
+    add(&TIMED[j], 1);
+    if get(&TIMED[j]) % 256 == 0 {
+        if get(&SUM[j]) as i64 as f64 / 256.0 * unit_ns() >= 200.0 {
+            LEFT[j].store(0, Relaxed);
+        } else if LEFT[j].load(Relaxed) == 0 {
+            next(j);
+        }
+        set(&SUM[j], 0);
+    }
+    me.lost.set(me.lost.get().wrapping_add(get(&COST[2])));
 }
 
 impl Drop for Guard {
+    #[inline(always)]
     fn drop(&mut self) {
-        if !self.on {
+        let me = me();
+        if self.k == NONE {
+            me.lost.set(me.lost.get().wrapping_add(get(&COST[0])));
             return;
         }
-        let now = Instant::now();
-        STACK.with(|s| {
-            let mut s = s.borrow_mut();
-            if let Some((k, t0, child)) = s.pop() {
-                let el = now.duration_since(t0).as_nanos() as u64;
-                SELF_NS[k].fetch_add(el.saturating_sub(child), Relaxed);
-                let outer = DEPTH.with(|d| {
-                    let mut d = d.borrow_mut();
-                    d[k] -= 1;
-                    d[k] == 0
-                });
-                if outer {
-                    TOTAL_NS[k].fetch_add(el, Relaxed);
-                }
-                if let Some(top) = s.last_mut() {
-                    top.2 += el;
+        if self.weight != 0 {
+            time(self, now(me), me);
+        } else {
+            me.child.set(self.below); // those that are timed count for it
+            me.lost.set(me.lost.get().wrapping_add(get(&COST[1])));
+        }
+        me.top.set(self.up);
+        if self.outer {
+            OPEN[self.k].store(0, Relaxed);
+        }
+    }
+}
+
+#[inline(never)]
+fn bare() {
+    std::hint::black_box(());
+}
+#[inline(never)]
+fn empty() {
+    let _guard = enter(N);
+    std::hint::black_box(());
+}
+
+/// The least of some rounds of calls of an empty function, without and with a guard. In real code the processor does
+/// more of it at the same time, so half is taken off of calls that are not timed: a function that makes very many may
+/// seem slower than it is, but not faster.
+fn measure() {
+    let mut cost = [0u64; 4];
+    let mut plain = 0;
+    let me = me();
+    let was = (me.child.get(), me.lost.get(), me.top.get());
+    for kind in 0..4 {
+        let mut best = u64::MAX;
+        for _ in 0..16 {
+            set(&OWN[N], 0);
+            me.top.set(if kind == 1 { N + 1 } else { 0 });
+            LEFT[2 * N + 1].store(if kind == 2 { 255 } else { 0 }, Relaxed);
+            let t = ticks();
+            for _ in 0..64 {
+                if kind == 0 {
+                    bare()
+                } else {
+                    empty()
                 }
             }
-        });
+            let t = ticks().wrapping_sub(t) * (1024 / 64);
+            if t < best {
+                best = t;
+                if kind == 3 {
+                    cost[3] = get(&OWN[N]) / 64;
+                }
+            }
+        }
+        if kind == 0 {
+            plain = best;
+        } else {
+            cost[kind - 1] = best.saturating_sub(plain) / if kind == 3 { 1 } else { 2 };
+        }
+    }
+    me.child.set(was.0);
+    me.lost.set(was.1);
+    me.top.set(was.2);
+    for (to, v) in COST.iter().zip(cost) {
+        set(to, v);
+    }
+}
+
+/// The outer calls that are not over: the process ended in them. The latest first: the others called it.
+fn unfinished(now: u64, mut child: u64) {
+    loop {
+        let open = |k: &usize| OPEN[*k].load(Relaxed) != 0 && get(&SINCE[*k]) != 0;
+        let Some(k) = (0..N).filter(open).max_by_key(|k| get(&SINCE[*k])) else { return };
+        let (dt, by, low) = (now.wrapping_sub(get(&SINCE[k])), get(&BY[k]), get(&LOW[k]));
+        add(&OWN[k], by.wrapping_mul(dt.wrapping_sub(child.wrapping_sub(low))));
+        add(&TOTAL[k], by.wrapping_mul(dt));
+        child = low.wrapping_add(by.wrapping_mul(dt));
+        set(&SINCE[k], 0);
     }
 }
 
@@ -990,21 +1201,25 @@ extern "C" fn dump() {
             Some(p) => p,
             None => return,
         };
-        let mut s = String::from("{\"functions\":[");
+        let lost = me().lost.get();
+        unfinished(now(me()), me().child.get());
+        let unit = unit_ns();
+        let mut s = format!("{{\"lost_ns\":{:.0},\"functions\":[", lost as f64 * unit);
         for k in 0..IDS.len() {
             if k > 0 {
                 s.push(',');
             }
             s.push_str(&format!(
-                "{{\"function\":{},\"calls\":{},\"self_ns\":{},\"total_ns\":{}}}",
-                q(IDS[k]),
-                CALLS[k].load(Relaxed),
-                SELF_NS[k].load(Relaxed),
-                TOTAL_NS[k].load(Relaxed)
+                "{{\"calls\":{},\"self_ns\":{:.0},\"total_ns\":{:.0}}}",
+                get(&CALLS[k]),
+                get(&OWN[k]) as i64 as f64 * unit,
+                get(&TOTAL[k]) as i64 as f64 * unit
             ));
         }
-        s.push_str("]}");
-        let _ = std::fs::write(path, s);
+        s.push_str("]}\n");
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+            let _ = f.write_all(s.as_bytes());
+        }
     } else if MODE.load(Relaxed) == 2 {
         let path = match std::env::var_os("BFA_CAPTURE_OUT") {
             Some(p) => p,

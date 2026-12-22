@@ -45,6 +45,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))  # adapters/common
 sys.path.insert(0, HERE)
 
+import bfa_edits  # noqa: E402
 import bfa_host  # noqa: E402
 import bfa_mutate  # noqa: E402
 import bfa_c_front as front  # noqa: E402
@@ -80,6 +81,44 @@ def blank_hooks(text):
                 i = j
         i += 1
     return "\n".join(lines)
+
+
+def first_branches(text):
+    """The text with the other branches of every #if blanked out: the braces of one branch match."""
+    out, open_ifs = [], []      # of each: whether its branch is blanked out, and whether the next ones are
+    for line in text.splitlines(keepends=True):
+        m = re.match(r"\s*#\s*(ifn?(?:def)?|elif(?:n?def)?|else|endif)\b\s*(0?)", line)
+        word = m[1] if m else ""
+        if word.startswith("if"):
+            open_ifs.append([m[2] == "0", m[2] != "0"])
+        elif word == "endif":
+            del open_ifs[-1:]
+        elif word and open_ifs:
+            open_ifs[-1][0] = open_ifs[-1][1]
+        out.append(line if m or not any(x[0] for x in open_ifs) else re.sub(r"[^\r\n]", " ", line))
+    return "".join(out)
+
+
+def lambda_bodies(t, f):
+    """Where the bodies of the lambdas in the function `f` of a text begin."""
+    k, end, out = f.body[0], f.body[1], []
+    while k < end:
+        k += 1
+        if t.text(k) != "[":
+            continue
+        last = t.text(k - 1)
+        if t.text(k + 1) == "[":        # an attribute
+            k = t.mate[k]
+        elif not (t.is_word(k - 1) and last not in ("return", "co_return", "co_yield", "co_await", "else", "do")
+                  or last in (")", "]", ">") or last in ("&", "&&") and t.text(k - 2) == "auto"):
+            j = t.mate[k] + 1
+            words = set()
+            while j < end and t.text(j) not in ("{", "}", ")", "]", ";", ","):
+                words.add(t.text(j))
+                j = t.mate.get(j, j) + 1
+            if t.text(j) == "{" and not words & {"constexpr", "consteval"}:
+                out.append(t.toks[j].start)
+    return out
 
 
 def source_id(contract):
@@ -565,41 +604,63 @@ static int bfa_h_call_{sym}(void *g{', ' + decl if decl else ''}) {{
         return {"mutants": bfa_mutate.plant(src["source"], bfa_mutate.C_LIKE, count, seed, first_line=src["line"])}
 
     # -- profile and capture: an instrumented copy of the project runs the workload
-    def profile(self, run=None, **_):
-        return self.runner.call("profile", {"run": run or [], "plan": self._probe_plan(None)}, timeout=3600)
+    def profile(self, run=None, build=None, **_):
+        return self.runner.call("profile", {"run": run or [], "build": build, "plan": self._probe_plan(None)}, timeout=3600)
 
-    def capture(self, functions, run=None, limit=160, max_elems=1 << 16, seed=0, **_):
-        r = self.runner.call("capture", {"run": run or [], "plan": self._probe_plan(functions), "limit": limit,
+    def capture(self, functions, run=None, build=None, limit=160, max_elems=1 << 16, seed=0, **_):
+        r = self.runner.call("capture", {"run": run or [], "build": build, "plan": self._probe_plan(functions), "limit": limit,
                                          "max_elems": max_elems, "seed": seed}, timeout=3600)
-        r["samples"] = {f: [[bfa_host.from_runner(x) for x in case] for case in cases]
-                        for f, cases in (r.get("samples") or {}).items()}
+        r["samples"] = {f: [[bfa_host.from_runner(x) for x in case] for case in (r.get("samples") or {}).get(f) or []]
+                        for f in functions}
         return r
+
+    def _bodies(self, rel):
+        """[(name, line, where the body begins, those of the lambdas in it, id, whether a probe may be put there,
+        whether it takes next to no time)] of a file's functions, methods and templates too. Files are read as bytes."""
+        with open(os.path.join(self.root, rel), encoding="latin-1", newline="") as fh:
+            text = fh.read()
+        try:
+            t = self.SOURCE(text, self._reads_as(rel))
+            found = [(bfa_edits.last_name(f.name), t.name_line(f), t.toks[f.body[0]].start,
+                      lambda_bodies(t, f) if self.CXX else [], self.edit_id(rel, t, f), t.code(f.first, f.body[0]),
+                      t.code(*f.body)) for f in t.functions if t.text(f.body[0]) == "{"]
+        except bfa_edits.Unreadable:        # `{` in both branches of an #if, say
+            found = [(d["name"], d["line"], d["open"], [], ".".join([self.module_of(rel)] + d["ns"] + [d["name"]]),
+                      text[d["start"]:d["open"]], text[d["open"]:d["close"]])
+                     for d in front.scan_functions(first_branches(text))]
+        for name, line, at, lambdas, fid, head, body in found:
+            words = set(re.findall(r"\w+", head))
+            fine = not (words & {"constexpr", "consteval", "naked", "__naked__"} or name.startswith("bfa_")
+                        or re.search(r"\bco_(?:await|yield|return)\b", body)
+                        # an `inline` function of C that is not static must not use what is
+                        or not self.CXX and words & {"inline", "__inline", "__inline__"} and "static" not in words)
+            yield name, line, at, lambdas, fid, fine, name != "main" and bfa_edits.trivial(body)
 
     def _probe_plan(self, functions):
         """What to instrument: every function (profile), or the analyzable ones named (capture)."""
-        plan = []
+        plan, own = [], {}
         for f in self.functions():
-            fid = f["function"]
-            if functions is not None and fid not in functions:
+            own.setdefault((f["file"], f["line"], bfa_edits.last_name(f["function"])), f["function"])
+        for rel in sorted({*self._files(), *self.edit_files()}):
+            try:
+                bodies = list(self._bodies(rel))
+            except (OSError, ValueError):
                 continue
-            rel, d = self.index[fid]
-            item = {"function": fid, "file": rel, "name": d["name"], "qual": d["qual"], "line": d["line"],
-                    "open": d["open"], "start": d["start"], "close": d["close"], "name_pos": d["name_pos"]}
-            if functions is not None:
-                try:
-                    c = self.contracts.get(fid) or self.inspect(fid)
-                except (ValueError, front.Unsupported):
+            for name, line, at, lambdas, fid, fine, quick in bodies:
+                mine = own.get((rel, line, name))
+                fid = mine or fid
+                if not fine or (quick if functions is None else fid not in functions):
                     continue
-                item["c"] = c["adapter"]["c"]
-                item["types"] = [p["type"] for p in c["params"]]
-            else:
+                item = {"function": fid, "file": rel, "line": line, "open": at, "lambdas": lambdas, "plain": bool(mine),
+                        "portable": False}
                 try:
-                    c = self.contracts.get(fid) or self.inspect(fid)
-                    item["portable"] = True
-                    item["c"] = c["adapter"]["c"]
+                    if mine and name != "main":
+                        c = self.contracts.get(fid) or self.inspect(fid)
+                        item.update(portable=True, c=c["adapter"]["c"])
                 except (ValueError, front.Unsupported):
-                    item["portable"] = False
-            plan.append(item)
+                    pass
+                if functions is None or "c" in item:
+                    plan.append(item)
         return plan
 
     # -- port

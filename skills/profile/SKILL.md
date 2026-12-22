@@ -19,10 +19,11 @@ description: Find where a project's time goes with BlazinglyFastAnything (the bf
    * `outcome` and `summary`, then `data.baselines`: time and peak memory
      per workload;
    * `data.targets`: `share` (self time), `total_share` (with callees),
-     calls, captured and held-out replay cases, and whether a native port is
-     possible (`native`, `lowerable`);
+     calls, captured and held-out replay cases, the built-in edit that fits
+     (`recipe`), and whether a native port is possible (`native`,
+     `lowerable`; `native_reason` says why not);
    * `data.notes`: anything that limits the evidence, such as a workload
-     that is not a Python entry point (timing and output checks only).
+     that BFA cannot profile (timing and output checks only).
 4. Save the session id. Call `bfa_context` with `focus` to read a function's
    source and sample calls. A large `total_share` with a small `share` means
    the time is in callees. "est. max" is an Amdahl estimate from the

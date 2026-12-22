@@ -261,12 +261,36 @@ func (c *conv) fn(fd *ast.FuncDecl) node {
 		"doc_line":   start,
 		"end_line":   c.fset.Position(fd.End()).Line,
 		"body_line":  c.fset.Position(fd.Body.Lbrace).Line,
-		"recv":       fd.Recv != nil,
+		"recv":       receiver(fd),
 		"generic":    fd.Type.TypeParams != nil,
 		"params":     c.fields(fd.Type.Params),
 		"results":    c.fields(fd.Type.Results),
 		"body":       c.stmts(fd.Body.List),
 		"lbrace_col": c.fset.Position(fd.Body.Lbrace).Column,
+	}
+}
+
+// receiver is the name of a method's type, or empty for a function.
+func receiver(fd *ast.FuncDecl) string {
+	if fd.Recv == nil || len(fd.Recv.List) == 0 {
+		return ""
+	}
+	t := fd.Recv.List[0].Type
+	for {
+		switch x := t.(type) {
+		case *ast.StarExpr:
+			t = x.X
+		case *ast.ParenExpr:
+			t = x.X
+		case *ast.IndexExpr:
+			t = x.X
+		case *ast.IndexListExpr:
+			t = x.X
+		case *ast.Ident:
+			return x.Name
+		default:
+			return "?"
+		}
 	}
 }
 

@@ -124,6 +124,43 @@ class FileInfo:
                     add(names, root, lf.func, lf)
         return out
 
+    def named(self):
+        """[(line, name, line of the function that has the name)] of every function. One without a name goes by that of
+        the function around it."""
+        out = []
+
+        def walk(x, name, around):      # name: of what the expression is stored in
+            if isinstance(x, (list, tuple)):
+                for y in x:
+                    walk(y, None, around)
+            elif not isinstance(x, P.Node):
+                return
+            elif x.k == "Function":
+                around = (name, x.line) if name else around
+                if around:
+                    out.append((x.line, *around))
+                walk(x.body, None, around)
+            elif x.k == "LocalFunction":
+                walk(x.func, x.name, around)
+            elif x.k == "FunctionStat":
+                walk(x.func, ".".join([*x.path, *([x.method] if x.method else [])]), around)
+            elif x.k in ("Local", "Assign"):
+                names = x.names if x.k == "Local" else [".".join((index_path(t) or [[getattr(t, "name", "")]])[0])
+                                                        for t in x.targets]
+                for k, e in enumerate(x.exprs):
+                    walk(e, names[k] if k < len(names) else None, around)
+            elif x.k == "Table":
+                for kind, key, e in x.items:
+                    walk(key if kind == "keyed" else None, None, around)
+                    walk(e, f"{name}.{key}" if name and kind == "named" else None, around)
+            else:
+                for v in vars(x).values():
+                    walk(v, None, around)
+
+        walk(self.chunk.body, None, None)
+        own = self.module_var.name + "." if self.module_var else ""
+        return [(line, name.removeprefix(own) or name, at) for line, name, at in out]
+
 
 def index_path(e):
     """`a.b.c` (string keys only) -> (["a", "b", "c"], var of a), else None."""

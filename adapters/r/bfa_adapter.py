@@ -340,14 +340,17 @@ class RAdapter(bfa_host.HostAdapter):
         return r
 
     def capture(self, functions, run=None, limit=160, max_elems=1 << 16, seed=0, **_):
-        names = {self._name(f): f for f in functions}
+        if any(f not in self.index for f in functions):
+            self.functions()
+        names = {self._name(f): f for f in functions if f in self.index}
         r = self.runner.call("capture", {"run": run or [], "functions": sorted(names), "limit": limit,
                                          "max_elems": max_elems, "seed": seed}, timeout=3600)
         out = {}
         for key in ("calls", "skipped", "distinct"):
             out[key] = {names[n]: v for n, v in (r.get(key) or {}).items() if n in names}
-        out["samples"] = {names[n]: [[bfa_host.from_runner(a) for a in case] for case in cases]
-                          for n, cases in (r.get("samples") or {}).items() if n in names}
+        out["samples"] = {f: [] for f in functions}
+        out["samples"].update({names[n]: [[bfa_host.from_runner(a) for a in case] for case in cases]
+                               for n, cases in (r.get("samples") or {}).items() if n in names})
         return out
 
     # -- replay

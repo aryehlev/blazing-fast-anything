@@ -433,8 +433,8 @@ module BfaRunner
       entry = nil
       tp.enable { entry = run_workload(p["run"]) }
       wall = (Process.clock_gettime(clock, :nanosecond) - t0) / 1e9
-      total = stats.values.sum { |s| s["self"] }.to_f
-      total = 1.0 if total <= 0
+      # With what the script does outside of methods.
+      total = [stats.values.sum { |s| s["self"] }.to_f, wall * 1e9, 1.0].max
       funcs = []
       stats.each do |key, s|
         path, line = meta[key]

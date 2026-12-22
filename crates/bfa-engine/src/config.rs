@@ -94,6 +94,11 @@ pub struct Config {
     #[serde(rename = "kernel")]
     pub kernels: Vec<KernelCfg>,
     pub tune: Option<TuneCfg>,
+    /// The types that every call of the workloads passed, by function and
+    /// parameter, where the source gives none. From the session, never from
+    /// the file (see `typed`).
+    #[serde(skip)]
+    pub types: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -191,7 +196,10 @@ pub struct Proof {
     pub replay_limit: usize,
     /// Share of captured calls held out from briefs and the lab.
     pub held_out: Pct,
+    /// How long the original may take over one input, and over one set of
+    /// inputs: what it does not finish by then is left out, and counted.
     pub case_timeout_ms: u64,
+    pub corpus_timeout: Dur,
     pub seed: u64,
 }
 
@@ -208,6 +216,7 @@ impl Default for Proof {
             replay_limit: 160,
             held_out: Pct(0.2),
             case_timeout_ms: 2000,
+            corpus_timeout: Dur(Duration::from_secs(5)),
             seed: 0x00BF_A5EE_D000_0001,
         }
     }
@@ -432,6 +441,18 @@ impl Config {
             bail!("[proof] max_runs must be >= runs");
         }
         Ok(())
+    }
+
+    /// The configuration for work on a session's functions, or on `targets` it is about to get.
+    pub fn typed<'a>(&self, targets: impl IntoIterator<Item = &'a crate::model::Target>) -> Config {
+        let mut c = self.clone();
+        for t in targets {
+            let known: BTreeMap<String, String> = t.types.iter().filter_map(|(p, ty)| Some((p.clone(), ty.clone()?))).collect();
+            if !known.is_empty() {
+                c.types.insert(t.function.clone(), known);
+            }
+        }
+        c
     }
 
     pub fn kernel(&self, function: &str) -> Option<&KernelCfg> {

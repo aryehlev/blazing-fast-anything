@@ -34,13 +34,14 @@ pub fn evidence_text(ev: &Evidence, details: bool) -> String {
     if let Some(p) = &ev.planted {
         let _ = writeln!(
             t,
-            "planted bugs: {}/{} caught{}",
+            "planted bugs: {}/{} caught{}{}",
             p.caught,
             p.planted,
+            if p.in_program.is_empty() { "" } else { " by the program's output and tests" },
             if p.uncaught.is_empty() { String::new() } else { format!(" (missed: {})", p.uncaught.join("; ")) }
         );
         if !p.equivalent.is_empty() {
-            let _ = writeln!(t, "  replaced as likely equivalent (no corpus distinguishes them): {}", p.equivalent.join("; "));
+            let _ = writeln!(t, "  replaced as likely equivalent (no check tells them apart): {}", p.equivalent.join("; "));
         }
     }
     for n in &ev.native {
@@ -97,7 +98,7 @@ pub fn markdown(s: &Session, a: &Attempt, ev: &Evidence, patch: &[u8]) -> String
                 t,
                 "| {} | {} | {:.4}s | {:.4}s | {:.4}s | {:.2}x [{:.2}–{:.2}] | {:.2}x | {:.1}% | {mem} | {:?} |",
                 tm.workload,
-                tm.runs,
+                tm.runs_text(),
                 tm.original_s,
                 tm.control_s,
                 tm.trial_s,
@@ -116,12 +117,16 @@ pub fn markdown(s: &Session, a: &Attempt, ev: &Evidence, patch: &[u8]) -> String
     }
     let _ = writeln!(t, "\n`*` required: a required check that cannot run rejects the attempt.");
     if let Some(p) = &ev.planted {
-        let _ = writeln!(t, "\n## Planted bugs\n\n{}/{} planted bugs were caught by the replay cases.", p.caught, p.planted);
+        let by = match (p.in_program.is_empty(), p.in_program.join("`, `")) {
+            (true, _) => "the replay cases".to_string(),
+            (false, f) => format!("the checks (for `{f}`: the program's output and its tests, as the calls cannot be replayed)"),
+        };
+        let _ = writeln!(t, "\n## Planted bugs\n\n{}/{} planted bugs were caught by {by}.", p.caught, p.planted);
         for u in &p.uncaught {
             let _ = writeln!(t, "- missed: {u}");
         }
         for u in &p.equivalent {
-            let _ = writeln!(t, "- replaced as likely equivalent (survived every corpus, including the large probe): {u}");
+            let _ = writeln!(t, "- replaced as likely equivalent (no check tells it apart): {u}");
         }
     }
     if !ev.native.is_empty() {

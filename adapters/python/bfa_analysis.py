@@ -29,6 +29,46 @@ class Unsupported(Exception):
     pass
 
 
+class NoReturnType(Unsupported):
+    """Its hints do not say what it returns."""
+
+
+def type_of(v):
+    """The hint that describes a value exactly, or None: what a kernel could take."""
+    t = type(v)
+    if t in (int, float, bool, bytes, bytearray):
+        return t.__name__
+    if t is list:
+        items = set(map(type, v))
+        if len(items) == 1 and items <= {int, float}:
+            return f"list[{items.pop().__name__}]"
+        return None if items else "list"
+    return None
+
+
+def same_type(a, b):
+    """The type of a parameter that got a value of type `a` and one of type `b` (an empty list goes with any list)."""
+    if a == b or b == "list" and a and a.startswith("list["):
+        return a
+    return b if a == "list" and b and b.startswith("list[") else None
+
+
+def untyped(fn_obj):
+    """The parameters of a function whose hints a kernel cannot use, as (position, name)."""
+    try:
+        fn = ast.parse(textwrap.dedent(inspect.getsource(fn_obj))).body[0]
+        params = fn.args.args
+    except (OSError, TypeError, SyntaxError, AttributeError, IndexError):
+        return []
+    out = []
+    for i, a in enumerate(params):
+        try:
+            _ann_to_type(a.annotation)
+        except Unsupported:
+            out.append((i, a.arg))
+    return out
+
+
 def _ann_to_type(ann):
     """Annotation AST -> (bfa type string, python kind) or raise Unsupported."""
     if ann is None:
@@ -59,7 +99,7 @@ def _ann_to_type(ann):
 
 def _ret_type(ann):
     if ann is None:
-        raise Unsupported("missing return annotation")
+        raise NoReturnType("missing return annotation")
     if isinstance(ann, ast.Constant) and ann.value is None:
         return "void"
     if isinstance(ann, ast.Name) and ann.id == "None":
@@ -128,8 +168,9 @@ def _local_names(fn):
     return names
 
 
-def analyze(module, qualname, root):
-    """Build a draft contract for `module.qualname`."""
+def analyze(module, qualname, root, types=None, returns=None):
+    """Build a draft contract for `module.qualname`. `types` has the hints to use for parameters whose own hint is
+    missing or says nothing a kernel can use, and `returns` the one for its result."""
     fn_obj = getattr(module, qualname, None)
     if fn_obj is None or not inspect.isfunction(fn_obj):
         raise Unsupported(f"`{module.__name__}.{qualname}` is not a plain Python function")
@@ -164,11 +205,23 @@ def analyze(module, qualname, root):
 
     params = []
     kinds = {}
+    observed = {}
     for arg in a.args:
-        t, kind = _ann_to_type(arg.annotation)
+        try:
+            t, kind = _ann_to_type(arg.annotation)
+        except Unsupported as e:
+            if not (types or {}).get(arg.arg):
+                raise Unsupported(f"{e} on `{arg.arg}`" if arg.annotation is None else str(e))
+            observed[arg.arg] = types[arg.arg]
+            t, kind = _ann_to_type(ast.parse(types[arg.arg], mode="eval").body)
         params.append({"name": arg.arg, "type": t})
         kinds[arg.arg] = kind
-    returns = _ret_type(fn.returns)
+    try:
+        returns = _ret_type(fn.returns)
+    except NoReturnType:
+        if returns is None:
+            raise
+        returns = _ret_type(ast.parse(returns, mode="eval").body)
     pnames = set(kinds)
 
     mutated = _mutated_params(fn, pnames)
@@ -238,6 +291,15 @@ def analyze(module, qualname, root):
         + "; " + (f"writes only elements of {mut_names}" if mut_names else "writes nothing")
         + "; performs no I/O and keeps no state between calls.",
     })
+    if observed:
+        seen = ", ".join(f"`{n}`: {t}" for n, t in observed.items())
+        facts.append({
+            "id": "inferred.types",
+            "provenance": "inferred",
+            "guarded": True,
+            "text": f"No type hint says it, but every call of the workloads passed {seen}. The boundary glue checks "
+                    "this on every call; the reference runs for anything else.",
+        })
     for name, value in sorted(consts.items()):
         facts.append({
             "id": f"inferred.const.{name}",

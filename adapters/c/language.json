@@ -3,6 +3,7 @@
   "display": "C",
   "fence": "c",
   "exts": ["c"],
+  "edit_exts": ["h"],
   "comment": "//",
   "script": "bfa_adapter.py",
   "runtime": ["cc", "--version"],

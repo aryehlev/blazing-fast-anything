@@ -947,8 +947,8 @@ public final class Runner {
         return jar.toString();
     }
 
-    /** Stack samples of JFR recordings, per file (one JVM each) and method: self (top frame) and
-     *  total samples, callers. */
+    /** Stack samples of JFR recordings, per file (one JVM each): {methods: [{class, method, desc}],
+     *  stacks: [[how often, method, line, method, line, ...]]}, the innermost frame first. */
     static Map<String, Object> jfr(List<String> files) throws Exception {
         List<Object> out = new ArrayList<>();
         for (String file : files) {
@@ -958,55 +958,44 @@ public final class Runner {
             } catch (IOException e) {
                 continue;   // a JVM that did not finish its recording
             }
-            Map<String, long[]> stats = new LinkedHashMap<>();   // key -> [self, total, line]
-            Map<String, Set<String>> callers = new HashMap<>();
-            long samples = 0;
+            Map<String, Integer> index = new HashMap<>();
+            List<Object> methods = new ArrayList<>();
+            Map<List<Integer>, Integer> stacks = new LinkedHashMap<>();
             for (RecordedEvent e : events) {
                 String type = e.getEventType().getName();
-                if (!type.equals("jdk.ExecutionSample") && !type.equals("jdk.NativeMethodSample")) {
-                    continue;
-                }
                 RecordedStackTrace st = e.getStackTrace();
-                if (st == null || st.getFrames().isEmpty()) {
+                if (st == null || !type.equals("jdk.ExecutionSample") && !type.equals("jdk.NativeMethodSample")) {
                     continue;
                 }
-                samples++;
-                Set<String> seen = new HashSet<>();
-                List<RecordedFrame> frames = st.getFrames();
-                String below = null;
-                for (int i = frames.size() - 1; i >= 0; i--) {
-                    RecordedFrame fr = frames.get(i);
+                List<Integer> stack = new ArrayList<>();
+                for (RecordedFrame fr : st.getFrames()) {
                     if (!fr.isJavaFrame()) {
                         continue;
                     }
                     RecordedMethod rm = fr.getMethod();
                     String key = rm.getType().getName() + "\t" + rm.getName() + "\t" + rm.getDescriptor();
-                    long[] s = stats.computeIfAbsent(key, x -> new long[]{0, 0, fr.getLineNumber()});
-                    if (seen.add(key)) {
-                        s[1]++;
+                    Integer k = index.get(key);
+                    if (k == null) {
+                        k = methods.size();
+                        index.put(key, k);
+                        methods.add(Json.map("class", rm.getType().getName(), "method", rm.getName(),
+                                "desc", rm.getDescriptor()));
                     }
-                    if (i == 0) {
-                        s[0]++;
-                    }
-                    if (below != null && !below.equals(key)) {
-                        callers.computeIfAbsent(key, x -> new HashSet<>()).add(below);
-                    }
-                    below = key;
+                    stack.add(k);
+                    stack.add(fr.getLineNumber());
+                }
+                if (!stack.isEmpty()) {
+                    stacks.merge(stack, 1, Integer::sum);
                 }
             }
-            List<Object> fns = new ArrayList<>();
-            for (Map.Entry<String, long[]> en : stats.entrySet()) {
-                String[] p = en.getKey().split("\t");
-                long[] s = en.getValue();
-                List<Object> cs = new ArrayList<>();
-                for (String c : callers.getOrDefault(en.getKey(), Set.of())) {
-                    String[] q = c.split("\t");
-                    cs.add(Json.map("class", q[0], "method", q[1], "desc", q[2]));
-                }
-                fns.add(Json.map("class", p[0], "method", p[1], "desc", p[2], "self", s[0], "total", s[1],
-                        "line", s[2], "callers", cs));
+            List<Object> counted = new ArrayList<>();
+            for (Map.Entry<List<Integer>, Integer> en : stacks.entrySet()) {
+                List<Object> one = new ArrayList<>();
+                one.add(en.getValue());
+                one.addAll(en.getKey());
+                counted.add(one);
             }
-            out.add(Json.map("file", file, "samples", samples, "functions", fns));
+            out.add(Json.map("file", file, "methods", methods, "stacks", counted));
         }
         return Json.map("files", out);
     }

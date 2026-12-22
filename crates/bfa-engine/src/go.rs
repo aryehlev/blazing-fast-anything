@@ -5,22 +5,24 @@
 //!   hand-written assembly, the model, assembly-level edits). Winners are packaged into one bundled attempt (or one
 //!   per function with `--separate`) and verified at patch level. A bundle
 //!   that does not verify is retried one kernel at a time.
-//! * **same**: built-in recipes first, then the configured model, then an
-//!   external agent (`--agent PROGRAM`, brief on stdin, edits the workspace),
-//!   each with up to `--rounds` verification feedback rounds.
-//! * **auto**: port where a function is eligible, same-language otherwise or
-//!   when the port does not verify.
+//! * **same**: built-in recipes first, bundled in the same way, then the
+//!   configured model, then an external agent (`--agent PROGRAM`, brief on
+//!   stdin, edits the workspace), each with up to `--rounds` verification
+//!   feedback rounds.
+//! * **auto**: recipes, then ports of what is eligible (but for functions
+//!   that a recipe brought near the limit of their share), then the model or
+//!   the agent for functions that neither helped.
 
 use crate::ai;
 use crate::codegen::Candidate;
 use crate::config::Config;
 use crate::lab::Lab;
-use crate::model::{Attempt, Evidence, Session, Strategy};
-use crate::ops::{add_targets, brief, new_attempt, resolve_focus, verify_attempt, Ctx, Response};
+use crate::model::{Attempt, Evidence, Session, Strategy, Target};
+use crate::ops::{add_targets, brief, est_max, new_attempt, port_possible, resolve_focus, verify_attempt, Ctx, Response};
 use crate::port;
 use crate::proc;
 use crate::verify::{decode_cases, Replayer};
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use bfa_core::{Contract, Decision};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -111,7 +113,8 @@ impl Run<'_> {
     fn port(&mut self, targets: &[String]) -> Result<Vec<String>> {
         let sid = self.s.id.clone();
         let lab_dir = self.cx.store.session_dir(&sid).join("lab");
-        let mut lab = Lab::open(&lab_dir, self.cfg.clone(), &self.cx.store.session_dir(&sid).join("lab-state"), None)?;
+        let cfg = self.cfg.typed(&self.s.targets);
+        let mut lab = Lab::open(&lab_dir, cfg, &self.cx.store.session_dir(&sid).join("lab-state"), None)?;
         lab.logger = Some(self.cx.log.clone());
         let mut winners: Vec<(Contract, Candidate, bool)> = vec![];
         for f in targets {
@@ -166,39 +169,78 @@ impl Run<'_> {
         Ok(verified)
     }
 
-    // ---------------------------------------------------------------- same
-    fn same(&mut self, f: &str, opts: &GoOpts) -> Result<bool> {
-        let sid = self.s.id.clone();
-        let lab_dir = self.cx.store.session_dir(&sid).join("lab");
+    // ---------------------------------------------------------------- built-in edits
+    /// The same-language recipes, in one attempt with every function they
+    /// apply to; if that does not verify, in one for each function.
+    fn recipes(&mut self, targets: &[String]) -> Result<Vec<String>> {
+        let lab_dir = self.cx.store.session_dir(&self.s.id).join("lab");
         let mut rep = Replayer::start(&self.cx.store, &self.cfg, &lab_dir, false)?;
-        let src = rep.call("function_source", json!({"function": f}), 60)?;
-        let file = src["file"].as_str().unwrap_or_default().to_string();
-        let qual = f.strip_prefix(&format!("{}.", file.trim_end_matches(".py").trim_end_matches("/__init__").replace('/', "."))).unwrap_or(f).to_string();
-        let mut focus = vec![f.to_string()];
-        focus.extend(opts.also.iter().cloned());
-        let replace = |run: &Run, rep: &mut Replayer, a: &Attempt, new_src: &str| -> Result<()> {
-            let ws = run.cx.store.workspace(&run.s.id, &a.id);
-            let text = std::fs::read_to_string(ws.join(&file))?;
-            let r = rep.call("replace_function", json!({"text": text, "qualname": qual, "source": new_src}), 60)?;
-            std::fs::write(ws.join(&file), r["text"].as_str().unwrap_or(&text))?;
-            Ok(())
-        };
-        // 1. built-in recipes
-        let recipes = if opts.no_recipes { json!({}) } else { rep.call("recipes", json!({"function": f}), 60)? };
-        for rc in recipes["recipes"].as_array().cloned().unwrap_or_default() {
-            self.say(&format!("same-language recipe {} for {f}", rc["recipe"].as_str().unwrap_or("?")));
-            let mut a = new_attempt(self.cx, &mut self.s, Strategy::SameRecipe, focus.clone(), false)?;
-            a.notes.push(format!("recipe {}: {}", rc["recipe"].as_str().unwrap_or("?"), rc["description"].as_str().unwrap_or("")));
-            replace(self, &mut rep, &a, rc["source"].as_str().unwrap_or_default())?;
-            self.cx.store.save_attempt(&sid, &a)?;
-            if self.verify(a)? == Decision::Verified {
-                return Ok(true);
+        let mut done = vec![];
+        if targets.len() > 1 && !self.separate {
+            done = self.recipe_attempt(&mut rep, targets)?;
+            if done.is_empty() {
+                self.say("the edits did not verify together; trying each on its own");
             }
         }
+        if done.is_empty() {
+            for f in targets {
+                done.extend(self.recipe_attempt(&mut rep, std::slice::from_ref(f))?);
+            }
+        }
+        Ok(done)
+    }
+
+    /// The functions that one attempt verified: all it edited, or none.
+    fn recipe_attempt(&mut self, rep: &mut Replayer, targets: &[String]) -> Result<Vec<String>> {
+        let mut a = new_attempt(self.cx, &mut self.s, Strategy::SameRecipe, targets.to_vec(), false)?;
+        let ws = self.cx.store.workspace(&self.s.id, &a.id);
+        a.focus.clear();
+        for f in targets {
+            let mut p = self.s.place(f);
+            // As the edits before this one left the file.
+            p["text"] = json!(p["file"].as_str().and_then(|file| std::fs::read_to_string(ws.join(file)).ok()));
+            let r = match rep.call("apply_recipes", p, 120) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.notes.push(format!("{f}: no built-in edit: {e:#}"));
+                    continue;
+                }
+            };
+            let what: Vec<String> = crate::ops::recipe_texts(&r);
+            let (Some(file), Some(text), false) = (r["file"].as_str(), r["text"].as_str(), what.is_empty()) else { continue };
+            self.say(&format!("built-in edit of {f}: {}", what.join("; ")));
+            std::fs::write(ws.join(file), text)?;
+            a.notes.extend(what.iter().map(|w| format!("{f}: {w}")));
+            a.focus.push(f.clone());
+        }
+        if a.focus.is_empty() {
+            self.cx.store.drop_attempt(&mut self.s, &a.id)?;
+            return Ok(vec![]);
+        }
+        self.cx.store.save_attempt(&self.s.id, &a)?;
+        let focus = a.focus.clone();
+        Ok(if self.verify(a)? == Decision::Verified { focus } else { vec![] })
+    }
+
+    /// Whether a verified gain is near what the function's share of the time
+    /// allows, so that another way to speed it up has little to add.
+    fn near_limit(&self, f: &str) -> bool {
+        let verified = self.results.iter().filter(|(a, e)| e.conclusion.decision == Decision::Verified && a.focus.iter().any(|x| x == f));
+        let gain = verified.flat_map(|(_, e)| &e.timings).map(|t| t.gain).fold(0.0, f64::max);
+        self.s.targets.iter().any(|t| t.function == f && !t.unprofiled && 2.0 * gain >= est_max(t.total_share))
+    }
+
+    // ---------------------------------------------------------------- same
+    /// A same-language edit by the configured model, then by an agent.
+    fn same(&mut self, f: &str, also: &[String], opts: &GoOpts) -> Result<bool> {
+        let sid = self.s.id.clone();
+        let mut focus = vec![f.to_string()];
+        focus.extend(also.iter().cloned());
         let rounds = opts.rounds.clamp(1, 4);
-        // 2. the configured model
+        // 1. the configured model
         if self.cfg.ai.provider != "none" {
             if let Some(provider) = ai::provider(&self.cfg.ai, &self.cx.store.session_dir(&sid).join("ai"))? {
+                let mut rep = Replayer::start(&self.cx.store, &self.cfg, &self.cx.store.session_dir(&sid).join("lab"), false)?;
                 let a = new_attempt(self.cx, &mut self.s, Strategy::SameEditor, focus.clone(), false)?;
                 let mut feedback: Option<String> = None;
                 for round in 0..rounds.min(self.cfg.ai.calls_per_function.max(1)) {
@@ -216,7 +258,7 @@ impl Run<'_> {
                         feedback = Some(format!("Your reply had no ```{fence} block."));
                         continue;
                     };
-                    if let Err(e) = replace(self, &mut rep, &a, &code) {
+                    if let Err(e) = self.replace(&mut rep, &a, f, &code) {
                         feedback = Some(format!("Your code could not be put in place: {e:#}"));
                         continue;
                     }
@@ -230,7 +272,7 @@ impl Run<'_> {
                 }
             }
         }
-        // 3. an external agent
+        // 2. an external agent
         if let Some(agent) = &opts.agent {
             let a = new_attempt(self.cx, &mut self.s, Strategy::SameAgent, focus.clone(), false)?;
             let ws = self.cx.store.workspace(&sid, &a.id);
@@ -265,6 +307,17 @@ impl Run<'_> {
         }
         Ok(false)
     }
+
+    /// Put new source in the place of a function in an attempt's workspace.
+    fn replace(&self, rep: &mut Replayer, a: &Attempt, f: &str, source: &str) -> Result<()> {
+        let mut p = self.s.place(f);
+        let path = self.cx.store.workspace(&self.s.id, &a.id).join(p["file"].as_str().unwrap_or_default());
+        p["text"] = json!(std::fs::read_to_string(&path)?);
+        p["source"] = json!(source);
+        let r = rep.call("replace_function", p, 60)?;
+        std::fs::write(path, r["text"].as_str().ok_or_else(|| anyhow!("replace_function: no text"))?)?;
+        Ok(())
+    }
 }
 
 pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
@@ -274,45 +327,58 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
     let mut s = cx.store.load_session(&sid)?;
     let mode = if opts.mode.is_empty() { "auto" } else { opts.mode.as_str() };
     let limit = if opts.limit == 0 { 3 } else { opts.limit };
-    let focus: Vec<String> = if opts.focus.is_empty() {
-        s.targets.iter().filter(|t| !t.ported).take(limit).map(|t| t.function.clone()).collect()
+    let has_editor = cfg.ai.provider != "none" || opts.agent.is_some();
+    let mut focus: Vec<String> = if opts.focus.is_empty() {
+        // The hottest that something can be done about here.
+        let possible = |t: &&Target| {
+            let edit = mode != "port" && (has_editor || t.recipe.is_some() && !opts.no_recipes);
+            edit || mode != "same" && port_possible(&cfg, t)
+        };
+        let open: Vec<&Target> = s.targets.iter().filter(|t| !t.ported).collect();
+        let (first, last): (Vec<&Target>, Vec<&Target>) = open.into_iter().partition(possible);
+        first.into_iter().chain(last).take(limit).map(|t| t.function.clone()).collect()
     } else {
         opts.focus.iter().map(|f| resolve_focus(&s, f)).collect::<Result<_>>()?
     };
     if focus.is_empty() {
         if s.targets.is_empty() {
-            bail!("no targets: the scan found no portable hot functions (see `bfa context`, or pass --focus)");
+            bail!("no targets: the scan found no hot function that can be ported or has a built-in edit (see `bfa context`, or pass --focus)");
         }
         bail!("every hot function the scan found is ported already (see `bfa context`, or pass --focus)");
     }
-    add_targets(cx, &cfg, &mut s, &focus)?;
+    let mut also: Vec<String> = opts.also.iter().map(|f| resolve_focus(&s, f)).collect::<Result<_>>()?;
+    add_targets(cx, &cfg, &mut s, &mut focus)?;
+    add_targets(cx, &cfg, &mut s, &mut also)?;
     let mut run = Run { cx, cfg: cfg.clone(), s, results: vec![], kept: vec![], notes: vec![], separate: opts.separate, runs: opts.runs };
     let mut done: Vec<String> = vec![];
-    if mode == "port" || mode == "auto" {
-        let eligible: Vec<String> =
-            focus.iter().filter(|f| cfg.native.enabled && run.s.targets.iter().any(|t| &t.function == *f && t.native)).cloned().collect();
-        for f in focus.iter().filter(|f| !eligible.contains(f)) {
-            if mode == "port" {
-                let why = run
-                    .s
-                    .targets
-                    .iter()
-                    .find(|t| &t.function == f)
-                    .and_then(|t| t.native_reason.clone())
-                    .unwrap_or_else(|| "[native] enabled is off in bfa.toml".into());
-                run.notes.push(format!("{f}: not eligible for a native port ({})", why.lines().next().unwrap_or("")));
-            }
+    if mode != "port" && !opts.no_recipes {
+        let fit: Vec<String> = focus.iter().filter(|f| run.s.targets.iter().any(|t| &t.function == *f && t.recipe.is_some())).cloned().collect();
+        if !fit.is_empty() {
+            done.extend(run.recipes(&fit)?);
+        }
+    }
+    if mode != "same" {
+        let native = |f: &&String| cfg.native.enabled && run.s.targets.iter().any(|t| &t.function == *f && t.native);
+        let eligible: Vec<String> = focus.iter().filter(native).filter(|f| !done.contains(f) || !run.near_limit(f)).cloned().collect();
+        for f in focus.iter().filter(|f| mode == "port" && !eligible.contains(f)) {
+            run.notes.push(format!("{f}: {}", no_port(&run.s, f)));
         }
         if !eligible.is_empty() {
             done.extend(run.port(&eligible)?);
         }
     }
-    if mode == "same" || mode == "auto" {
-        let todo: Vec<String> = focus.iter().filter(|f| !done.contains(f)).cloned().collect();
-        for f in &todo {
-            if run.same(f, opts)? {
+    if mode != "port" && has_editor {
+        for f in &focus {
+            if !done.contains(f) && run.same(f, &also, opts)? {
                 done.push(f.clone());
             }
+        }
+    }
+    for f in focus.iter().filter(|_| mode != "port") {
+        let tried = run.results.iter().any(|(a, _)| a.focus.contains(f)) || run.kept.contains(f) || run.notes.iter().any(|n| n.starts_with(&format!("{f}: ")));
+        if !tried {
+            let port = if mode == "auto" { format!("; {}", no_port(&run.s, f)) } else { String::new() };
+            run.notes.push(format!("{f}: no built-in edit applies{port}; `bfa prepare --focus` makes a workspace for an edit by hand"));
         }
     }
     // ------------------------------------------------------------ response
@@ -368,6 +434,13 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
         "notes": run.notes,
     });
     Ok(r.with_text(t))
+}
+
+/// Why a function cannot be ported.
+fn no_port(s: &Session, f: &str) -> String {
+    let why = s.targets.iter().find(|t| t.function == f).and_then(|t| t.native_reason.clone());
+    let why = why.unwrap_or_else(|| "[native] enabled is off in bfa.toml".into());
+    format!("not eligible for a native port ({})", why.lines().next().unwrap_or(""))
 }
 
 #[cfg(test)]

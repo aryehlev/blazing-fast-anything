@@ -79,9 +79,30 @@ pub struct Target {
     pub native_reason: Option<String>,
     pub lowerable: bool,
     pub signature: Option<String>,
+    /// For parameters without a type in the source: the type that every call
+    /// of the workloads passed, or none when they passed different ones.
+    #[serde(default)]
+    pub types: std::collections::BTreeMap<String, Option<String>>,
     /// The project has a kernel for the function as it is now.
     #[serde(default)]
     pub ported: bool,
+    /// What the built-in same-language recipes would change in it.
+    #[serde(default)]
+    pub recipe: Option<String>,
+    /// No profile says how much time it takes: its shares are not known.
+    #[serde(default)]
+    pub unprofiled: bool,
+}
+
+impl Session {
+    /// What an adapter needs to find a function: its id, and where it is as far as the scan knows.
+    pub fn place(&self, function: &str) -> serde_json::Value {
+        let target = self.targets.iter().find(|t| t.function == function).map(|t| (&t.file, t.line));
+        let (file, line) = target
+            .or_else(|| self.profile.iter().find(|p| p.function == function).map(|p| (&p.file, p.line)))
+            .map_or((None, None), |(f, l)| (Some(f), (l > 0).then_some(l)));
+        serde_json::json!({"function": function, "file": file, "line": line})
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -771,9 +771,7 @@ function M.profile(p)
   if not ok then error(res, 0) end
   local entry = res
   local all = samples > 0 and samples or 1
-  local where = {}
-  for key, id in pairs(ids) do where[id] = key end
-  local funcs = {}
+  local where, funcs = p.where or {}, {}
   for id, n in pairs(total_n) do
     local file, line = (where[id] or ""):match("^(.*):(%d+)$")
     local cs = {}
@@ -783,7 +781,8 @@ function M.profile(p)
     local sf, cf = (self_n[id] or 0) / all, n / all
     funcs[#funcs + 1] = {["function"] = id, file = file, name = id:match("[^.]+$"), line = math.tointeger(line),
                          calls = calls[id] or 0, self = sf * wall, total = cf * wall, self_frac = sf,
-                         cum_frac = math.min(1.0, cf), portable = portable(file, entry), callers = arr(cs)}
+                         cum_frac = math.min(1.0, cf), portable = targets[id] ~= nil and portable(file, entry),
+                         callers = arr(cs)}
   end
   table.sort(funcs, function(a, b) return a.self > b.self end)
   return {wall_s = wall, profiled_s = wall, functions = arr(funcs)}

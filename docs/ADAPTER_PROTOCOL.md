@@ -92,18 +92,24 @@ register by register, and the same text heads every port's `kernel.s`.
 
 | Method | Params | Result |
 |---|---|---|
-| `initialize` | `root`, `state_dir`, `pin_cpu` | `protocol` (=1), `name`, `version`, `language`, `runtime`, `capabilities` [...], `glue` {`ldflags`} |
+| `initialize` | `root`, `state_dir`, `pin_cpu`, `types` | `protocol` (=1), `name`, `version`, `language`, `runtime`, `capabilities` [...], `glue` {`ldflags`}. `types` is `{function: {parameter: type}}`: what `capture` reported earlier |
 | `shutdown` | — | `{}` |
-| `profile` | `script` or `module`, `args` | `{wall_s, profiled_s, functions: [{function, file, name, line, calls, self, total, self_frac, cum_frac, portable, callers}]}`, sorted by self time |
-| `capture` | `functions`, `script` or `module`, `args`, `limit`, `seed`, `general` | `{samples: {function: [[args]...]}, calls, skipped, distinct}`: arguments are encoded before the call so later mutation cannot change them |
-| `function_source` | `function` | `{source, file, line, end_line}` |
+| `profile` | the workload: `run`, its command line (Python: `script` or `module`, and `args`); `build`, the command of `[checks] build` if there is one | `{wall_s, profiled_s, functions: [{function, file, name, line, calls, self, total, self_frac, cum_frac, portable, callers}]}`, sorted by self time. A pack that measures a changed copy of the sources runs `build` in it first. `portable: false`: the function takes time, but a port cannot replace it where it is |
+| `capture` | `functions`, the workload as for `profile`, `limit`, `seed`, `general` | `{samples: {function: [[args]...]}, calls, skipped, distinct, types}`: arguments are encoded before the call so later mutation cannot change them. `types` is optional: `{function: {parameter: type or null}}`, for parameters whose type the source does not say, the one that every call passed (`null`: they differ, or no kernel takes it). A function that cannot be captured has no samples; it does not make the call fail |
+| `function_source` | `function`, `file`, `line` | `{function, source, file, line, end_line}` |
+
+A function is named by its id. `file` and `line` are sent with it where the
+engine knows them, and then they decide: a profile or an edit may name a
+function that the pack cannot port and has no id of its own for (a method of
+the entry script, say). `function` in the answer is the id to use from then
+on.
 
 ### Replay (used by `bfa verify`)
 
 | Method | Params | Result |
 |---|---|---|
 | `load_cases` | `id`, `cases` [[args]] | `{cases: n}` |
-| `run_cases` | `function`, `id`, `impl`, `timeout_ms`, `start`, `count`, `stop_on_timeout` | `{outcomes: [...], native: {state, calls, fallbacks} \| null}`; arguments are deep-copied per call |
+| `run_cases` | `function`, `id`, `impl`, `timeout_ms`, `budget_ms`, `start`, `count`, `stop_on_timeout` | `{outcomes: [...], native: {state, calls, fallbacks} \| null}`; arguments are deep-copied per call. Each call may take `timeout_ms`, and all of them together `budget_ms`: cases not reached by then have `timeout: true` |
 | `native_status` | — | `{present, imported, kernels: {function: {state, calls, fallbacks}}}` |
 | `plant` | `function`, `count`, `seed` | `{mutants: [{kind, line, description, source}]}`: planted bugs, round-robin over kinds `boundary constant off_by_one arith logic drop`, spread across lines, no-op mutants dropped |
 | `drop_corpus` | `id` | `{}`; also drops cases loaded under `id` |
@@ -118,9 +124,23 @@ bugs).
 
 | Method | Params | Result |
 |---|---|---|
-| `recipes` | `function` | `{recipes: [{recipe, description, source}]}` |
-| `replace_function` | `text`, `qualname`, `source` | `{text}`: the file with that definition replaced (original decorators kept unless the new source starts with `@`) |
-| `diff_scope` | `old`, `new` | `{changed, added, removed, module_changed, native_hook}` (qualified names); used by the scope check |
+| `edit_targets` | `functions`: [{`function`, `file`, `line`}] | `{functions: [{function, file, line, recipes: [{recipe, description}]}], unread}`: those of the given functions that a built-in recipe applies to; with an empty list, of the whole project (`unread`: files it had no time for) |
+| `apply_recipes` | `function`, `file`, `line`, `text` | `{recipes: [{recipe, description}], file, text}`: the file with every recipe applied that fits the function. `text` is the file as edits of other functions left it (default: as it is on disk) |
+| `replace_function` | `function`, `file`, `line`, `text`, `source` | `{text}`: `text` with that definition replaced by `source`, at its indentation; an error if the result cannot be read |
+| `diff_scope` | `old`, `new`, `file`, `focus`: [{`function`, `file`, `line`}] | `{changed, added, removed, module_changed}`, or `{error}` when a text cannot be read: the functions that differ, by their id for those in `focus` and for what is inside of them. New functions that no other file can call are not listed: they are helpers of the edit. The engine compares this with the attempt's focus |
+| `plant_in_file` | `function`, `file`, `line`, `count`, `seed` | `{file, compiled, mutants: [{kind, line, description, text}]}`: each `text` is the whole file with one planted bug in that function. `compiled`: a bug may be one that the compiler refuses, which says nothing about the checks |
+
+`edit_targets`, `apply_recipes` and `plant_in_file` come with the capability
+`edits`, `diff_scope` with `scope`. The packs share them
+(`adapters/common/bfa_edits.py`): a reader that knows each language's tokens,
+statements and definitions, and recipes written once for all of them. Python
+has its own, on Python's syntax trees.
+
+A function that is edited in its own language and whose calls cannot be
+replayed is judged by what the program does. The engine then plants bugs in
+the original with `plant_in_file`, and runs the workloads and tests on them:
+an edit of a function that the program's output does not depend on is not
+verified.
 
 ### Native kernels (lab and ports)
 
@@ -131,7 +151,7 @@ bugs).
 | `lower` | `contract`, `target` {`arch`, `os`, optional `simd`} | `{language: "asm", source, notes}` or `{unsupported: reason}`: the optional deterministic seed, an assembly file for that target. The lab asks a second time with `simd: "avx2"` where this CPU and `[native] cpu` allow AVX2; an adapter declines when it has nothing wider to offer |
 | `glue` | `contract`, `ext_name`, `target` {`arch`, `os`} | `{language: "asm", source, ldflags}`: the boundary glue, as assembly for that target, assembled and linked with the kernel into one extension |
 | `load_corpus` | `id`, `contract`, `cases` | `{cases: n}` |
-| `execute` | `function`, `impl`, `corpus`, `timeout_ms` | `{outcomes}` |
+| `execute` | `function`, `impl`, `corpus`, `timeout_ms`, `budget_ms` | `{outcomes}`; the limits as for `run_cases` |
 | `bench` | `function`, `impl`, `corpus`, `inner` | `{ns}` |
 | `port_files` | — | `{files: {name: text}, hook, build}`: the runtime and build script a port patch ships in `bfa_native/` (Python: `__init__.py`, `build.py`), the hook text, and which file is the build script. Without the `port_hook` capability, the engine adds the hook to the end of the source file, or before Python's `if __name__ == "__main__":`, with `{up}` in it replaced by `../` for each folder the file is below the project's root |
 | `port_hook` | `text`, `hook`, `contract`, `file`, `target` {`arch`, `os`, `features`} | `{text, function?, files?}`: the source file with the hook for this kernel placed (adapters with the `port_hook` capability; called once per ported function, and again when the function is ported again, so it must replace its own earlier block). `function` is the function as the hooked file reads, when the hook is inside it; it becomes `function.txt` (default: the contract's source). `files` are more files for the kernel's directory, `{name: text}` (Java and C#: `code.txt`, hashes of the compiled function). Without the `scope` capability, removing every `bfa:native` block and the blank line before each must give back the original file |
@@ -140,7 +160,7 @@ For `execute` and `bench`, `impl` is `{"kind": "reference"}` or
 `{"kind": "native", "lib": "/path/ext.so", "ext": "ext_name"}`.
 
 Capabilities tell the engine which optional groups exist: `profile`,
-`capture`, `replay`, `plant`, `recipes`, `scope` and `port`, plus `discover`,
+`capture`, `replay`, `plant`, `edits`, `scope` and `port`, plus `discover`,
 `inspect`, `lower`, `glue`, `execute` and `bench` for the lab. They also say
 which guarantees hold: `domain_guards` means the glue enforces the developer
 domain and equal-length groups, and sends anything outside them to the

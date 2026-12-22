@@ -16,6 +16,7 @@ import importlib
 import importlib.util
 import io
 import json
+import math
 import os
 import pstats
 import random
@@ -23,7 +24,6 @@ import runpy
 import signal
 import struct
 import sys
-import textwrap
 import time
 import traceback
 
@@ -33,8 +33,10 @@ sys.path.insert(0, HERE)
 
 import bfa_analysis  # noqa: E402
 import bfa_asm  # noqa: E402
+import bfa_edits  # noqa: E402
 import bfa_glue  # noqa: E402
 import bfa_lower  # noqa: E402
+import bfa_pyedits  # noqa: E402
 import bfa_replay  # noqa: E402
 import bfa_runtime  # noqa: E402
 
@@ -99,7 +101,9 @@ def _on_alarm(signum, frame):
 
 
 # ---------------------------------------------------------------- adapter
-class Adapter:
+class Adapter(bfa_edits.Edits):
+    NAME, DISPLAY, SOURCE = "python", "Python", bfa_pyedits.PySource
+
     def __init__(self):
         self.root = os.getcwd()
         self.state_dir = None
@@ -107,10 +111,12 @@ class Adapter:
         self.impls = {}
         self.originals = {}
         self.cases = {}
+        self.types = {}
 
     # -- lifecycle
-    def initialize(self, root, state_dir=None, pin_cpu=None, **_):
+    def initialize(self, root, state_dir=None, pin_cpu=None, types=None, **_):
         self.root = os.path.realpath(root)
+        self.types = types or {}
         self.state_dir = os.path.abspath(state_dir or os.path.join(self.root, ".bfa"))
         os.chdir(self.root)
         if self.root not in sys.path:
@@ -133,7 +139,7 @@ class Adapter:
             "pinned_cpu": pinned,
             "capabilities": ["discover", "inspect", "lower", "glue", "execute", "bench",
                              "profile", "capture", "domain_guards", "replay", "plant",
-                             "recipes", "scope", "port"],
+                             "port"] + self.EDIT_CAPABILITIES,
             "glue": bfa_glue.build_flags(),
         }
 
@@ -170,11 +176,22 @@ class Adapter:
         return {"functions": out}
 
     def inspect(self, function, **_):
-        module, qualname = self._resolve(function)
         try:
-            c = bfa_analysis.analyze(module, qualname, self.root)
+            try:
+                return self._contract(function)
+            except bfa_analysis.NoReturnType:
+                # Its code says it: the lowering of a return is exact, so it accepts at most one of these.
+                for returns in ("None", "int", "float", "bool"):
+                    c = self._contract(function, returns)
+                    if c["adapter"]["lowerable"]:
+                        return c
+                raise
         except bfa_analysis.Unsupported as e:
             raise ValueError(f"{function}: {e}")
+
+    def _contract(self, function, returns=None):
+        module, qualname = self._resolve(function)
+        c = bfa_analysis.analyze(module, qualname, self.root, self.types.get(function), returns)
         sig = ", ".join(f"{p['name']}: {p['type']}" for p in c["params"])
         c["signature"] = f"({sig}) -> {c['returns']}"
         # Probe the lowering so callers know whether a deterministic seed exists.
@@ -237,11 +254,15 @@ class Adapter:
         self.cases.pop(id, None)
         return {}
 
-    def execute(self, function, impl, corpus, timeout_ms=2000, **_):
+    def execute(self, function, impl, corpus, timeout_ms=2000, budget_ms=None, **_):
         fn, ext = self._impl(function, impl)
         cases, mut_idx = self.corpora[corpus]
         out = []
+        end = time.monotonic() + budget_ms / 1000.0 if budget_ms else math.inf
         for args in cases:
+            if time.monotonic() > end:
+                out.append({"timeout": True})
+                continue
             a = fresh(args, mut_idx)
             before = ext.stats()[1] if ext else 0
             rec = {"ret": None, "mut": [], "error": None, "fallback": False, "timeout": False}
@@ -345,32 +366,48 @@ class Adapter:
         wall = time.perf_counter() - t0
         stats = pstats.Stats(prof).stats
         total = sum(tt for (_cc, _nc, tt, _ct, _callers) in stats.values()) or 1e-12
-        funcs = []
-        for (filename, line, name), (cc, nc, tt, ct, callers) in stats.items():
+        rows = {}
+        for (filename, line, name), (_cc, nc, tt, ct, callers) in stats.items():
             if not filename.startswith(self.root + os.sep):
                 continue
             rel = os.path.relpath(filename, self.root)
             # only below the project root: the checkout itself may live in ~/.bfa
             if {".bfa", "bfa_native"} & set(rel.split(os.sep)[:-1]):
                 continue
-            mod = bfa_analysis.module_name_for(filename, self.root)
             base = os.path.basename(filename)
-            portable = (os.path.abspath(filename) != entry and not base.startswith("test_")
-                        and not base.endswith("_test.py") and not name.startswith("<") and name != "_bfa_native")
-            callers_out = sorted({f"{bfa_analysis.module_name_for(cf, self.root)}.{cn}"
-                                  for (cf, _cl, cn) in callers if cf.startswith(self.root + os.sep)})
-            funcs.append({"function": f"{mod}.{name}", "file": rel, "name": name, "line": line, "calls": nc,
-                          "self": tt, "total": ct, "self_frac": tt / total, "cum_frac": min(1.0, ct / total),
-                          "portable": portable, "callers": callers_out[:8]})
-        funcs.sort(key=lambda f: -f["self"])
-        return {"wall_s": wall, "profiled_s": total, "functions": funcs}
+            fid, first, own = self._profiled(filename, line, name)
+            row = rows.setdefault(fid, {"function": fid, "file": rel, "name": fid.rpartition(".")[2], "line": first, "calls": 0,
+                                        "self": 0.0, "total": 0.0, "callers": set()})
+            row["portable"] = (os.path.abspath(filename) != entry and not base.startswith("test_")
+                               and not base.endswith("_test.py") and not fid.endswith(">") and name != "_bfa_native")
+            row["self"] += tt
+            row["total"] = max(row["total"], ct, row["self"])
+            row["calls"] += nc if own else 0
+            row["callers"] |= {self._profiled(*c)[0] for c in callers if c[0].startswith(self.root + os.sep)} - {fid}
+        for row in rows.values():
+            row.update(self_frac=row["self"] / total, cum_frac=min(1.0, row["total"] / total), callers=sorted(row["callers"])[:8])
+        return {"wall_s": wall, "profiled_s": total, "functions": sorted(rows.values(), key=lambda f: -f["self"])}
+
+    def _profiled(self, filename, line, name):
+        """(id, line, whether it is this function) of the function that a row of the profile belongs to: a comprehension
+        or a lambda is part of the function it is written in."""
+        rel = os.path.relpath(filename, self.root)
+        with contextlib.suppress(OSError, ValueError):      # else a file that was edited or removed since
+            t = self._text(rel)
+            f = t.at_line(line) if name.startswith("<") and name != "<module>" else \
+                next((f for f in t.functions if f.name == name and t.first_line(f) == line), None)
+            if f:
+                return self.edit_id(rel, t, f), t.first_line(f), f.name == name
+        return f"{bfa_analysis.module_name_for(filename, self.root)}.{name}", line, True
 
     def capture(self, functions, script=None, module=None, args=None, limit=160, max_elems=1 << 16, seed=0,
                 general=False, **_):
         """Run the workload with recording wrappers; reservoir-sample real
         arguments for each function (encoded immediately, before the call can
-        mutate them). `general` uses the replay codec (any type)."""
+        mutate them). `general` uses the replay codec (any type). `types`
+        says what all calls passed for the parameters without a usable hint."""
         rng = random.Random(seed)
+        types = {}
         samples = {f: [] for f in functions}
         seen = {f: 0 for f in functions}
         skipped = {f: 0 for f in functions}
@@ -383,7 +420,16 @@ class Adapter:
                 (len(v) if isinstance(v, (list, bytes, bytearray)) else 1)
 
         def record(f, owner, attr, orig):
+            untyped = bfa_analysis.untyped(orig)
+            got = types.setdefault(f, {})
+
             def wrapper(*a, **kw):
+                for i, name in untyped:
+                    t = bfa_analysis.type_of(a[i] if i < len(a) else kw.get(name))
+                    if name not in got:
+                        got[name] = t
+                    elif t != got[name]:
+                        got[name] = bfa_analysis.same_type(got[name], t)
                 ok = not kw and sum(size(x) for x in a) <= max_elems
                 e = None
                 if ok:
@@ -408,8 +454,13 @@ class Adapter:
                 return orig(*a, **kw)
 
             functools.update_wrapper(wrapper, orig)
+            kept = vars(owner)[attr]
+            if isinstance(kept, staticmethod):
+                wrapper = staticmethod(wrapper)
+            elif kept is not orig:
+                raise ValueError(f"{f}: a {type(kept).__name__} can't be replayed")
             setattr(owner, attr, wrapper)
-            restore.append((owner, attr, orig))
+            restore.append((owner, attr, kept))
 
         def record_all():
             failed = None
@@ -435,7 +486,7 @@ class Adapter:
             for owner, attr, orig in reversed(restore):
                 setattr(owner, attr, orig)
         return {"samples": samples, "calls": seen, "skipped": skipped,
-                "distinct": {f: len(d) for f, d in distinct.items()}}
+                "distinct": {f: len(d) for f, d in distinct.items()}, "types": types}
 
     # -- replay (general values, black-box implementations)
     def _lookup(self, function):
@@ -463,12 +514,30 @@ class Adapter:
                 continue
         raise ValueError(f"cannot resolve {function!r} to module.function")
 
-    def function_source(self, function, **_):
-        _owner, _attr, fn = self._lookup(function)
-        fn = getattr(fn, "__wrapped__", fn)
-        src, line = inspect.getsourcelines(fn)
-        return {"source": textwrap.dedent("".join(src)), "file": os.path.relpath(inspect.getsourcefile(fn), self.root),
-                "line": line, "end_line": line + len(src) - 1}
+    # -- its text (bfa_edits)
+    def functions(self):
+        return bfa_analysis.discover(self.root)
+
+    def edit_id(self, rel, t, f):
+        mod = bfa_analysis.module_name_for(os.path.join(self.root, rel), self.root)
+        return f"{mod}.{f.qual}" + (f"#{f.nth + 1}" if f.nth else "")
+
+    def _file_of(self, function):
+        spec = importlib.util.find_spec(self._split(function)[0])
+        rel = os.path.relpath(os.path.realpath(spec.origin or ""), self.root)
+        if rel.startswith("..") or not rel.endswith(".py"):
+            raise ValueError(f"{function} is not in the project")
+        return rel
+
+    def function_source(self, function, file=None, line=None, **_):
+        function = self.own_id(function, file)
+        try:
+            return self.edit_source(function, file, line)
+        except (OSError, ValueError):
+            if file:
+                raise
+        fn = inspect.unwrap(self._lookup(function)[2])      # the module has it from another one
+        return self.edit_source(function, os.path.relpath(inspect.getsourcefile(fn), self.root), inspect.getsourcelines(fn)[1])
 
     def load_cases(self, id, cases, **_):
         self.cases[id] = [[bfa_replay.gdec(a) for a in case] for case in cases]
@@ -486,12 +555,17 @@ class Adapter:
             return ns[qualname.split(".")[-1]]
         raise ValueError(f"unknown replay implementation {kind!r}")
 
-    def run_cases(self, function, id, impl=None, timeout_ms=2000, start=0, count=None, stop_on_timeout=False, **_):
+    def run_cases(self, function, id, impl=None, timeout_ms=2000, budget_ms=None, start=0, count=None, stop_on_timeout=False,
+                  **_):
         fn = self._replay_impl(function, impl)
         cases = self.cases[id]
         end = len(cases) if count is None else min(len(cases), start + count)
         out = []
+        until = time.monotonic() + budget_ms / 1000.0 if budget_ms else math.inf
         for args in cases[start:end]:
+            if time.monotonic() > until:
+                out.append({"timeout": True})
+                continue
             a = bfa_replay.fresh_args(args)
             rec = {"ret": None, "mut": [], "error": None, "fallback": False, "timeout": False}
             signal.setitimer(signal.ITIMER_REAL, timeout_ms / 1000.0)
@@ -522,19 +596,9 @@ class Adapter:
                 "imported": mod is not None, "kernels": mod.status() if mod else {}}
 
     def plant(self, function, count=3, seed=0, **_):
-        src = self.function_source(function)["source"]
-        _module, qualname = self._split(function)
-        return {"mutants": bfa_replay.plant(src, qualname, count, seed)}
-
-    def recipes(self, function, **_):
-        src = self.function_source(function)["source"]
-        return {"recipes": bfa_replay.recipes(src)}
-
-    def diff_scope(self, old, new, **_):
-        return bfa_replay.diff_scope(old, new)
-
-    def replace_function(self, text, qualname, source, **_):
-        return {"text": bfa_replay.replace_function(text, qualname, source)}
+        src = self.function_source(function)
+        _rel, t, f = self._place(function, src["file"], src["line"])
+        return {"mutants": bfa_replay.plant(src["source"], count, seed, t.first_line(f))}
 
     def port_files(self, **_):
         """Runtime and build script shipped in bfa_native/ of a port patch."""

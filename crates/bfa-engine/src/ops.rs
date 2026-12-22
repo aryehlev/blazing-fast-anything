@@ -149,7 +149,7 @@ fn pct(x: f64) -> String {
 /// Amdahl limit if the function's inclusive time went to zero. It is a rough
 /// estimate: deterministic profiling inflates per-call overhead, so a fast
 /// rewrite can beat it, and native call overhead can fall short of it.
-fn est_max(share: f64) -> f64 {
+pub fn est_max(share: f64) -> f64 {
     if share >= 1.0 {
         f64::INFINITY
     } else {
@@ -157,31 +157,47 @@ fn est_max(share: f64) -> f64 {
     }
 }
 
-/// Accept `module.func`, `file.ext::func` (any built-in language's
-/// extension), or a bare unique function name.
+/// The name in a function id: `c` of `a.b.c`, `A::B#c`, `ns\B::c` and `a.b.c(int)`.
+pub fn last_name(id: &str) -> &str {
+    let id = id.split('(').next().unwrap_or(id);
+    let id = id.rsplit_once('#').filter(|(_, n)| n.bytes().all(|b| b.is_ascii_digit())).map_or(id, |(name, _)| name);
+    id.rsplit(['.', '#', ':', '\\']).next().unwrap_or(id)
+}
+
+/// `file.ext::function`, for the extensions of the built-in languages.
+fn file_and_function(f: &str) -> Option<(&str, &str)> {
+    f.split_once("::").filter(|(file, _)| crate::adapter::languages().iter().any(|l| l.reads(file)))
+}
+
+/// Accept a function id of the scan, `file.ext::function`, or a bare function
+/// name that only one function of the scan has. Another id is returned as it
+/// is: the adapter knows what it means (`add_targets`).
 pub fn resolve_focus(s: &Session, f: &str) -> Result<String> {
-    if let Some((file, func)) = f.split_once("::") {
-        let stem = match file.rsplit_once('.') {
-            Some((stem, ext)) if crate::adapter::languages().iter().any(|l| l.exts.iter().any(|x| x == ext)) => stem,
-            _ => file,
-        };
-        let module = stem.trim_end_matches("/__init__").replace('/', ".");
-        return Ok(format!("{module}.{func}"));
-    }
-    if f.contains('.') {
+    let targets = || s.targets.iter().map(|t| (&t.function, &t.file));
+    let profile = || s.profile.iter().map(|p| (&p.function, &p.file));
+    if targets().chain(profile()).any(|(id, _)| id == f) {
         return Ok(f.to_string());
     }
-    let matches: Vec<&Target> = s.targets.iter().filter(|t| t.function.rsplit('.').next() == Some(f)).collect();
-    match matches.as_slice() {
-        [t] => Ok(t.function.clone()),
-        [] => {
-            let p: Vec<&Profiled> = s.profile.iter().filter(|p| p.function.rsplit('.').next() == Some(f)).collect();
-            match p.as_slice() {
-                [p] => Ok(p.function.clone()),
-                _ => bail!("cannot resolve {f:?}: use module.function or file.py::function"),
+    let (file, name) = file_and_function(f).map_or((None, f), |(file, name)| (Some(file), name));
+    let matching = |all: Vec<(&String, &String)>| -> Vec<String> {
+        let mut ids: Vec<String> =
+            all.into_iter().filter(|(id, at)| last_name(id) == last_name(name) && file.is_none_or(|x| *at == x)).map(|x| x.0.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    };
+    if file.is_some() || last_name(f) == f {
+        for ids in [matching(targets().collect()), matching(profile().collect())] {
+            match ids.as_slice() {
+                [] => {}
+                [id] => return Ok(id.clone()),
+                _ => bail!("{f:?} may be any of {}", ids.join(", ")),
             }
         }
-        _ => bail!("{f:?} is ambiguous: use module.function"),
+    }
+    match file.and_then(|x| x.strip_suffix(".py")) {
+        Some(stem) => Ok(format!("{}.{name}", stem.trim_end_matches("/__init__").replace('/', "."))),
+        None => Ok(f.to_string()),
     }
 }
 
@@ -194,6 +210,16 @@ pub fn workload_entry(language: &str, argv: &[String]) -> Option<J> {
         Some(l) if l.name != "python" => Some(json!({"run": argv})),
         _ => python_entry(argv),
     }
+}
+
+/// What `profile` and `capture` are asked for a workload, with the project's build command: a pack that works on a
+/// changed copy of the sources builds it first.
+fn probe_params(cfg: &Config, w: &crate::config::Workload) -> Option<J> {
+    let mut p = workload_entry(&cfg.project.language, &w.run)?;
+    if !cfg.checks.build.is_empty() {
+        p["build"] = json!(cfg.checks.build);
+    }
+    Some(p)
 }
 
 /// `python3 script.py args…` / `python3 -m mod args…` → adapter workload params.
@@ -400,7 +426,7 @@ fn capture(cx: &Ctx, cfg: &Config, s: &mut Session, targets: &mut [Target], rep:
     let names: Vec<String> = targets.iter().map(|t| t.function.clone()).collect();
     let can_capture = rep.adapter.has("capture");
     for w in cfg.workloads.iter().filter(|_| can_capture) {
-        let Some(mut p) = workload_entry(&cfg.project.language, &w.run) else {
+        let Some(mut p) = probe_params(cfg, w) else {
             continue;
         };
         cx.say(&format!("capturing real calls from workload {}…", w.name));
@@ -440,6 +466,14 @@ fn capture(cx: &Ctx, cfg: &Config, s: &mut Session, targets: &mut [Target], rep:
             }
             t.captured = cases.visible.len();
             t.held_out = cases.held_out.len();
+            for (param, ty) in r["types"][&t.function].as_object().into_iter().flatten() {
+                let ty = ty.as_str().map(str::to_string);
+                // The workloads have to agree.
+                let known = t.types.entry(param.clone()).or_insert_with(|| ty.clone());
+                if *known != ty {
+                    *known = None;
+                }
+            }
             t.distinct += r["distinct"][&t.function].as_u64().unwrap_or(0) as usize;
             t.unreplayable += r["skipped"][&t.function].as_u64().unwrap_or(0) as usize;
             cx.store.save_cases(&s.id, &cases)?;
@@ -452,7 +486,7 @@ fn capture(cx: &Ctx, cfg: &Config, s: &mut Session, targets: &mut [Target], rep:
 fn eligibility(cx: &Ctx, cfg: &Config, session: &str, targets: &mut [Target]) -> Result<()> {
     if cfg.native.enabled && !targets.is_empty() {
         let dir = cx.store.session_dir(session);
-        let mut lab = Lab::open(&dir.join("lab"), cfg.clone(), &dir.join("lab-state"), None)?;
+        let mut lab = Lab::open(&dir.join("lab"), cfg.typed(targets.iter()), &dir.join("lab-state"), None)?;
         lab.verbose = false;
         for t in targets {
             lab.eligibility(t);
@@ -463,27 +497,82 @@ fn eligibility(cx: &Ctx, cfg: &Config, session: &str, targets: &mut [Target]) ->
 
 /// Functions named with `--focus` that the scan did not rank (a small share
 /// of the time, a kernel that runs already, no profile) become targets too.
-pub fn add_targets(cx: &Ctx, cfg: &Config, s: &mut Session, focus: &[String]) -> Result<()> {
-    let new: Vec<&String> = focus.iter().filter(|f| !s.targets.iter().any(|t| &t.function == *f)).collect();
-    if new.is_empty() {
+/// `focus` gets the adapter's id of each.
+pub fn add_targets(cx: &Ctx, cfg: &Config, s: &mut Session, focus: &mut [String]) -> Result<()> {
+    if focus.iter().all(|f| s.targets.iter().any(|t| &t.function == f)) {
         return Ok(());
     }
     let mut rep = Replayer::start(&cx.store, cfg, &cx.store.session_dir(&s.id).join("lab"), false)?;
-    let mut targets = vec![];
-    for f in new {
-        targets.push(match s.profile.iter().find(|p| &p.function == f) {
-            Some(p) => target_of(p),
-            None => {
-                let src = rep.call("function_source", json!({"function": f}), 60).with_context(|| format!("--focus {f}"))?;
-                Target { function: f.clone(), file: src["file"].as_str().unwrap_or_default().to_string(), ..Default::default() }
-            }
-        });
+    let mut targets: Vec<Target> = vec![];
+    for f in focus.iter_mut() {
+        let known = |id: &str, new: &[Target]| s.targets.iter().chain(new).any(|t| t.function == id);
+        if known(f, &targets) {
+            continue;
+        }
+        if let Some(p) = s.profile.iter().find(|p| &p.function == f) {
+            targets.push(target_of(p));
+            continue;
+        }
+        let (file, name) = file_and_function(f).map_or((None, f.as_str()), |(file, name)| (Some(file), name));
+        let src = rep
+            .call("function_source", json!({"function": name, "file": file}), 60)
+            .with_context(|| format!("--focus {f} (a function id of `bfa context`, or file::function)"))?;
+        *f = src["function"].as_str().unwrap_or(name).to_string();
+        if !known(f, &targets) {
+            targets.push(Target {
+                function: f.clone(),
+                file: src["file"].as_str().unwrap_or_default().to_string(),
+                line: src["line"].as_u64().unwrap_or(0),
+                unprofiled: true,
+                ..Default::default()
+            });
+        }
+    }
+    let rows: Vec<J> = targets.iter().map(|t| json!({"function": t.function, "file": t.file, "line": t.line})).collect();
+    for (function, (_, recipe)) in edit_targets(s, &mut rep, &rows) {
+        if let Some(t) = targets.iter_mut().find(|t| t.function == function) {
+            t.recipe = Some(recipe);
+        }
     }
     capture(cx, cfg, s, &mut targets, &mut rep)?;
     drop(rep);
     eligibility(cx, cfg, &s.id, &mut targets)?;
     s.targets.extend(targets);
     cx.store.save_session(s)
+}
+
+/// Functions that a built-in same-language recipe applies to, with where
+/// they are and what it would change: some of `rows`, or without any, of the
+/// whole project.
+fn edit_targets(s: &mut Session, rep: &mut Replayer, rows: &[J]) -> Vec<(String, (Target, String))> {
+    if !rep.adapter.has("edits") {
+        return vec![];
+    }
+    let r = match rep.call("edit_targets", json!({"functions": rows}), 300) {
+        Ok(r) => r,
+        Err(e) => {
+            s.notes.push(format!("no built-in same-language edits: {e:#}"));
+            return vec![];
+        }
+    };
+    if let Some(n) = r["unread"].as_u64().filter(|n| *n > 0) {
+        s.notes.push(format!("{n} source file(s) not searched for built-in same-language edits (it took too long); name functions with --focus"));
+    }
+    let text = |x: &J| x.as_str().unwrap_or_default().to_string();
+    let found = r["functions"].as_array().cloned().unwrap_or_default();
+    found
+        .iter()
+        .map(|f| {
+            let t = Target { function: text(&f["function"]), file: text(&f["file"]), line: f["line"].as_u64().unwrap_or(0), ..Default::default() };
+            (t.function.clone(), (t, recipe_texts(f).join("; ")))
+        })
+        .collect()
+}
+
+/// The recipes an adapter names, for people.
+pub fn recipe_texts(found: &J) -> Vec<String> {
+    let text = |x: &J| x.as_str().unwrap_or_default().to_string();
+    found["recipes"].as_array().into_iter().flatten().map(|x| format!("{} ({})", text(&x["description"]), text(&x["recipe"]))).collect()
 }
 
 // ====================================================================== scan
@@ -569,7 +658,7 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
             }
             let v: J = serde_json::from_str(&out.stdout).context("profile command must print {\"functions\": [...]}")?;
             v["functions"].as_array().cloned().unwrap_or_default()
-        } else if let Some(entry) = workload_entry(&cfg.project.language, &w.run).filter(|_| rep.adapter.has("profile")) {
+        } else if let Some(entry) = probe_params(&cfg, w).filter(|_| rep.adapter.has("profile")) {
             cx.say(&format!("profiling workload {}…", w.name));
             rep.adapter.use_env(&w.env)?;
             match rep.call("profile", entry, 3600) {
@@ -614,16 +703,23 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
             });
         }
     }
-    // 3. targets
+    // 3. targets: hot functions that can be ported, or that a built-in edit applies to
     let limit = if o.limit == 0 { 8 } else { o.limit };
-    let mut ranked: Vec<&Profiled> = s.profile.iter().filter(|p| p.portable && (o.whole || p.total_share >= cfg.project.min_share.0)).collect();
+    let mut ranked: Vec<Profiled> = s.profile.iter().filter(|p| o.whole || p.total_share >= cfg.project.min_share.0).cloned().collect();
     ranked.sort_by(|a, b| b.share.total_cmp(&a.share).then(b.total_share.total_cmp(&a.total_share)));
+    let rows: Vec<J> = ranked.iter().map(|p| json!({"function": p.function, "file": p.file, "line": p.line})).collect();
+    let edits: BTreeMap<String, (Target, String)> =
+        if rows.is_empty() && !s.profile.is_empty() { BTreeMap::new() } else { edit_targets(&mut s, &mut rep, &rows).into_iter().collect() };
     let mut seen = std::collections::HashSet::new();
     let mut targets: Vec<Target> = vec![];
-    for p in ranked {
+    for p in ranked.iter().filter(|p| p.portable || edits.contains_key(&p.function)) {
         if seen.insert(p.function.clone()) && targets.len() < limit {
-            targets.push(target_of(p));
+            targets.push(Target { recipe: edits.get(&p.function).map(|e| e.1.clone()), ..target_of(p) });
         }
+    }
+    if rows.is_empty() && !edits.is_empty() {
+        s.notes.push(format!("a built-in same-language edit applies to {} function(s); no profile says which of them take time", edits.len()));
+        targets.extend(edits.values().take(limit).map(|(t, recipe)| Target { recipe: Some(recipe.clone()), unprofiled: true, ..t.clone() }));
     }
     // 4. capture replay cases
     if !o.quick && !targets.is_empty() {
@@ -636,9 +732,15 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
     drop(rep);
     // 5. native eligibility
     eligibility(cx, &cfg, &id, &mut targets)?;
+    for t in targets.iter_mut().filter(|t| ranked.iter().any(|p| p.function == t.function && !p.portable)) {
+        (t.native, t.lowerable) = (false, false);
+        t.native_reason =
+            Some("a port cannot replace it: it is a method, a generic or a local function, or in the program's entry file, a test or an ES module".into());
+    }
     s.targets = targets;
     cx.store.save_session(&s)?;
-    let top = s.targets.first().map(|t| format!("; top: {} ({} self)", t.function, pct(t.share))).unwrap_or_default();
+    let share = |t: &Target| if t.unprofiled { "not profiled".to_string() } else { format!("{} self", pct(t.share)) };
+    let top = s.targets.first().map(|t| format!("; top: {} ({})", t.function, share(t))).unwrap_or_default();
     let mut r = Response::new("scan", "measured", format!("session {id}: {} workload(s), {} target(s){top}", s.baselines.len(), s.targets.len()));
     r.session = Some(id.clone());
     r.data = json!({"session": id, "baselines": s.baselines, "targets": s.targets, "notes": s.notes});
@@ -662,45 +764,28 @@ fn context_text(s: &Session, focus: Option<&str>, cfg: &Config, store: &Store) -
         let _ = writeln!(t, "  note: {n}");
     }
     if s.targets.is_empty() {
-        let _ = writeln!(t, "  no portable hot functions found (raise the workload size, or use --whole)");
+        let _ = writeln!(t, "  no hot function that can be ported or has a built-in edit (raise the workload size, or use --whole)");
     }
     if focus.is_none() {
-        let _ = writeln!(t, "\n  {:<38} {:>7} {:>7} {:>8} {:>9}  native", "function", "self", "total", "est. max", "replay");
+        let _ = writeln!(t, "\n  {:<38} {:>7} {:>7} {:>8} {:>9}  options", "function", "self", "total", "est. max", "replay");
         for x in &s.targets {
-            let native = if x.ported {
-                "ported"
-            } else if x.native {
-                if x.lowerable {
-                    "port (exact lowering)"
-                } else {
-                    "port (needs a kernel)"
-                }
-            } else {
-                "same-language only"
+            let port = if x.lowerable { "port (exact lowering)" } else { "port (needs a kernel)" };
+            let options = match (x.recipe.is_some() && !x.ported, x.native) {
+                _ if x.ported => "ported".to_string(),
+                (true, true) => format!("built-in edit, {port}"),
+                (true, false) => "built-in edit".to_string(),
+                (false, true) => port.to_string(),
+                (false, false) => "same-language only".to_string(),
             };
-            let _ = writeln!(
-                t,
-                "  {:<38} {:>7} {:>7} {:>7.2}x {:>4}+{:<4}  {native}",
-                x.function,
-                pct(x.share),
-                pct(x.total_share),
-                est_max(x.total_share),
-                x.captured,
-                x.held_out
-            );
+            let [own, total, most] =
+                if x.unprofiled { ["?", "?", "?"].map(String::from) } else { [pct(x.share), pct(x.total_share), format!("{:.2}x", est_max(x.total_share))] };
+            let _ = writeln!(t, "  {:<38} {own:>7} {total:>7} {most:>8} {:>4}+{:<4}  {options}", x.function, x.captured, x.held_out);
         }
     }
     if let Some(f) = focus {
         if let Some(x) = s.targets.iter().find(|x| x.function == f) {
             let _ = writeln!(t, "\n{} ({}:{})", x.function, x.file, x.line);
-            let _ = writeln!(
-                t,
-                "  self {}, total {}, {} calls; whole-program limit ≈{:.2}x (profiler estimate)",
-                pct(x.share),
-                pct(x.total_share),
-                x.calls,
-                est_max(x.total_share)
-            );
+            let _ = writeln!(t, "  {}", time_share(x));
             let _ = writeln!(t, "  replay: {} captured + {} held out ({} distinct, {} not replayable)", x.captured, x.held_out, x.distinct, x.unreplayable);
             match (&x.signature, x.native) {
                 (Some(sig), true) => {
@@ -709,6 +794,9 @@ fn context_text(s: &Session, focus: Option<&str>, cfg: &Config, store: &Store) -
                 _ => {
                     let _ = writeln!(t, "  native: not eligible ({})", x.native_reason.clone().unwrap_or_default().lines().next().unwrap_or(""));
                 }
+            }
+            if let Some(r) = &x.recipe {
+                let _ = writeln!(t, "  built-in edit: {r}");
             }
         }
         if let Some(c) = store.load_cases(&s.id, f) {
@@ -752,7 +840,7 @@ pub fn context(cx: &Ctx, session: Option<&str>, focus: Option<&str>, attempt: Op
     if let Some(f) = &focus {
         if details {
             let mut rep = Replayer::start(&cx.store, &cfg, &cx.store.session_dir(&s.id).join("lab"), false)?;
-            if let Ok(src) = rep.call("function_source", json!({"function": f}), 60) {
+            if let Ok(src) = rep.call("function_source", s.place(f), 60) {
                 let _ = writeln!(text, "\n```{}\n{}```", crate::adapter::fence(&cfg.project.language), src["source"].as_str().unwrap_or(""));
             }
         }
@@ -762,6 +850,15 @@ pub fn context(cx: &Ctx, session: Option<&str>, focus: Option<&str>, attempt: Op
     r.session = Some(s.id.clone());
     r.data = json!({"session": s.id, "targets": s.targets, "focus": focus});
     Ok(r.with_text(text))
+}
+
+/// How much of the time a function takes, as far as the profile tells.
+fn time_share(t: &Target) -> String {
+    if t.unprofiled {
+        return "no profile says how much time it takes".into();
+    }
+    let calls = if t.calls > 0 { format!(", {} calls", t.calls) } else { String::new() };
+    format!("self {}, total {}{calls}; whole-program limit ≈{:.2}x (profiler estimate)", pct(t.share), pct(t.total_share), est_max(t.total_share))
 }
 
 // ====================================================================== plan
@@ -775,42 +872,48 @@ pub struct PlanItem {
     pub command: Vec<String>,
 }
 
+/// Whether the lab has something to try for a native kernel.
+pub fn port_possible(cfg: &Config, t: &Target) -> bool {
+    let candidates = || cfg.kernel(&t.function).is_some_and(|k| !k.candidates.is_empty());
+    cfg.native.enabled && t.native && (t.lowerable || cfg.ai.provider != "none" || candidates())
+}
+
 pub fn plan_items(cfg: &Config, s: &Session, focus: &[String], mode: &str) -> Vec<PlanItem> {
     let has_ai = cfg.ai.provider != "none";
     let mut items = vec![];
     for t in s.targets.iter().filter(|t| focus.is_empty() || focus.contains(&t.function)) {
-        let port_ok = cfg.native.enabled && t.native && (t.lowerable || has_ai || cfg.kernel(&t.function).is_some_and(|k| !k.candidates.is_empty()));
-        let mut push = |strategy: &str, why: String, flag: &str| {
+        let mut push = |strategy: &str, why: String, args: &[&str]| {
             items.push(PlanItem {
                 function: t.function.clone(),
                 strategy: strategy.into(),
                 est_max: est_max(t.total_share),
                 share: t.total_share,
                 why,
-                command: vec!["bfa".into(), "go".into(), flag.into(), "--focus".into(), t.function.clone()],
+                command: ["bfa"].iter().chain(args).chain(&["--focus", t.function.as_str()]).map(|a| a.to_string()).collect(),
             })
         };
-        if mode != "same" && port_ok {
+        if mode != "port" && !t.ported {
+            if let Some(r) = &t.recipe {
+                push("same:recipe", format!("built-in edit: {r}"), &["go", "--same"]);
+            }
+        }
+        if mode != "same" && port_possible(cfg, t) {
             if t.lowerable {
                 push(
                     "port:lowering",
                     "exact lowering straight to assembly, then assembly-level search; the glue falls back for anything else".into(),
-                    "--port",
+                    &["go", "--port"],
                 );
             } else {
-                push("port:search", "native kernel from the model-driven lab search".into(), "--port");
+                push("port:search", "native kernel from the model-driven lab search".into(), &["go", "--port"]);
             }
         }
         if mode != "port" {
-            push(
-                if has_ai { "same:editor" } else { "same:recipe" },
-                if has_ai {
-                    "same-language rewrite by the configured model (recipes first)".into()
-                } else {
-                    "built-in same-language recipes; or prepare + edit by hand / --agent".into()
-                },
-                "--same",
-            );
+            if has_ai {
+                push("same:editor", "same-language rewrite by the configured model".into(), &["go", "--same", "--no-recipes"]);
+            } else {
+                push("manual", "same-language edit by hand, or by an agent (`bfa go --same --agent CMD`)".into(), &["prepare"]);
+            }
         }
     }
     items.sort_by(|a, b| b.share.total_cmp(&a.share));
@@ -824,7 +927,8 @@ pub fn plan(cx: &Ctx, session: Option<&str>, focus: &[String], mode: &str) -> Re
     let items = plan_items(&cfg, &s, &focus, mode);
     let mut t = String::new();
     for (i, it) in items.iter().enumerate() {
-        let _ = writeln!(t, "{:>2}. {:<36} {:<14} est. max {:.2}x — {}", i + 1, it.function, it.strategy, it.est_max, it.why);
+        let most = if it.share > 0.0 { format!("est. max {:.2}x", it.est_max) } else { "not profiled".into() };
+        let _ = writeln!(t, "{:>2}. {:<36} {:<14} {most} — {}", i + 1, it.function, it.strategy, it.why);
     }
     if items.is_empty() {
         let _ = writeln!(t, "nothing to plan: no eligible targets (see `bfa context`)");
@@ -833,7 +937,9 @@ pub fn plan(cx: &Ctx, session: Option<&str>, focus: &[String], mode: &str) -> Re
     r.session = Some(s.id.clone());
     if let Some(first) = items.first() {
         let flag = if first.strategy.starts_with("port") { "port" } else { "same" };
-        r.act(&format!("Run the top option ({})", first.strategy), "runs", "bfa_go", json!({"focus": [first.function], flag: true}));
+        if first.strategy != "manual" {
+            r.act(&format!("Run the top option ({})", first.strategy), "runs", "bfa_go", json!({"focus": [first.function], flag: true}));
+        }
         r.act("Prepare a workspace to edit by hand", "write", "bfa_prepare", json!({"focus": first.function}));
     }
     r.data = json!({"session": s.id, "items": items});
@@ -902,18 +1008,9 @@ pub fn brief(cx: &Ctx, cfg: &Config, s: &Session, a: &Attempt, feedback: Option<
     for f in &a.focus {
         let _ = writeln!(t, "\n## {f}\n");
         if let Some(x) = s.targets.iter().find(|x| &x.function == f) {
-            let _ = writeln!(
-                t,
-                "{}:{} — {} of profiled self time, {} with callees, {} calls; whole-program limit ≈{:.2}x (profiler estimate).",
-                x.file,
-                x.line,
-                pct(x.share),
-                pct(x.total_share),
-                x.calls,
-                est_max(x.total_share)
-            );
+            let _ = writeln!(t, "{}:{} — {}.", x.file, x.line, time_share(x));
         }
-        if let Ok(src) = rep.call("function_source", json!({"function": f}), 60) {
+        if let Ok(src) = rep.call("function_source", s.place(f), 60) {
             let _ = writeln!(t, "\n```{}\n{}```", crate::adapter::fence(&cfg.project.language), src["source"].as_str().unwrap_or(""));
         }
         if let Some(c) = cx.store.load_cases(&s.id, f) {
@@ -938,12 +1035,13 @@ pub fn prepare(cx: &Ctx, session: Option<&str>, focus: &[String], port_mode: boo
     if focus.is_empty() {
         bail!("prepare needs --focus FUNCTION");
     }
-    let focus: Vec<String> = focus.iter().map(|f| resolve_focus(&s, f)).collect::<Result<_>>()?;
-    add_targets(cx, &cfg, &mut s, &focus)?;
+    let mut focus: Vec<String> = focus.iter().map(|f| resolve_focus(&s, f)).collect::<Result<_>>()?;
+    add_targets(cx, &cfg, &mut s, &mut focus)?;
     let mut a = new_attempt(cx, &mut s, Strategy::Manual, focus.clone(), port_mode)?;
     let ws = cx.store.workspace(&s.id, &a.id);
     if port_mode {
-        let mut lab = Lab::open(&cx.store.session_dir(&s.id).join("lab"), cfg.clone(), &cx.store.session_dir(&s.id).join("lab-state"), None)?;
+        let dir = cx.store.session_dir(&s.id);
+        let mut lab = Lab::open(&dir.join("lab"), cfg.typed(&s.targets), &dir.join("lab-state"), None)?;
         lab.verbose = false;
         let mut kernels = vec![];
         for f in &focus {
@@ -1274,7 +1372,8 @@ pub fn contract(cx: &Ctx, session: Option<&str>, function: &str) -> Result<Respo
     let cfg = cx.cfg()?;
     let s = cx.session(session)?;
     let f = resolve_focus(&s, function)?;
-    let mut lab = Lab::open(&cx.store.session_dir(&s.id).join("lab"), cfg, &cx.store.session_dir(&s.id).join("lab-state"), None)?;
+    let dir = cx.store.session_dir(&s.id);
+    let mut lab = Lab::open(&dir.join("lab"), cfg.typed(&s.targets), &dir.join("lab-state"), None)?;
     lab.verbose = false;
     let c = lab.contract(&f)?;
     let mut t = format!("{}\n\n", c.summary());

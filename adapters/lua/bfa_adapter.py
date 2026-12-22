@@ -312,6 +312,31 @@ class LuaAdapter(bfa_host.HostAdapter):
         return {"outcomes": [bfa_host.outcome_from_runner(o) for o in items], "native": native}
 
     # -- workloads: the runner maps a Lua function (file, line) to its id
+    def _all(self):
+        """({file:line: id} of every function, {id: file:line}): also of those that a port cannot replace."""
+        ids, where = {}, {}
+        for f in self.functions():
+            _, d = self.index[f["function"]]
+            where[f["function"]] = f"{f['file']}:{d.func.line}"
+        ported = {at: fid for fid, at in where.items()}
+        for rel in self._files():
+            try:
+                info = self._info(rel)
+            except (bfa_lua_parse.LuaSyntaxError, RecursionError, ValueError, OSError):
+                continue
+            for line, name, own in info.named():
+                at, own = f"{rel}:{line}", f"{rel}:{own}"
+                fid = ported.get(own)
+                if fid is None:
+                    fid = base = f"{info.modname}.{name}"
+                    n = 1
+                    while where.get(fid, own) != own:
+                        n += 1
+                        fid = f"{base}#{n}"
+                    where[fid] = own
+                ids.setdefault(at, fid)
+        return ids, where
+
     def _ids(self, only=None):
         ids, targets = {}, {}
         for f in self.functions():
@@ -322,16 +347,17 @@ class LuaAdapter(bfa_host.HostAdapter):
         return ids, targets
 
     def profile(self, run=None, **_):
-        ids, targets = self._ids()
-        return self.runner.call("profile", {"run": run or [], "ids": ids, "targets": targets}, timeout=3600)
+        _, targets = self._ids()
+        ids, where = self._all()
+        return self.runner.call("profile", {"run": run or [], "ids": ids, "where": where, "targets": targets}, timeout=3600)
 
     def capture(self, functions, run=None, limit=160, max_elems=1 << 16, seed=0, **_):
         ids, targets = self._ids(set(functions))
-        r = self.runner.call("capture", {"run": run or [], "functions": functions, "limit": limit,
+        r = self.runner.call("capture", {"run": run or [], "functions": sorted(targets), "limit": limit,
                                          "max_elems": max_elems, "seed": seed, "ids": ids, "targets": targets},
-                             timeout=3600)
-        r["samples"] = {f: [[bfa_host.from_runner(a) for a in case] for case in cases]
-                        for f, cases in (r.get("samples") or {}).items()}
+                             timeout=3600) if targets else {}
+        r["samples"] = {f: [[bfa_host.from_runner(a) for a in case] for case in (r.get("samples") or {}).get(f) or []]
+                        for f in functions}
         return r
 
     # -- replay

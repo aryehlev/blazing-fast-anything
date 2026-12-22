@@ -11,10 +11,10 @@
 // representation its JSDoc type names: number, boolean, Float64Array,
 // Int32Array, Uint8Array or Array (of numbers).
 //
-// Profiling and capturing run the workload in a child `node` process that
-// preloads this file (BFA_RUNNER_PRELOAD): it wraps the functions exported by
-// the project's own modules as they are loaded, times them (self and total)
-// or samples their arguments, and writes the result when the process exits.
+// Capturing runs the workload in a child `node` process that preloads this
+// file (BFA_RUNNER_PRELOAD): it wraps the functions exported by the project's
+// own modules as they are loaded, samples their arguments, and writes the
+// result when the process exits. (Profiling is bfa_js_profile.py.)
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -299,12 +299,8 @@ const methods = {
     return nativeStatus();
   },
 
-  profile(p) {
-    return runWorkload(p.run, { mode: 'profile' });
-  },
-
   capture(p) {
-    return runWorkload(p.run, { mode: 'capture', specs: p.specs || {}, limit: p.limit || 160,
+    return runWorkload(p.run, { specs: p.specs || {}, limit: p.limit || 160,
                                 maxElems: p.max_elems || 65536, seed: p.seed || 0 });
   },
 };
@@ -344,13 +340,13 @@ function workloadArgv(run) {
   if (!argv.length) throw new Error('no workload command');
   const exe = path.basename(argv[0]).replace(/\.exe$/i, '');
   if (exe !== 'node' && exe !== 'nodejs') {
-    throw new Error(`the workload must be a \`node script.js\` command to profile it (got ${argv[0]})`);
+    throw new Error(`the workload must be a \`node script.js\` command to capture its calls (got ${argv[0]})`);
   }
   argv.shift();
   const flags = [];
   while (argv.length && argv[0].startsWith('-')) {
     const a = argv.shift();
-    if (a === '-e' || a === '--eval' || a === '-p' || a === '--print') throw new Error('cannot profile `node -e`');
+    if (a === '-e' || a === '--eval' || a === '-p' || a === '--print') throw new Error('cannot capture the calls of `node -e`');
     flags.push(a);
     if (['-r', '--require', '--import', '--loader', '--experimental-loader', '--conditions', '-C'].includes(a)) flags.push(argv.shift());
   }
@@ -394,17 +390,12 @@ function moduleId(root, file) {
   return path.relative(root, file).replace(/\.(c?js)$/, '').split(path.sep).join('.');
 }
 
-// In the workload process: wrap the project's exported functions.
+// In the workload process: wrap the functions to capture.
 function preload() {
   const spec = JSON.parse(fs.readFileSync(process.env.BFA_RUNNER_PRELOAD, 'utf8'));
   delete process.env.BFA_RUNNER_PRELOAD;
   const root = spec.root;
-  const hr = process.hrtime.bigint;
-  const t0 = hr();
-  const stats = new Map();
-  const stack = [];
   const done = new Set();
-  // capture state
   let seed = (spec.seed >>> 0) || 1;
   const rand = () => {
     seed ^= seed << 13; seed >>>= 0;
@@ -446,28 +437,10 @@ function preload() {
     samples[id][j] = s.reprs.map((rep, i) => encAs(args[i], rep));
   }
 
-  function wrap(id, orig, file, name) {
-    const st = { calls: 0, self: 0n, total: 0n, depth: 0, callers: new Set(), file, name };
-    stats.set(id, st);
-    const capturing = spec.mode === 'capture' && spec.specs[id];
+  function wrap(id, orig) {
     const w = function (...args) {
-      st.calls++;
-      if (capturing) sample(id, args);
-      if (stack.length) st.callers.add(stack[stack.length - 1].id);
-      const frame = { id, child: 0n };
-      stack.push(frame);
-      st.depth++;
-      const start = hr();
-      try {
-        return new.target ? Reflect.construct(orig, args, new.target) : orig.apply(this, args);
-      } finally {
-        const el = hr() - start;
-        stack.pop();
-        st.depth--;
-        st.self += el - frame.child;
-        if (st.depth === 0) st.total += el;
-        if (stack.length) stack[stack.length - 1].child += el;
-      }
+      sample(id, args);
+      return new.target ? Reflect.construct(orig, args, new.target) : orig.apply(this, args);
     };
     Object.defineProperty(w, 'length', { value: orig.length });
     Object.defineProperty(w, 'name', { value: orig.name });
@@ -480,6 +453,7 @@ function preload() {
     if (!exp || (typeof exp !== 'object' && typeof exp !== 'function') || file === spec.entry) return;
     const mod = moduleId(root, file);
     for (const name of Object.keys(exp)) {
+      if (!spec.specs[`${mod}.${name}`]) continue;
       let d;
       try {
         d = Object.getOwnPropertyDescriptor(exp, name);
@@ -489,7 +463,7 @@ function preload() {
       if (!d || !('value' in d) || typeof d.value !== 'function' || !d.writable) continue;
       if (/^class[\s{]/.test(Function.prototype.toString.call(d.value))) continue;
       try {
-        exp[name] = wrap(`${mod}.${name}`, d.value, path.relative(root, file).split(path.sep).join('/'), name);
+        exp[name] = wrap(`${mod}.${name}`, d.value);
       } catch (e) {
         // frozen exports stay as they are
       }
@@ -509,31 +483,9 @@ function preload() {
   };
 
   process.on('exit', () => {
-    const wall = Number(hr() - t0) / 1e9;
-    let out;
-    if (spec.mode === 'profile') {
-      let profiled = 0;
-      for (const st of stats.values()) profiled += Number(st.self) / 1e9;
-      const functions = [];
-      for (const [id, st] of stats) {
-        if (!st.calls) continue;
-        const self = Number(st.self) / 1e9, total = Number(st.total) / 1e9;
-        const base = path.basename(st.file);
-        functions.push({
-          function: id, file: st.file, name: st.name, line: 0, calls: st.calls, self, total,
-          self_frac: wall > 0 ? Math.min(1, self / wall) : 0, cum_frac: wall > 0 ? Math.min(1, total / wall) : 0,
-          portable: !/\.(test|spec)\.c?js$/.test(base) && !st.file.split('/').some((d) => d === 'test' || d === 'tests' || d === '__tests__'),
-          callers: [...st.callers].sort().slice(0, 8),
-        });
-      }
-      functions.sort((a, b) => b.self - a.self);
-      out = { wall_s: wall, profiled_s: profiled, functions };
-    } else {
-      const d = {};
-      for (const f of Object.keys(distinct)) d[f] = distinct[f].size;
-      out = { samples, calls: seen, skipped, distinct: d };
-    }
-    fs.writeFileSync(spec.out, JSON.stringify(out));
+    const d = {};
+    for (const f of Object.keys(distinct)) d[f] = distinct[f].size;
+    fs.writeFileSync(spec.out, JSON.stringify({ samples, calls: seen, skipped, distinct: d }));
   });
 }
 

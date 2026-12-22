@@ -125,7 +125,7 @@ fn same_language_recipe_is_verified() {
     let go = p.expect(&["go", "--same", "--focus", "catalog.unique_tags"], "verified");
     let attempt = go["attempt"].as_str().unwrap();
     let diff = p.expect(&["diff", "--attempt", attempt], "ready");
-    assert!(text(&diff).contains("_out_seen"), "{}", text(&diff));
+    assert!(text(&diff).contains("known = t in out_set or t in out_rest"), "{}", text(&diff));
     let ctx = p.expect(&["context", "--attempt", attempt], "ready");
     assert!(text(&ctx).contains("3/3"), "planted bugs should all be caught:\n{}", text(&ctx));
 }
@@ -332,6 +332,46 @@ fn a_ported_project_can_be_ported_again() {
     let (ws, _) = prepare("kernels.dot");
     assert_eq!(kernels(&ws), ["kernels.close_pairs", "kernels.dot"]);
     assert!(ws.join("bfa_native/kernels/bfa_kernels_close_pairs/function.txt").exists());
+}
+
+/// No type hints: the calls of the workload say what `steps` takes, and its
+/// code what it returns. `n` bounds a loop, so the original cannot finish most
+/// of the inputs an int can be: they are left out, not waited for.
+#[test]
+fn a_function_without_type_hints_is_ported_as_it_is_called() {
+    if !prerequisites() {
+        return;
+    }
+    let _serial = timing();
+    let p = Project::empty("untyped");
+    p.write("steps.py", "def steps(n, k):\n    total = 0\n    for i in range(n):\n        total += (i ^ k) % 7\n    return total\n");
+    p.write("main.py", "from steps import steps\n\nprint(sum(steps(400000 + i, 3) for i in range(8)))\n");
+    p.write(
+        "bfa.toml",
+        "[project]\nname = \"untyped\"\nlanguage = \"python\"\n\n[[workload]]\nname = \"main\"\nrun = [\"python3\", \"main.py\"]\n\n[native.search]\ngenerations = 0\n\n[ai]\nprovider = \"none\"\n",
+    );
+    let expected = p.python(&["main.py"]);
+    // Without the calls there is no telling.
+    let quick = p.expect(&["scan", "--quick"], "measured");
+    assert!(quick["data"]["targets"][0]["native_reason"].as_str().unwrap().contains("missing type annotation on `n`"), "{quick}");
+    let scan = p.expect(&["scan"], "measured");
+    assert_eq!(scan["data"]["targets"][0]["signature"], "steps.steps(n: bigint, k: bigint) -> bigint", "{}", text(&scan));
+    let contract = text(&p.expect(&["contract", "steps.steps"], "ready"));
+    assert!(contract.contains("every call of the workloads passed `n`: int, `k`: int"), "{contract}");
+
+    let started = std::time::Instant::now();
+    let go = p.expect(&["go", "--port"], "verified");
+    assert!(started.elapsed().as_secs() < 300, "the original's unfinished inputs were waited for: {:?}", started.elapsed());
+    let t = text(&p.expect(&["context", "--attempt", go["attempt"].as_str().unwrap()], "ready"));
+    assert!(t.contains("left out (the original did not finish them in time)"), "{t}");
+    p.expect(&["apply"], "applied");
+    assert_eq!(p.python(&["main.py"]), expected);
+    // Called with anything else, it is the original.
+    let calls = "import steps\nprint(steps.steps(10, 1), steps.steps(True, 2))\ntry:\n    steps.steps(2.5, 1)\nexcept TypeError as e:\n    print(e)\n";
+    let own = p.run_env("python3", &["-c", calls], &[("BFA_DISABLE", "1")]);
+    let status = "import bfa_native\nst = bfa_native.status()['steps.steps']\nprint(st['state'], st['calls'], st['fallbacks'])\n";
+    let probe = format!("{calls}{status}");
+    assert_eq!(p.python(&["-c", &probe]), format!("{own}native 3 2\n"));
 }
 
 #[test]

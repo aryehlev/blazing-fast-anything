@@ -68,6 +68,7 @@ import time
 import traceback
 
 import bfa_asm
+import bfa_edits
 import bfa_lower
 
 PROTOCOL_VERSION = 1
@@ -335,20 +336,29 @@ class Runner:
                 raise RunnerError(str(msg["error"]))
             return msg.get("result") or {}
 
-    def stream(self, method, params, n, item_timeout_ms, budget_s=None, stop_on_timeout=False):
+    budget_ms = None  # how long all the cases of the request being served may take (see `serve`)
+
+    def stream(self, method, params, n, item_timeout_ms, stop_on_timeout=False):
         """Outcomes of a streaming call over cases [start, n): a case that
         times out or crashes the runner gets a timeout outcome, and the
         call resumes after it in a fresh runner (or, with stop_on_timeout,
-        ends at the first timeout)."""
+        ends at the first timeout). The cases not reached within `budget_ms`
+        count as timed out."""
         out = []
         start = params.get("start", 0)
         last = {}
+        self.ensure()
+        total = (self.budget_ms or 60000 + (n - start) * (item_timeout_ms + 1000)) / 1000.0
+        end = time.monotonic() + total
         while start < n:
+            left = end - time.monotonic()
+            if left <= 0:
+                out.extend({"timeout": True} for _ in range(n - start))
+                break
             p = dict(params, start=start)
             got = []
             try:
-                last = self.call(method, p, timeout=budget_s or (60 + n * (item_timeout_ms / 1000.0 + 1)),
-                                 on_item=got.append, item_timeout=item_timeout_ms / 1000.0 + 5.0)
+                last = self.call(method, p, timeout=left, on_item=got.append, item_timeout=item_timeout_ms / 1000.0 + 5.0)
                 out.extend(got)
                 break
             except RunnerDied as e:
@@ -376,7 +386,7 @@ def link_flags():
     return {"ldflags": ["-undefined", "dynamic_lookup"] if sys.platform == "darwin" else []}
 
 
-class HostAdapter:
+class HostAdapter(bfa_edits.Edits):
     """The adapter protocol, for a language whose code runs in a runner.
 
     A language subclasses this and provides:
@@ -445,7 +455,7 @@ class HostAdapter:
             "language": self.NAME,
             "runtime": self.runtime_version(),
             "pinned_cpu": pinned,
-            "capabilities": list(self.CAPABILITIES),
+            "capabilities": self.CAPABILITIES + self.EDIT_CAPABILITIES,
             "glue": self.glue_flags(),
         }
 
@@ -595,10 +605,17 @@ class HostAdapter:
     def native_status(self, **_):
         return self.runner.call("native_status", {}, timeout=120)
 
-    def function_source(self, function, **_):
-        c = self.contracts.get(function) or self.analyze(function)
+    def function_source(self, function, file=None, line=None, **_):
+        function = self.own_id(function, file)
+        try:
+            c = self.contracts.get(function) or self.analyze(function)
+        except Exception as e:  # noqa: BLE001 - not one the pack can port: its text can still be read and edited
+            try:
+                return self.edit_source(function, file, line)
+            except (OSError, ValueError, bfa_edits.Unreadable):
+                raise e from None
         a = c["adapter"]
-        return {"source": c["source"], "file": a["file"], "line": a.get("line", 1),
+        return {"function": function, "source": c["source"], "file": a["file"], "line": a.get("line", 1),
                 "end_line": a.get("end_line", a.get("line", 1))}
 
 
@@ -614,6 +631,7 @@ def serve(adapter):
         rid = req.get("id")
         method = req.get("method", "")
         params = req.get("params") or {}
+        Runner.budget_ms = params.get("budget_ms")
         try:
             fn = getattr(adapter, method, None)
             if fn is None or method.startswith("_") or not callable(fn):

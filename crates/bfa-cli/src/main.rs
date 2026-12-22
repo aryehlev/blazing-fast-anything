@@ -62,7 +62,7 @@ struct Mode {
     /// Same-language changes only.
     #[arg(long, conflicts_with = "auto")]
     same: bool,
-    /// Port where eligible, same-language otherwise (default).
+    /// Built-in edits, then ports, then a model or agent if there is one (default).
     #[arg(long)]
     auto: bool,
 }
@@ -160,7 +160,7 @@ enum Cmd {
         /// One attempt per kernel instead of one bundle.
         #[arg(long)]
         separate: bool,
-        /// Skip the built-in same-language recipes.
+        /// Skip the built-in edits in the program's own language.
         #[arg(long)]
         no_recipes: bool,
         /// Number of top targets (default 3).

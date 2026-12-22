@@ -1,11 +1,13 @@
-"""The shared recipes (adapters/common/bfa_recipes.py) on programs with functions they must edit and must leave alone.
+"""Edits in a language's own code (adapters/common/bfa_edits.py) on programs with functions that the recipes must edit
+and must leave alone.
 
     python3 adapters/tests/test_recipes.py [language ...] [--show]
 
 Every program in recipes/ has functions whose names begin with ok (an edit is offered) or no (none is), and prints
 what they return for values that sets and lists compare differently: NaN, -0, 1 and "1", 1 and 1.0, nil. It is run as
-it is and with every edit made, and must print the same. A language whose compiler or interpreter is missing gets its
-edits checked, but not run; BFA_TEST_REQUIRE_ALL=1 makes that a failure.
+it is and with every edit made, and must print the same. Each function is also taken out of its file and put back,
+which must change nothing, and gets bugs planted, which must change this function only. A language whose compiler or
+interpreter is missing gets its edits checked, but not run; with BFA_REQUIRE_TOOLS set, as in CI, that is a failure.
 """
 
 import difflib
@@ -19,10 +21,10 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "common"))
+sys.path[:0] = [str(HERE.parent / "common"), str(HERE.parent / "python")]
 
-import bfa_recipes  # noqa: E402
-import bfa_text  # noqa: E402
+import bfa_edits  # noqa: E402
+import bfa_pyedits  # noqa: E402
 
 SHOW = "--show" in sys.argv
 
@@ -52,6 +54,8 @@ def commands(lang, path):
         return [["node", str(path)]] if node_runs_types() else None
     if lang == "php":
         return [["php", "-d", "error_reporting=-1", "-d", "display_errors=1", str(path)]] if tool("php") else None
+    if lang == "python":
+        return [[sys.executable, str(path)]]
     if lang == "ruby":
         return [["ruby", "-W0", str(path)]] if tool("ruby") else None
     if lang == "go":
@@ -77,7 +81,7 @@ def run(lang, name, src):
         path.write_text(src, encoding="utf-8")
         steps = commands(lang, path)
         if steps is None:
-            if os.environ.get("BFA_TEST_REQUIRE_ALL") == "1" and lang != "typescript":
+            if os.environ.get("BFA_REQUIRE_TOOLS") and lang != "typescript":
                 raise AssertionError(f"no tools to run {lang} programs")
             return None
         for cmd in steps:
@@ -88,25 +92,47 @@ def run(lang, name, src):
 
 
 FILES = {"javascript": "shapes.js", "typescript": "shapes.ts", "php": "shapes.php", "go": "shapes.go", "java": "Shapes.java",
-         "csharp": "Shapes.cs", "cpp": "shapes.cpp", "rust": "shapes.rs", "ruby": "shapes.rb"}
+         "csharp": "Shapes.cs", "cpp": "shapes.cpp", "rust": "shapes.rs", "ruby": "shapes.rb", "python": "shapes.py"}
+
+
+def source(src, lang):
+    return bfa_pyedits.PySource(src) if lang == "python" else bfa_edits.Source(src, lang)
+
+
+def one(t, f):
+    """The function `f` of another version of its file."""
+    return next(g for g in t.functions if (g.qual, g.nth) == (f.qual, f.nth))
 
 
 class Recipes(unittest.TestCase):
     def shapes(self, lang):
         name = FILES[lang]
         src = (HERE / "recipes" / name).read_text(encoding="utf-8")
-        t = bfa_text.Text(src, lang)
+        t = source(src, lang)
         wrong, new, offered = [], src, 0
-        for qual in [f.qual for f in t.functions]:
-            want = re.match(r"(ok|no)(?=[A-Z_])", qual.replace("::", ".").rsplit(".", 1)[-1], re.I)
-            text = bfa_text.Text(new, lang)
-            f = next(f for f in text.functions if f.qual == qual)
-            found = bfa_recipes.find(text, f)
+        for f in t.functions:
+            want = re.match(r"(ok|no)(?=[A-Z_])", f.qual.replace("::", ".").rsplit(".", 1)[-1], re.I)
+            text = source(new, lang)
+            g = one(text, f)
+            found = text.recipes(g)
             if found:
                 offered += 1
-                new = bfa_recipes.apply(text, found)
+                edited = text.applied(found)
+                self.only(text, g, source(edited, lang), "the recipe")
+                new = edited
             if want and bool(found) != (want[1].lower() == "ok"):
-                wrong.append(f"{qual}: {found or 'nothing'}")
+                wrong.append(f"{f.qual}: {found or 'nothing'}")
+            try:
+                self.assertEqual(t.replaced(f, t.source_of(f)), src, f"{f.qual} taken out and put back")
+            except bfa_edits.Unreadable as e:
+                self.assertIn("shares a line with other code", str(e))
+                self.assertIn(t.source_of(f).strip(), src)
+                self.assertFalse(found, f"{f.qual} cannot be put back")
+            mutants = t.mutants(f, 4, 1)
+            self.assertTrue(mutants or not found, f"no bug can be planted in {f.qual}")
+            for m in mutants:
+                self.assertTrue(t.first_line(f) <= m["line"] <= t.last_line(f), f"{f.qual}: {m['line']}")
+                self.only(t, f, source(m["text"], lang), m["description"])
         if SHOW:
             sys.stdout.writelines(difflib.unified_diff(src.splitlines(True), new.splitlines(True), name, name, n=1))
         self.assertEqual(wrong, [], "\n".join(wrong))
@@ -118,9 +144,16 @@ class Recipes(unittest.TestCase):
         after = run(lang, name, new)
         self.assertEqual(before, after, "".join(difflib.unified_diff(before.splitlines(True), after.splitlines(True), "before", "after", n=0)))
         # Edited once, nothing is left to do.
-        text = bfa_text.Text(new, lang)
-        again = [f.qual for f in text.functions if bfa_recipes.find(text, f)]
-        self.assertEqual(again, [])
+        text = source(new, lang)
+        self.assertEqual([f.qual for f in text.functions if text.recipes(f)], [])
+
+    def only(self, old, f, new, what):
+        """That two versions of a file differ in one function, or in what is inside of it."""
+        d = old.diff(new)
+        for k in d["changed"]:
+            self.assertIn((f.qual, f.nth), [k, *d["around"][k]], f"{what} in {f.qual} changed {k}")
+        self.assertTrue(d["changed"], f"{what} in {f.qual} changed nothing")
+        self.assertEqual((d["added"], d["removed"], d["module_changed"]), ([], [], False), f"{what} in {f.qual}")
 
 
 def add(lang):

@@ -4,8 +4,8 @@ This revises the original BlazinglyFastAnything design. The architecture is
 kept (adapters → profiler/behavior extraction → optimization engine → native
 codegen → verifier + benchmark engine → output). What changes is the
 *order* in which it is built and the *spine* it is built around: the trust
-boundary and the evidence each result carries. Phases 1, 1b, 1c and 1d of
-this plan are implemented in this repository.
+boundary and the evidence each result carries. Phases 1 to 1h of this plan
+are implemented in this repository.
 
 ## 1. What changed, and why
 
@@ -21,7 +21,7 @@ this plan are implemented in this repository.
 | Beam search, evolutionary, superoptimizer from the start | **Beam search over the directly generated assembly, constrained assembly mutations and AI-written assembly first; a full superoptimizer later** | The plan's "start with AI-generated assembly and constrained instruction mutations" is the first step. Superoptimizers (STOKE/Souper-class) are expensive and narrow; they pay off on small leaf kernels once the loop around them works. |
 | Native assembly is the output | **Assembly is the artifact at every stage**: written directly (no C, no compiler), searched, verified and shipped as `kernel.s`, with the target ISA recorded and checked at run time | If C were shipped and rebuilt on the user's machine, the instructions that ran would not be the ones that were verified; if C were an intermediate step, a compiler would choose the instructions instead of BFA. A kernel that uses an extension the CPU lacks must never load. |
 | Results | **Content-addressed and reproducible** | Candidate id = hash(contract, toolchain + CPU fingerprint, assembly). Seeds are recorded. A kernel tuned for one CPU is never silently reused on another. |
-| Speedup numbers | **Claims with error bars** | Interleaved randomized-order runs, bootstrap CI on the ratio of medians, Mann–Whitney p-value, noise floor, real captured inputs, fallback rate reported. A winner's CI lower bound must clear `min_improvement` and noise. |
+| Speedup numbers | **Claims with error bars** | Interleaved randomized-order runs, compared by rounds or by the fastest runs (whichever agrees better on identical code), bootstrap CI, noise floor, real captured inputs, fallback rate reported. A winner's CI lower bound must clear `min_improvement` and noise. |
 
 ## 2. Trust boundary
 
@@ -237,9 +237,47 @@ generation is now the only route:
   and macOS on Intel. The AArch64 glue, the Mach-O output, the macOS guard
   harness and the macOS CPU check now all run on real hardware.
 
+### Phase 1g — twelve languages (done)
+
+Everything above was written for Python. The engine now knows no language at
+all: a language is a pack under `adapters/` ([LANGUAGES.md](LANGUAGES.md)),
+and Ruby, JavaScript, PHP, Lua, R, Go, Java, C#, C, C++ and Rust have one.
+They share the lowering and the assembly writer. Each has its own reader, glue
+and runtime. A port reaches the program in the language's own way (an
+extension, JNI, P/Invoke, `global_asm!`), and never through C.
+
+What had to be settled for all of them:
+
+* a kernel stands for one text of its function: it stops when the function is
+  edited, and starts again when the edit is taken back;
+* two ported libraries in one program, or one loaded twice, never answer for
+  each other;
+* a ported function stays the same function to the program: name, arity,
+  documentation, pickling;
+* native code is loaded only from where the project is;
+* CI tests the oldest and the newest supported version of each language.
+
+### Phase 1h — edits in the program's own language (done)
+
+A comparison with fast-anything on its own examples
+([COMPARISON.md](COMPARISON.md)) showed what a port cannot do. Most of those
+programs are one script whose cost is a list searched again and again. BFA
+found nothing in 13 of 14, because it only looked at functions a kernel could
+replace. So:
+
+* the profiles show every function of a program: scripts, methods, closures,
+  generics, ES modules and TypeScript;
+* three built-in edits take repeated work out of a loop. They go by the
+  structure of a function, and are written once for all languages but Python;
+* a function whose calls cannot be replayed is judged by the whole program,
+  and bugs planted in it show whether the program's output depends on it;
+* Python functions without type hints get the types their calls passed;
+* timings are compared in two ways, by rounds and by the fastest runs, because
+  the machines that people measure on are busy.
+
 ### Phase 2 — breadth and stronger evidence
-* More same-language recipes, each with a precondition check like
-  ordered-dedupe's (the list may only grow through the matched append).
+* More built-in edits, each with the same precondition as the present ones:
+  every mention of the list is understood.
 * Replay for multi-function edits through recorded call trees, not just the
   focus functions' own calls.
 * **BFA-Bench**: a corpus of functions with known-correct and *known-buggy*
@@ -247,15 +285,12 @@ generation is now the only route:
   Primary metric: **false-accept rate** (must be 0 on the bug corpus);
   secondary: speedup and search cost. Every new gate or generator is evaluated
   against it.
-* Second and third adapters (Node.js via N-API, JVM via JNI/Panama or Go via
-  cgo) to prove the protocol is language-agnostic.
 * Richer types: str, dict/struct-of-arrays, NumPy / buffer-protocol arrays
   (zero-copy), tuples as multi-return.
 * Proof backends beyond enumeration: bounded model checking of the kernel's
   assembly (lifted to an SMT model) against the lowering's IR, SMT for
   loop-free kernels. Proof results feed V5 with stated assumptions.
-* Hardware counters (perf) in reports; noise-aware scheduling (CPU pinning,
-  frequency checks).
+* Hardware counters (perf) in reports.
 * Runtime dispatch / function multiversioning so one port carries per-ISA
   `kernel.s` variants (each verified on a machine that has the ISA), with
   the runtime picking the best one the CPU supports.

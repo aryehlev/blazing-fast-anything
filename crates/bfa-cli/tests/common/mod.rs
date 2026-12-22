@@ -85,15 +85,28 @@ pub struct Project {
 
 impl Project {
     pub fn new(example: &str, tag: &str) -> Project {
+        let p = Project::empty(tag);
+        copy_dir(&repo().join("examples").join(example), &p.dir);
+        p
+    }
+
+    /// A project without files: the test writes them.
+    pub fn empty(tag: &str) -> Project {
         let root = std::env::temp_dir().join(format!("bfa-e2e-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("project");
-        copy_dir(&repo().join("examples").join(example), &dir);
+        std::fs::create_dir_all(&dir).unwrap();
         // Named like the default home (~/.bfa): every checkout BFA runs lies
         // below a `.bfa` directory, which must not hide the project's files.
         let home = root.join(".bfa");
         std::fs::create_dir_all(&home).unwrap();
         Project { root, dir, home }
+    }
+
+    pub fn write(&self, file: &str, text: &str) {
+        let path = self.dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
     }
 
     pub fn command(&self) -> Command {

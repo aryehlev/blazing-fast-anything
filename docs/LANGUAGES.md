@@ -15,6 +15,9 @@ adapters/
     bfa_host.py              HostAdapter: the protocol, a runner process, timeouts
     bfa_glue_common.py       glue helpers: scalar guards, length groups, aliasing
     bfa_mutate.py            planted bugs (token-level mutants, per syntax family)
+    bfa_text.py, bfa_tree.py read a file: tokens, statements, definitions (no types), for every language with braces and Ruby
+    bfa_recipes.py           built-in edits in the program's own language, by structure
+    bfa_edits.py             the adapter methods for edits, on top of these three
   ruby/
     language.json            what the engine needs to know
     bfa_adapter.py           the adapter: a HostAdapter subclass
@@ -26,6 +29,8 @@ adapters/
   tests/
     test_packs.py            every pack by itself: ports, edits, ports again
     pack_cases.py            the small project it does that with, per language
+    test_profiles.py         where a small program's time goes: scripts, methods, closures, generics
+    test_recipes.py          the built-in edits, on the programs in recipes/
 examples/ruby-kernels/       an example project with bfa.toml, workload, tests
 crates/bfa-cli/tests/lang_ruby.rs   the end-to-end test of the pack
 ```
@@ -100,7 +105,8 @@ Capabilities decide what the engine does:
 | `profile` | `scan` ranks functions by time in the workload (without it, `--focus` names them) |
 | `capture`, `replay` | the workload's real arguments are captured and replayed against the trial |
 | `plant` | planted-bug gate: mutants of the function must be caught by the evidence |
-| `scope` | the adapter can tell which functions a diff changes (same-language edits) |
+| `scope` | the adapter can tell which functions a diff changes: edits in the language itself are allowed |
+| `edits` | built-in recipes, and bugs planted in the program for functions that cannot be replayed |
 
 A pack without `scope` may change a source file only by `bfa:native`
 blocks: the engine compares the file with every block (and the one blank
@@ -137,6 +143,62 @@ reservoir slot, and count distinct calls by a hash (or, where hashing every
 element is too slow, a sketch), never by keeping each call's encoding: the
 Lua and JavaScript runners first did that and needed minutes and gigabytes
 for a workload that ran in a second.
+
+## The profile
+
+`profile` answers one question: in which of the project's functions does the
+program spend its time? It decides what BFA works on, so a function that it
+leaves out is never made faster. Three rules came out of comparing BFA with
+other tools on their own example programs, most of which are one script with
+everything in it:
+
+* **Every function of the project counts**, not only those a port can go
+  into: the script the program starts with, methods, closures, generic
+  functions, a crate's `main.rs`. Mark those that a port cannot replace
+  `portable: false`. They can still be edited in their own language.
+* **A function without a name counts for the one around it.** The time of a
+  callback, a block or a lambda belongs to the function whose text has it.
+* **Run the program as it is**: the workload's own command and environment,
+  and the build that `[checks] build` names. Prefer sampling. A profiler that
+  stops at every call makes small functions look expensive.
+
+| Pack | Measures with | Kind |
+|---|---|---|
+| python | `cProfile`, in the adapter's process | every call |
+| ruby | `TracePoint`, in the runner | every call |
+| lua | a hook every so many VM instructions, in the runner | samples |
+| r | `Rprof`, in the runner | samples |
+| javascript | Node's own profiler (`--cpu-prof`), in every process the command starts; reads source maps | samples |
+| php | a timer in each function, added while PHP loads the file | every call |
+| go | `runtime/pprof`, added to package `main` with `go build -overlay` | samples |
+| java | JDK Flight Recorder, through `JAVA_TOOL_OPTIONS` | samples |
+| csharp | a timer in each method, in the program compiled in memory | every call |
+| c, cpp | a timer in each function, in a copy that the project's own build builds | every call, small functions some |
+| rust | the same, in every crate of the package or workspace | every call, small functions some |
+
+In C, C++ and Rust, reading the clock takes longer than many a function does.
+Of a function that takes less than 200 ns, one call in about 32 is timed.
+What the timers themselves take is measured when the program starts, and left
+out.
+
+## Edits in the language itself
+
+Not every slow function needs assembly: many need a set instead of a list.
+The capability `edits` gives a pack the built-in recipes (`common/bfa_recipes.py`),
+planted bugs for functions that cannot be replayed, and the scope check for
+edits by a model or by hand. A pack inherits it from `bfa_edits.Edits` and says
+which files are sources, how to read one as text, and which id a function has.
+
+The recipes know structure, not names. `bfa_text.py` reads a file into tokens
+and definitions, `bfa_tree.py` a function into statements, and a `Dialect` in
+`bfa_recipes.py` says how the language spells a search, an append, a set, and
+where its sets compare differently from its `==`. A recipe must understand every
+mention of a list between its creation and its last search, or it offers
+nothing. To support a language, write its `Dialect`, and a program in
+`adapters/tests/recipes/` with functions named `ok…` (an edit must be offered)
+and `no…` (none may be). The test runs that program as it is and with every
+edit made, on the values that sets and lists compare differently (NaN, -0, 1
+and "1", 1 and 1.0, null), and the output must be the same.
 
 ## The front-end
 
@@ -213,7 +275,13 @@ engine runs it too before tests and the workload. What a runtime must do:
 * bind the original for fallback, then route calls through the glue;
 * report state, calls and fallbacks per kernel (`BfaNative.status`);
 * never break the program: whatever goes wrong in a hook or the runtime, the
-  original runs.
+  original runs;
+* add little to the program's start. Its own work takes no time; what it
+  loads for it does. Hashing with the platform's library took 40 ms in Java
+  and 5 ms in Node, reading `kernels.json` with .NET's JSON package 18 ms, and
+  R spent 60 ms on compiling functions that run once. Compare files instead of
+  hashes, let the build write what the runtime needs in the language's own
+  form, and keep tables for one platform out of the others' way.
 
 Interpreted languages replace the function at load time (Ruby aliases the
 method and binds a native one; Lua replaces the table field). Languages

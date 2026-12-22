@@ -3,6 +3,7 @@
   "display": "JavaScript",
   "fence": "javascript",
   "exts": ["js", "cjs"],
+  "edit_exts": ["mjs", "ts", "mts", "cts"],
   "comment": "//",
   "script": "bfa_adapter.py",
   "memory_slack_kb": 65536,

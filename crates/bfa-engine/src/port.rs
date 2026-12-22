@@ -66,7 +66,7 @@ pub fn strip_hook(text: &str) -> String {
 }
 
 /// The `bfa:native` hook blocks of a file, without their indentation.
-fn hook_blocks(text: &str) -> Vec<String> {
+pub fn hook_blocks(text: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     let mut open = false;
     for l in text.lines() {

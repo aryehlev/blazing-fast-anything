@@ -27,7 +27,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use bfa_core::gen::{exhaustive_corpus, Case, Generator, Mode, LANE_LEN, LANE_MAX_LEN};
 use bfa_core::level::{any_failed, level_of};
 use bfa_core::rng::Rng;
-use bfa_core::stats::{compare_samples, SpeedupEstimate};
+use bfa_core::stats::{compare_rounds, compare_samples, Metric, SpeedupEstimate};
 use bfa_core::Ty;
 use bfa_core::{compare, Contract, Gate, GateResult, Level, Outcome, Status, Value, Verdict};
 use serde::Serialize;
@@ -79,6 +79,9 @@ pub struct KernelSession {
     corpora: HashMap<String, Vec<Case>>,
     loaded: HashMap<String, u64>,
     refs: HashMap<String, Vec<Outcome>>,
+    /// Inputs the original did not finish in time, by corpus. They have left
+    /// it: they are no evidence either way, and no kernel has to run them.
+    unfinished: HashMap<String, usize>,
     pub failures: Vec<String>,
     pub profile_share: Option<f64>,
     pub captured: Vec<Case>,
@@ -113,6 +116,23 @@ struct V {
     exhaustive_limit: u64,
 }
 
+/// How much longer than the original's limit another version of a function may take over one input: slow is not wrong.
+pub const PATIENCE: u64 = 4;
+/// About how long the rounds of one benchmark may take.
+const BENCH_NS: f64 = 20e9;
+/// The failure of a kernel that is right and of no use.
+const HANDS_BACK: &str = "hands every call like the workload's back to the original";
+/// Corpora that enumerate a function's whole domain.
+const EXHAUSTIVE: &str = "exhaustive-";
+
+/// Generated inputs in the order of their largest integer argument. Such an
+/// argument often bounds a loop, and the original's time for a corpus is
+/// limited: it should get to as many inputs as possible.
+pub fn quick_first(mut cases: Vec<Case>) -> Vec<Case> {
+    cases.sort_by_cached_key(|case| case.iter().filter_map(Value::as_i128).map(i128::unsigned_abs).max().unwrap_or(0));
+    cases
+}
+
 fn impl_ref(b: &Built) -> J {
     json!({"kind": "native", "lib": b.lib.display().to_string(), "ext": b.ext_name})
 }
@@ -138,7 +158,7 @@ impl Lab {
         let pin = cfg.native.bench.cpu.unwrap_or(tc.cpu_count.saturating_sub(1));
         let cmd = adapter_command(&cfg.project.language, &cfg.project.python, &state)?;
         // Every candidate is held against the function's own code, in a ported project too.
-        let init = json!({"root": root.display().to_string(), "state_dir": state.display().to_string(), "pin_cpu": pin});
+        let init = json!({"root": root.display().to_string(), "state_dir": state.display().to_string(), "pin_cpu": pin, "types": cfg.types});
         let adapter = Adapter::start(cmd, &root, init, false, cfg.env())?;
         let ai = ai::provider(&cfg.ai, &state.join("ai"))?;
         Ok(Lab { cfg, root, state, tc, adapter, ai, verbose: true, logger: None })
@@ -219,13 +239,20 @@ impl Lab {
         ks.corpora.insert(id.to_string(), cases);
         ks.loaded.remove(id);
         ks.refs.remove(id);
+        ks.unfinished.remove(id);
     }
 
-    fn run_impl(&mut self, ks: &mut KernelSession, id: &str, imp: J) -> Result<Vec<Outcome>, RpcError> {
+    /// `limit`: how long the whole corpus may take. The original has one; a
+    /// kernel runs every case the original finished, with time to spare.
+    fn run_impl(&mut self, ks: &mut KernelSession, id: &str, imp: J, limit: Option<Duration>) -> Result<Vec<Outcome>, RpcError> {
         self.ensure(ks, id)?;
         let n = ks.corpora[id].len() as u64;
-        let budget = 60 + n.saturating_mul(self.v().case_timeout_ms) / 1000;
-        let r = self.call("execute", json!({"function": ks.contract.function, "impl": imp, "corpus": id, "timeout_ms": self.v().case_timeout_ms}), budget)?;
+        let each = self.v().case_timeout_ms * if limit.is_some() { 1 } else { PATIENCE };
+        let mut params = json!({"function": ks.contract.function, "impl": imp, "corpus": id, "timeout_ms": each});
+        if let Some(l) = limit {
+            params["budget_ms"] = json!(l.as_millis() as u64);
+        }
+        let r = self.call("execute", params, 60 + n.saturating_mul(each) / 1000)?;
         r["outcomes"]
             .as_array()
             .ok_or_else(|| RpcError::Remote("execute: missing outcomes".into()))?
@@ -238,13 +265,22 @@ impl Lab {
         if let Some(r) = ks.refs.get(id) {
             return Ok(r.clone());
         }
-        let r = match self.run_impl(ks, id, json!({"kind": "reference"})) {
+        let limit = self.cfg.proof.corpus_timeout.0 * if id.starts_with(EXHAUSTIVE) { 6 } else { 1 };
+        let mut r = match self.run_impl(ks, id, json!({"kind": "reference"}), Some(limit)) {
             Ok(r) => r,
             Err(e) => {
                 self.adapter.restart()?;
                 bail!("reference implementation failed on corpus {id}: {e}");
             }
         };
+        let unfinished = r.iter().filter(|o| o.timeout).count();
+        if unfinished > 0 {
+            let mut done = r.iter().map(|o| !o.timeout);
+            ks.corpora.get_mut(id).unwrap().retain(|_| done.next().unwrap_or(false));
+            r.retain(|o| !o.timeout);
+            ks.loaded.remove(id);
+            ks.unfinished.insert(id.to_string(), unfinished);
+        }
         ks.refs.insert(id.to_string(), r.clone());
         Ok(r)
     }
@@ -253,7 +289,7 @@ impl Lab {
     /// the fallback rate observed on the last corpus.
     fn differential(&mut self, ks: &mut KernelSession, built: &Built, ids: &[String]) -> (Status, Option<f64>) {
         let mut compared = 0usize;
-        let mut inconclusive = 0usize;
+        let mut left_out = 0usize;
         let mut fell_back = 0usize;
         let mut last_rate = None;
         for id in ids {
@@ -261,7 +297,11 @@ impl Lab {
                 Ok(r) => r,
                 Err(e) => return (Status::Skipped(format!("{e}")), None),
             };
-            let got = match self.run_impl(ks, id, impl_ref(built)) {
+            left_out += ks.unfinished.get(id).copied().unwrap_or(0);
+            if reference.is_empty() {
+                continue;
+            }
+            let got = match self.run_impl(ks, id, impl_ref(built), None) {
                 Ok(g) => g,
                 Err(e) => {
                     let _ = self.adapter.restart();
@@ -272,7 +312,7 @@ impl Lab {
             for (k, (r, g)) in reference.iter().zip(&got).enumerate() {
                 match compare(r, g, &ks.contract.compare) {
                     Verdict::Match => compared += 1,
-                    Verdict::Inconclusive => inconclusive += 1,
+                    Verdict::Inconclusive => left_out += 1,
                     Verdict::Mismatch(why) => {
                         let input = render_case(&ks.contract, &ks.corpora[id][k]);
                         return (Status::Fail(format!("corpus `{id}` case {k}: input ({input}): {why}")), None);
@@ -288,14 +328,14 @@ impl Lab {
             }
         }
         if compared == 0 {
-            return (Status::Skipped(format!("no comparable cases ({inconclusive} reference timeouts)")), last_rate);
+            return (Status::Skipped(format!("no comparable cases (the original finished none of {left_out} in time)")), last_rate);
         }
         let mut msg = format!("{compared} cases identical");
         if fell_back > 0 {
             msg.push_str(&format!(", {fell_back} handled by fallback"));
         }
-        if inconclusive > 0 {
-            msg.push_str(&format!(", {inconclusive} skipped (reference timed out)"));
+        if left_out > 0 {
+            msg.push_str(&format!(", {left_out} left out (the original did not finish them in time)"));
         }
         (Status::Pass(msg), last_rate)
     }
@@ -307,7 +347,8 @@ impl Lab {
             cases.extend(l.iter().cloned());
         }
         if let Some(r) = ks.corpora.get("rand-0") {
-            cases.extend(r.iter().take(self.v().harness_cases).cloned());
+            let want = self.v().harness_cases.max(1);
+            cases.extend(r.iter().step_by(r.len().div_ceil(want).max(1)).cloned());
         }
         if let Some(b) = ks.corpora.get("bench") {
             cases.extend(b.iter().take(8).cloned());
@@ -324,20 +365,23 @@ impl Lab {
             corpora: HashMap::new(),
             loaded: HashMap::new(),
             refs: HashMap::new(),
+            unfinished: HashMap::new(),
             failures: vec![],
             profile_share,
             captured: vec![],
         };
         let v = self.v();
         let c = ks.contract.clone();
-        let edge = Generator::new(&c, v.seed ^ 0xED6E).edge_corpus(v.edge_cases);
+        let edge = quick_first(Generator::new(&c, v.seed ^ 0xED6E).edge_corpus(v.edge_cases));
         self.add_corpus(&mut ks, "edge", edge);
         let lanes = Generator::new(&c, v.seed ^ 0x1A7E).lane_corpus(v.edge_cases);
         if !lanes.is_empty() {
-            self.add_corpus(&mut ks, "lanes", lanes);
+            self.add_corpus(&mut ks, "lanes", quick_first(lanes));
         }
         ks.captured = within_budget(captured.into_iter().filter(|c| case_fits(&c_for_fit, c)), case_elems, CAPTURED_ELEMS);
-        let bench: Vec<Case> = if self.cfg.native.bench.use_captured && ks.captured.len() >= 4 {
+        // A few captured calls may be the small ones: large arrays are not captured.
+        let enough = if c.params.iter().any(|p| p.ty.is_seq()) { 4 } else { 1 };
+        let bench: Vec<Case> = if self.cfg.native.bench.use_captured && ks.captured.len() >= enough {
             ks.captured.clone()
         } else {
             Generator::new(&c, v.seed ^ 0xBE7C).corpus(self.cfg.native.bench.corpus_cases, Mode::Bench { len: self.cfg.native.bench.len })
@@ -371,8 +415,8 @@ impl Lab {
                 }
                 fuzz.push(m);
             }
-            self.add_corpus(ks, &rid, rand);
-            self.add_corpus(ks, &fid, fuzz);
+            self.add_corpus(ks, &rid, quick_first(rand));
+            self.add_corpus(ks, &fid, quick_first(fuzz));
         }
         vec![rid, fid]
     }
@@ -451,7 +495,14 @@ impl Lab {
         }
 
         // Memory harness first: never load a crashing kernel into the adapter.
+        // It runs what the original finished.
         let t = Instant::now();
+        let ids = self.ensure_generation_corpora(ks, generation);
+        for id in ["edge", "lanes", "rand-0", "bench"] {
+            if ks.corpora.contains_key(id) {
+                let _ = self.reference(ks, id); // a failure is the differential gate's to report
+            }
+        }
         let hcases = self.harness_cases(ks);
         let st = harness::guard_check(&ks.contract, &built, &self.tc, &hcases);
         let failed = st.failed();
@@ -466,7 +517,6 @@ impl Lab {
 
         // Differential (randomized + captured real inputs + benchmark inputs).
         let t = Instant::now();
-        let ids = self.ensure_generation_corpora(ks, generation);
         let mut diff_ids = vec![ids[0].clone(), "bench".to_string()];
         if ks.corpora.contains_key("captured") {
             diff_ids.insert(1, "captured".into());
@@ -479,7 +529,11 @@ impl Lab {
         }
         let failed = st.failed();
         ev.gates.push(gate(Gate::Differential, st, t));
-        if failed {
+        if !failed && rate == Some(1.0) {
+            // The last corpus is the benchmark's: the calls that count.
+            ev.failure = Some(HANDS_BACK.into());
+        }
+        if failed || rate == Some(1.0) {
             return self.finish(ev);
         }
 
@@ -554,11 +608,12 @@ impl Lab {
         let t1 = once(self, &reference, 1)?;
         let target_ns = self.cfg.native.bench.sample_ms as f64 * 1e6;
         let inner = ((target_ns / t1.max(1.0)).ceil() as u64).clamp(1, 100_000);
-        once(self, &cand, inner)?; // warm-up
-        once(self, &reference, inner)?;
+        // The warm-up says how long a round takes: slow ones are repeated less.
+        let round = (once(self, &cand, inner)? + once(self, &reference, inner)?) * inner as f64;
+        let rounds = rounds.max(7).min(((BENCH_NS / round.max(1.0)) as usize).max(7));
         let mut rng = Rng::derive(self.v().seed, &built.ext_name);
         let (mut a, mut b) = (vec![], vec![]);
-        for _ in 0..rounds.max(5) {
+        for _ in 0..rounds {
             if rng.chance(0.5) {
                 a.push(once(self, &reference, inner)?);
                 b.push(once(self, &cand, inner)?);
@@ -567,7 +622,11 @@ impl Lab {
                 a.push(once(self, &reference, inner)?);
             }
         }
-        Ok(compare_samples(&a, &b, self.cfg.native.bench.metric, self.cfg.proof.confidence, rng.next_u64()))
+        let (metric, confidence) = (self.cfg.native.bench.metric, self.cfg.proof.confidence);
+        Ok(match metric {
+            Metric::Median => compare_rounds(&a, &b, confidence, rng.next_u64()),
+            _ => compare_samples(&a, &b, metric, confidence, rng.next_u64()),
+        })
     }
 
     // ------------------------------------------------------------ final gates
@@ -580,17 +639,22 @@ impl Lab {
             return Status::Skipped(format!("domain has {size} points, above exhaustive_limit {limit}"));
         }
         let (cases, desc) = exhaustive_corpus(&ks.contract, limit).unwrap();
-        let mut ids = vec![];
+        let mut st = Status::Skipped("empty domain".into());
         for (i, chunk) in cases.chunks(20_000).enumerate() {
-            let id = format!("exhaustive-{i}");
+            let id = format!("{EXHAUSTIVE}{i}");
             self.add_corpus(ks, &id, chunk.to_vec());
-            ids.push(id);
-        }
-        let (st, _) = self.differential(ks, built, &ids);
-        for id in &ids {
-            ks.corpora.remove(id);
-            ks.refs.remove(id);
+            st = self.differential(ks, built, std::slice::from_ref(&id)).0;
+            let missing = ks.unfinished.get(&id).copied().unwrap_or(0);
+            if matches!(st, Status::Pass(_)) && missing > 0 {
+                // Every input, or it is no proof.
+                st = Status::Skipped(format!("the original did not finish {missing} of {desc} in time"));
+            }
+            ks.corpora.remove(&id);
+            ks.refs.remove(&id);
             let _ = self.call("drop_corpus", json!({"id": id}), 30);
+            if !matches!(st, Status::Pass(_)) {
+                break;
+            }
         }
         let outside = if self.adapter.has("domain_guards") {
             "inputs outside it are routed to the original by the boundary guard"
@@ -615,7 +679,7 @@ impl Lab {
         if !ks.corpora.contains_key("heldout") {
             let c = ks.contract.clone();
             let cases = Generator::new(&c, v.seed.rotate_left(29) ^ 0xD1B5_4A32_D192_ED03).corpus(v.final_cases, Mode::Random { max_len: v.max_len * 2 });
-            self.add_corpus(ks, "heldout", cases);
+            self.add_corpus(ks, "heldout", quick_first(cases));
         }
         let t = Instant::now();
         let (st, _) = self.differential(ks, &built, &["heldout".to_string()]);
@@ -929,7 +993,9 @@ impl Lab {
             None => "baseline".into(),
         };
         if report.winner.is_none() {
-            report.reason = Some(if order.is_empty() {
+            report.reason = Some(if evals.iter().all(|e| e.failure.as_deref() == Some(HANDS_BACK)) {
+                format!("the kernel {HANDS_BACK}, so it would gain nothing")
+            } else if order.is_empty() {
                 "no correct candidate was measurably faster than the original".into()
             } else {
                 // The best one is the first.

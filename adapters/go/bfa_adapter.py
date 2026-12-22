@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "common"))
@@ -402,8 +403,9 @@ class GoAdapter(bfa_host.HostAdapter):
             out.append((fid, pkg, fn, gts, res[0]["type"] if res else None, c))
         return data, out
 
-    def _overlay_build(self, out_dir, files, main_dir, binary):
-        """go build -overlay: `files` maps absolute paths (that need not exist) to contents."""
+    def _overlay_build(self, out_dir, files, main_dir, binary, flags=(), sources=()):
+        """go build -overlay: `files` maps absolute paths (that need not exist) to contents. `sources`: the files that
+        make the program, if they are not all of the package's."""
         os.makedirs(out_dir, exist_ok=True)
         replace = {}
         for k, (path, text) in enumerate(sorted(files.items())):
@@ -415,7 +417,8 @@ class GoAdapter(bfa_host.HostAdapter):
         with open(ov, "w") as fh:
             json.dump({"Replace": replace}, fh)
         tmp = binary + f".tmp{os.getpid()}"
-        self._run([go_cmd(), "build", "-overlay", ov, "-o", tmp, "./" + os.path.relpath(main_dir, self.root)])
+        what = ["./" + os.path.relpath(x, self.root) for x in sources or [main_dir]]
+        self._run([go_cmd(), "build", *flags, "-overlay", ov, "-o", tmp, *what])
         os.replace(tmp, binary)
         return binary
 
@@ -573,29 +576,76 @@ class GoAdapter(bfa_host.HostAdapter):
             self.runner = main
 
     # -- profiling the workload
-    def profile(self, run=None, **_):
-        argv = list(run or [])
-        if len(argv) < 2 or os.path.basename(argv[0]) != "go" or argv[1] != "run":
-            raise ValueError("the Go profiler runs workloads of the form `go run <package> [args]`")
-        i = 2
-        flags = []
+    @staticmethod
+    def _flags(argv):
+        """(build flags without -o, the value of -o, what follows them) of a `go run` or `go build` command."""
+        flags, out, i = [], None, 0
         while i < len(argv) and argv[i].startswith("-"):
-            flags.append(argv[i])
-            i += 1
-        if i >= len(argv):
-            raise ValueError("`go run` without a package")
-        target = argv[i]
-        args = argv[i + 1:]
-        if target.endswith(".go"):
-            raise ValueError("profile `go run <package>`, not a list of files")
+            name, eq, value = argv[i].lstrip("-").partition("=")
+            one = eq or name in ("a", "asan", "cover", "linkshared", "modcacherw", "msan", "race", "trimpath", "v", "x")
+            if not one:
+                value = argv[i + 1] if i + 1 < len(argv) else ""
+            if name in ("C", "exec", "n", "work", "json"):
+                raise ValueError(f"the Go profiler does not support the flag -{name}")
+            if name == "o":
+                out = value
+            elif name not in ("v", "x"):
+                flags += [argv[i]] if one else [argv[i], value]
+            i += 1 if one else 2
+        return flags, out, argv[i:]
+
+    def _program(self, run, build, packages):
+        """(build flags, its package or files, its arguments) of the program that the workload runs."""
+        if run[:1] and os.path.basename(run[0]) == "go" and run[1:2] == ["run"]:
+            flags, _, rest = self._flags(run[2:])
+            n = next((i for i, a in enumerate(rest) if not a.endswith(".go")), len(rest)) or 1
+            if not rest:
+                raise ValueError("`go run` without a package")
+            return flags, rest[:n], rest[n:]
+        if run and build[1:2] == ["build"] and os.path.basename(build[0]) == "go":
+            flags, out, rest = self._flags(build[2:])
+            rest = rest or ["."]
+            # Named after the first file, or the import path (without its major version).
+            path = next((p["path"] for p in packages if os.path.normpath(p["dir"]) == os.path.normpath(rest[0])), rest[0])
+            name = [x for x in path.removesuffix(".go").split("/") if not re.fullmatch(r"v\d+", x)][-1]
+            made = out or name
+            if out and (out.endswith("/") or os.path.isdir(os.path.join(self.root, out))):
+                made = os.path.join(out, name)
+            at = [os.path.normpath(os.path.join(self.root, x)) for x in (run[0], made)]
+            if at[0] == at[1]:
+                return flags, rest, run[1:]
+        raise ValueError("the Go profiler runs workloads of the form `go run <package> [args]`, or the program that a "
+                         "`[checks] build` of the form `go build [-o program] <package>` makes")
+
+    @staticmethod
+    def _symbol(sym):
+        """(import path, [what may be the function's name]) for a symbol of the profile: a function, a method
+        (`Type.Name`), or a function literal, which belongs to the function around it."""
+        plain, depth = "", 0            # `F[go.shape.int]` is an instance of F
+        for c in sym:
+            depth += c == "["
+            plain += "" if depth else c
+            depth -= c == "]"
+        dot = plain.find(".", plain.rfind("/") + 1)
+        parts = [re.sub(r"-fm$|[()*]", "", x) for x in plain[dot + 1:].split(".")]
+        while len(parts) > 1 and re.fullmatch(r"(?:func|gowrap|deferwrap)?\d*(?:-\w+)*", parts[-1]):
+            parts.pop()
+        return urllib.parse.unquote(plain[:dot]), [".".join(parts[-2:]), parts[-1]]
+
+    def profile(self, run=None, build=None, **_):
         data, idx = self._index()
-        main_dir = os.path.normpath(os.path.join(self.root, target))
+        flags, what, args = self._program(list(run or []), list(build or []), data.get("packages") or [])
+        sources = [os.path.join(self.root, x) for x in what] if what[0].endswith(".go") else []
+        named = {p["path"]: p["dir"] for p in data.get("packages") or []}
+        main_dir = os.path.dirname(sources[0]) if sources else os.path.join(self.root, named.get(what[0], what[0]))
+        main_dir = os.path.normpath(main_dir)
         mains = [(p, f) for p in data.get("packages") or [] for f in p.get("funcs") or []
                  if p["name"] == "main" and f["name"] == "main" and not f.get("recv")
-                 and os.path.normpath(os.path.join(self.root, p["dir"])) == main_dir]
+                 and os.path.normpath(os.path.join(self.root, p["dir"])) == main_dir
+                 and (not sources or os.path.join(self.root, f["file"]) in map(os.path.normpath, sources))]
         if not mains:
-            raise ValueError(f"no func main in {target}")
-        _, mfn = mains[0]
+            raise ValueError(f"no func main in {' '.join(what)}")
+        main_pkg, mfn = mains[0]
         path = os.path.join(self.root, mfn["file"])
         with open(path, encoding="utf-8") as fh:
             lines = fh.read().split("\n")
@@ -605,12 +655,11 @@ class GoAdapter(bfa_host.HostAdapter):
                    "func main() {\n\tif p := os.Getenv(\"BFA_PPROF\"); p != \"\" {\n"
                    "\t\tif f, err := os.Create(p); err == nil && pprof.StartCPUProfile(f) == nil {\n"
                    "\t\t\tdefer f.Close()\n\t\t\tdefer pprof.StopCPUProfile()\n\t\t}\n\t}\n\tbfaUserMain()\n}\n")
-        files = {path: "\n".join(lines), os.path.join(main_dir, "zz_bfa_profile.go"): wrapper}
+        added = os.path.join(main_dir, "zz_bfa_profile.go")
         d = self._cache("profile")
         exe = os.path.join(d, "workload")
-        if flags:
-            raise ValueError(f"`go run` flags {flags} are not supported by the profiler")
-        self._overlay_build(os.path.join(d, "src"), files, main_dir, exe)
+        self._overlay_build(os.path.join(d, "src"), {path: "\n".join(lines), added: wrapper}, main_dir, exe, flags,
+                            sources and [*sources, added])
         prof = os.path.join(d, "cpu.pprof")
         env = self._env()
         env["BFA_PPROF"] = prof
@@ -620,42 +669,35 @@ class GoAdapter(bfa_host.HostAdapter):
         wall = time.time() - t0
         if p.returncode != 0:
             raise RuntimeError(f"the workload exited with {p.returncode}")
-        top = self._run([go_cmd(), "tool", "pprof", "-top", "-nodecount=1000", "-nodefraction=0",
-                         "-edgefraction=0", "-unit=ms", exe, prof])
-        rows, total = [], 0.0
-        m = re.search(r"of ([0-9.]+)ms total", top)
-        if m:
-            total = float(m.group(1))
-        for line in top.splitlines():
-            parts = line.split()
-            if len(parts) < 6 or not parts[0].endswith("ms"):
-                continue
-            try:
-                flat, cum = float(parts[0][:-2]), float(parts[3][:-2])
-            except ValueError:
-                continue
-            rows.append((" ".join(parts[5:]).replace(" (inline)", ""), flat, cum))
+        # The linker calls the main package `main`, and the others by their import path.
         by_sym = {}
-        for fid, (pkg2, fn) in idx.items():
-            if not fn.get("recv"):
-                by_sym[f"{pkg2['path']}.{fn['name']}"] = (fid, pkg2, fn)
-        total = total or sum(r[1] for r in rows) or 1.0
-        funcs = {}
-        for sym, flat, cum in rows:
-            hit = by_sym.get(sym)
-            if not hit:
+        for fid, (pkg, fn) in [*idx.items(), (self._func_id(main_pkg, mfn), (main_pkg, dict(mfn, name="bfaUserMain")))]:
+            if pkg["name"] != "main" or pkg is main_pkg:
+                name = f"{fn['recv']}.{fn['name']}" if fn.get("recv") else fn["name"]
+                by_sym["main" if pkg is main_pkg else pkg["path"], name] = fid, pkg, fn
+        total, funcs = 0.0, {}
+        traces = self._run([go_cmd(), "tool", "pprof", "-traces", "-unit=ms", exe, prof])
+        for trace in re.split(r"(?m)^-+\+-+$", traces)[1:]:
+            m = re.match(r"\s*([\d.]+)ms\s+(\S.*(?:\n.*)*)", trace)
+            if not m:
                 continue
-            fid, pkg2, fn = hit
-            f = funcs.setdefault(fid, {"function": fid, "file": fn["file"], "name": fn["name"], "line": fn["line"],
-                                       "calls": 0, "self": 0.0, "total": 0.0, "portable": pkg2["name"] != "main",
-                                       "callers": []})
-            f["self"] += flat / 1000
-            f["total"] = max(f["total"], cum / 1000)
-        out = []
-        for f in funcs.values():
-            f["self_frac"] = f["self"] * 1000 / total
-            f["cum_frac"] = min(1.0, f["total"] * 1000 / total)
-            out.append(f)
+            ms = float(m[1])
+            total += ms
+            seen = set()
+            for line in m[2].splitlines():
+                pkg_path, names = self._symbol(line.strip().replace(" (inline)", ""))
+                hit = next((by_sym[pkg_path, n] for n in names if (pkg_path, n) in by_sym), None)
+                if not hit or hit[0] in seen:
+                    continue
+                fid, pkg, fn = hit
+                f = funcs.setdefault(fid, {"function": fid, "file": fn["file"], "name": fid.rsplit(".", 1)[-1], "line": fn["line"],
+                                           "calls": 0, "self": 0.0, "total": 0.0,
+                                           "portable": pkg["name"] != "main" and not fn.get("recv"), "callers": []})
+                # What the runtime and the standard library do for a function is part of it.
+                f["self"] += 0 if seen else ms / 1000
+                f["total"] += ms / 1000
+                seen.add(fid)
+        out = [dict(f, self_frac=f["self"] * 1000 / (total or 1), cum_frac=f["total"] * 1000 / (total or 1)) for f in funcs.values()]
         out.sort(key=lambda f: -f["self"])
         return {"wall_s": wall, "profiled_s": total / 1000, "functions": out}
 

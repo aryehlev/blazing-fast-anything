@@ -438,11 +438,21 @@ class PhpAdapter(bfa_host.HostAdapter):
         script = os.path.realpath(os.path.join(self.root, argv[i]))
         return exe, opts, script, argv[i + 1:]
 
+    def _callable(self, rel, f, script):
+        """Whether the runner, and a port, can call it: no method of an object, and nothing in the script that the
+        workload starts, which would run when it is loaded."""
+        return (os.path.realpath(os.path.join(self.root, rel)) != script
+                and (f.kind == "function" or "T_STATIC" in f.modifiers))
+
     def _instrumented(self, mode, run, edits_for, extra):
         exe, opts, script, args = self._workload(run)
         files = {}
         ids = []
-        for rel in self._files():
+        rels = list(self._files())
+        entry = os.path.relpath(script, os.path.realpath(self.root)).replace(os.sep, "/")
+        if entry not in rels and not entry.startswith("../"):
+            rels.append(entry)
+        for rel in rels:
             try:
                 d = self._decls(rel)
             except (P.Unsupported, bfa_host.RunnerError, RecursionError, ValueError, OSError):
@@ -468,8 +478,13 @@ class PhpAdapter(bfa_host.HostAdapter):
         try:
             out = os.path.join(tmp, "out.json")
             cfg = os.path.join(tmp, "cfg.json")
+            main = script if script in files else None
+            if main:
+                with open(main, "rb") as fh:
+                    if b"debug_backtrace" in fh.read():     # it would see that it is included, and not run
+                        main = None
             with open(cfg, "w") as fh:
-                json.dump(dict(extra, mode=mode, out=out, files=files), fh)
+                json.dump(dict(extra, mode=mode, out=out, files=files, main=main), fh)
             env = dict(os.environ, BFA_PHP_INSTRUMENT=cfg)
             cmd = [exe, "-d", "opcache.enable_cli=0", "-d", "auto_prepend_file=" + os.path.join(HERE,
                                                                                                 "instrument.php")]
@@ -501,18 +516,16 @@ class PhpAdapter(bfa_host.HostAdapter):
             self._by_id(res.get("total"))
         callers = self._by_id(res.get("callers"))
         profiled = sum(selfs.values()) or 1
+        whole = max(profiled, res.get("wall_s", 0.0) * 1e9)     # with what the script does outside of functions
         funcs = []
         for n, (f, rel) in enumerate(ids):
             if n not in calls:
                 continue
-            path = os.path.realpath(os.path.join(self.root, rel))
-            base = os.path.basename(rel)
-            portable = (path != script and not base.endswith(("Test.php", "_test.php"))
-                        and (f.kind == "function" or "T_STATIC" in f.modifiers))
+            portable = self._callable(rel, f, script) and not rel.endswith(("Test.php", "_test.php"))
             s, t = selfs.get(n, 0), totals.get(n, 0)
             funcs.append({"function": f.function, "file": rel, "name": f.name, "line": f.line,
-                          "calls": calls[n], "self": s / 1e9, "total": t / 1e9, "self_frac": s / profiled,
-                          "cum_frac": min(1.0, t / profiled), "portable": portable,
+                          "calls": calls[n], "self": s / 1e9, "total": t / 1e9, "self_frac": s / whole,
+                          "cum_frac": min(1.0, t / whole), "portable": portable,
                           "callers": sorted({ids[c][0].function for c in callers.get(n, [])
                                              if 0 <= c < len(ids)})[:8]})
         funcs.sort(key=lambda x: -x["self"])
@@ -521,7 +534,8 @@ class PhpAdapter(bfa_host.HostAdapter):
     def capture(self, functions, run=None, limit=160, max_elems=1 << 16, seed=0, **_):
         if not self.index:
             self.functions()
-        want = set(functions)
+        script = self._workload(run)[2]
+        want = {fn for fn in functions if fn in self.index and self._callable(self.index[fn], self._find(fn)[1], script)}
         res, ids, _ = self._instrumented(
             "capture", run,
             lambda n, f: (f"\\BfaCap::r({n},\\func_get_args());", None) if f.function in want else None,

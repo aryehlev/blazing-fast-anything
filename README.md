@@ -26,8 +26,14 @@ are the instructions that run. Each kernel records its architecture and the
 instruction-set extensions its instructions use, read from the assembly
 itself, so a CPU without them keeps the original code.
 
+Not every slow function needs a kernel: many search a list where a set would
+do. BFA first tries built-in edits in the program's own language, which take
+such work out of a loop, and verifies them the same way.
+
 Ports work for Python, Ruby, JavaScript, PHP, Lua, R, Go, Java, C#, C, C++
-and Rust (see [Languages](#languages)).
+and Rust (see [Languages](#languages)), edits for these and TypeScript.
+[docs/COMPARISON.md](docs/COMPARISON.md) has the results of both tools on
+fast-anything's own examples.
 
 Like fast-anything, BFA is meant to be driven from **Claude Code**: it ships
 as a plugin with an MCP server and skills (see
@@ -94,6 +100,9 @@ script and the glue are the language's own.
 | C | a generated header holding the assembly, included by the source (no build-file change) | `examples/c-kernels`, 5.2x |
 | C++ | the same header, with `std::vector` and `std::span` parameters | `examples/cpp-kernels`, 5.0x |
 | Rust 1.85+ | `global_asm!` in the crate itself (no build script) | `examples/rust-kernels`, 1.8x |
+
+Python functions need no type hints: BFA takes the types that every call of
+the workload passed, and the glue runs the original for any other.
 
 Figures are the whole program's time, one run each on GitHub's Linux x86-64
 machines. CI ports every example there, on
@@ -232,15 +241,45 @@ writer lock serialises commands that change state; reads never wait.
 |---|---|
 | `port:lowering` | exact, deterministic lowering of the function straight to assembly, with its language's semantics (for Python: checked int64 arithmetic, floor/modulo, CPython float algorithms; anything else returns `BFA_FALLBACK`), then a search over edits of that assembly |
 | `port:search` | the native lab: a beam search over the lowering, your hand-written kernels (`[[kernel]] candidates`: `.s`), assembly-level edits of the best kernel, and kernels a model writes in assembly (it sees the parent's assembly), repaired with the counterexamples of rejected ones |
-| `same:recipe` | built-in, behaviour-preserving rewrites (today: ordered de-duplication through a set, with a list fallback once an unhashable item appears) |
+| `same:recipe` | built-in edits that take repeated work out of a loop (see below) |
 | `same:editor` | the configured model rewrites the function, with verification feedback between rounds |
 | `same:agent` | any external agent command; it edits the workspace and gets the verdict's reasons in the next brief |
 | `manual` | `prepare`, edit, `verify` |
 
-`go --auto` (the default) tries a port where the function is portable, and
-the same-language strategies otherwise. Ports of several functions are
-bundled into one attempt. If the bundle does not verify, BFA retries each
-kernel on its own.
+`go --auto` (the default) goes through them in this order:
+
+1. the built-in edits that fit the hot functions;
+2. ports of the functions that are portable, unless an edit came close to all
+   that the function's share of the time allows;
+3. the model or the agent, for functions that neither helped.
+
+Several functions go into one attempt. If that does not verify, BFA tries each
+on its own.
+
+### Built-in edits
+
+| Recipe | The loop | The edit | Languages |
+|---|---|---|---|
+| `growing-list` | searches a list before it appends to it: `if tag not in out: out.append(tag)` | a set beside the list answers the search | Python, Ruby, JavaScript, TypeScript, PHP, Go, Java, C#, C++, Rust |
+| `fixed-list` | searches a list that it does not change: `allowed.includes(x)` | a set, made once before the loop, answers | JavaScript, TypeScript |
+| `constant-object` | makes the same formatter or pattern every time: `new Intl.NumberFormat("en-US", …)` | it is made once, before the loop | JavaScript, TypeScript |
+
+The recipes look at the structure of a function, not at its names, and offer
+an edit only where they understand every mention of the list from its creation
+to its last search. A list that another name, another function or a later
+callback could reach is left alone. Where a language's sets compare differently
+from its own `==` (NaN, `1` and `"1"`, `1` and `1.0`), the edit keeps such
+values out of the set, or searches as before.
+
+They take four things for granted:
+
+* well-known methods do the well-known thing (`push`, `includes`, `size`);
+* reading a property has no side effects;
+* TypeScript's annotations are true;
+* equal values have equal hashes, which every language with sets asks for.
+
+An edit can go where a port cannot: the script a program starts with, a
+method, a closure, a generic function, an ES module.
 
 ### How the lab searches assembly
 
@@ -457,7 +496,7 @@ It then runs these checks:
 
 1. **Scope.** Only the focus functions, private helpers they add, and
    `bfa_native/` may change. A module-level change, or an import hook without
-   a port, is out of scope.
+   a port, is out of scope. This holds in every language.
 2. **Build.** `[checks] build`, then `bfa_native/build.py` for ports.
 3. **Native.** The generated glue and names are regenerated and must
    match. The kernel must be `kernel.s` for this machine's architecture and
@@ -491,6 +530,9 @@ It then runs these checks:
    mutant survives, BFA probes it with a much larger corpus: a mutant the probe
    catches counts as *uncaught*, and one that nothing distinguishes is
    reported as likely equivalent and replaced.
+
+   Inputs that take the original too long are left out, and the result says
+   how many (`case_timeout_ms` for one input, `corpus_timeout` for each set).
 6. **Workloads.** Exit status, stdout (minus `ignore_lines`), declared
    output files and state commands must match. A file the trial writes that
    the original does not is an error unless declared. Nondeterminism seen in
@@ -499,6 +541,23 @@ It then runs these checks:
    rounds, and peak memory (VmHWM) is sampled. The speedup's 95% bootstrap CI
    must clear the bar `max(control noise, min_gain)`. A result that is too
    close to call is extended from `runs` to `max_runs` once.
+
+   All that a busy machine can do to a run is to slow it down. BFA compares in
+   two ways: each round by itself (a machine that is slow for minutes slows
+   the whole round), and the fastest runs of each checkout (a machine that is
+   slow for moments spares some). It uses the one in which original and
+   control, the same code, differ less. A gain that only the fastest runs have
+   does not count.
+8. **Bugs in the program.** An edited function that BFA cannot call by itself
+   (a method, a closure, a function of the entry script) has no replay: it is
+   judged by what the program prints and writes, and by the tests. To see
+   whether those would tell, BFA plants bugs in that function and runs the
+   original with them. If nothing notices, the attempt is inconclusive.
+
+Step 8 runs your workload with wrong results on purpose, in a throwaway
+checkout. If a wrong result could do harm outside of it (a request to a real
+service, a shared database), give the workload disposable data, or set
+`[proof] planted_bugs = 0`.
 
 The verdict is `bfa_core::conclude`, a pure function. It applies these rules
 in order:
@@ -528,7 +587,8 @@ The verdict also reports the level reached:
 | V5 Proven | equivalent on every input of a finite declared domain (exhaustive enumeration) |
 
 For ports, the level is the lowest across the kernels, and a port below
-`[native] min_level` is inconclusive. Contracts, provenance and the
+`[native] min_level` is inconclusive. An attempt that edits a function without
+a replay has no level, however good its other evidence. Contracts, provenance and the
 assumption audit are described in [docs/CONTRACTS.md](docs/CONTRACTS.md).
 
 ## Configuration
@@ -557,9 +617,11 @@ runs = 7
 max_runs = 21
 min_gain = "3%"
 max_memory_growth = "15%"
-planted_bugs = 3
+planted_bugs = 3                    # per function; 0: none are planted, in the function or in the program
 fuzz = 64                           # generated replay cases per function
 held_out = "20%"
+case_timeout_ms = 2000              # the original's limit for one input
+corpus_timeout = "5s"               # and for one set of inputs
 
 [native]
 enabled = true
@@ -629,6 +691,11 @@ Briefs and prompts never contain the held-out calls.
   a model) and searched by assembly-level edits, gated by CPU features at
   run time, with the assembly glue regenerated and compared at verify time;
 * contract-typed edge and random cases in the replay;
+* built-in edits that go by a function's structure, in nine languages and
+  TypeScript, and a check that the program's output depends on the function
+  they change;
+* timings compared in the way that is steadiest on the machine at hand, so
+  that a busy one hides no gain and shows none;
 * survivor probing, so equivalent mutants do not count against a change;
 * peak memory from VmHWM;
 * V0–V5 levels next to the verdict;
@@ -686,8 +753,19 @@ Briefs and prompts never contain the held-out calls.
   Linux and macOS. CI runs all four on real machines (Linux x86-64, Linux
   AArch64, macOS on Apple Silicon, macOS on Intel). Other systems
   (Windows, the BSDs) are not supported.
-* There is one built-in same-language recipe. Beyond it, use a model, an
-  agent or your own edit.
+* There are three built-in edits in a program's own language, one of them for
+  Python, Ruby, PHP, Go, Java, C#, C++ and Rust, none for C, Lua and R. Beyond
+  them, use a model, an agent or your own edit.
+* JavaScript ports go into CommonJS modules. ES modules and TypeScript are
+  profiled and edited, not ported.
+* A port adds to the start of a program, because it checks its kernels before
+  it uses them: 40 to 60 ms in Java and about 20 ms in C# (six and seven
+  kernels, on a shared VM), a few ms in Python, Ruby, PHP, JavaScript and Lua,
+  nothing measurable in R, and nothing in Go, C, C++ and Rust. The timings
+  that decide about a port include it.
+* In Rust, time spent in `const` and `async` functions and in functions that
+  macros write counts for their callers. Programs built without Cargo are
+  profiled and edited, but their functions are not replayed or ported.
 * On a noisy machine a real but small gain can come out *inconclusive*.
   That is deliberate: raise `runs` or `max_runs`, or quiet the machine.
 
@@ -700,9 +778,9 @@ crates/bfa-cli      the `bfa` binary and end-to-end tests
 adapters/common     shared by every pack: the assembly writer, the lowering, the adapter host, glue helpers, planted bugs
 adapters/python     Python adapter: profiling, capture, replay, planted bugs, recipes, lowering, glue, port runtime
 adapters/<lang>     the other language packs (ruby, javascript, php, lua, r, go, java, csharp, c, cpp, rust; C and C++ share common/cfamily)
-adapters/tests      every pack by itself: a small project ported, edited and ported again
+adapters/tests      every pack by itself: ports, edits and profiles of small projects
 examples/           python-kernels (port), python-dedupe (same-language), c-tune (build flags), <lang>-kernels
-docs/               PLAN.md, ADAPTER_PROTOCOL.md, CONTRACTS.md, LANGUAGES.md
+docs/               PLAN.md, ADAPTER_PROTOCOL.md, CONTRACTS.md, LANGUAGES.md, COMPARISON.md
 .claude-plugin/     Claude Code plugin manifest and marketplace
 skills/             the plugin's skills: profile, optimize, port, verify
 .mcp.json           starts `bfa mcp` for the plugin (and for Claude Code opened in this repo)
@@ -714,10 +792,17 @@ skills/             the plugin's skills: profile, optimize, port, verify
 cargo test --release --workspace                 # unit tests + end-to-end (needs python3 and clang or cc, used as assembler)
 python3 adapters/python/tests/test_lowering.py   # differential tests of the lowering and the glue
 python3 adapters/tests/test_packs.py             # every language pack (or name some: ... test_packs.py lua go)
+python3 adapters/tests/test_profiles.py          # where a small program's time goes, in every language
+python3 adapters/tests/test_recipes.py           # the built-in edits, in every language that has them
 ```
 
 A language whose tools are not installed is skipped; with
 `BFA_REQUIRE_TOOLS=1`, as in CI, its tests fail instead.
+
+`test_recipes.py` runs a program for each language, as it is and with every
+edit made. Its functions are named `ok…` (an edit must be offered) or `no…`
+(none may be), and they print what they return for the values that sets and
+lists compare differently. The output must be the same.
 
 `test_lowering.py` lowers every function in `adapters/python/tests/samples.py`
 to assembly, then compares the kernel (through ctypes) and the glue (through
@@ -736,8 +821,9 @@ CI (`.github/workflows/ci.yml`) runs all of this on Linux x86-64, Linux
 AArch64, macOS on Apple Silicon and macOS on Intel, in three jobs a machine:
 
 * `engine`: the unit tests, Python end to end, `test_lowering.py` with 500
-  cases a function, and `test_packs.py`;
-* `languages`: every other language end to end;
+  cases a function, `test_packs.py`, `test_profiles.py` and `test_recipes.py`;
+* `languages`: every other language end to end, and the three tests of the
+  packs again;
 * `examples`: every language's example is ported on that machine and built;
   the job checks that its kernels run and that the workload's output is
   identical, and times it.
@@ -762,7 +848,9 @@ with its own `BFA_HOME`:
   header). The runtime refuses a kernel whose extensions the CPU lacks or
   that was built for another architecture. `undo` restores the project byte
   for byte;
-* the same-language recipe is verified;
+* the built-in edit of a Python function is verified, as are edits in the
+  entry scripts and methods of other languages; one of a function that the
+  program's output does not depend on is not;
 * a mock agent's first edit (`dict.fromkeys`, which breaks unhashable items)
   is rejected, and its second edit, made after the feedback, is verified;
 * a hand-written x86-64 kernel (AVX instructions, and a loop that reads

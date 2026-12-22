@@ -7,9 +7,12 @@ description: Make a measured hot function faster in its own language with Blazin
 
 1. Find the session with `bfa_history` and `bfa_status`, or run the
    `bfa:profile` steps first. Work on a function from the scan's targets.
-2. Try the built-in rewrites first: `bfa_go` with `same: true` and the
-   `focus`. Each one is verified automatically. If one is verified, skip to
-   step 6.
+2. If the scan names a built-in edit for the function (`recipe`), try it
+   first: `bfa_go` with `same: true` and the `focus`. It is verified
+   automatically. If it is verified, skip to step 6. For a function that
+   cannot be replayed (a method, the entry script), verification runs the
+   workload with bugs planted in it, in a throwaway checkout: make sure that
+   wrong results cannot reach a real service or shared data.
 3. For your own change, call `bfa_prepare` with the session and `focus`, plus
    any other measured functions you must also change. Read the file named
    by `data.brief` (`BRIEF.md`). It has the source, sample real calls, the

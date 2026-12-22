@@ -46,8 +46,6 @@ import bfa_java_front as front  # noqa: E402
 import bfa_java_glue as jglue  # noqa: E402
 
 SKIP_DIRS = {"bfa_native", "target", "build", "out", "bin", "node_modules", "test", "tests", "testing", "_build"}
-JAVA = bfa_mutate.Lang(line_comments=("//",), block_comments=(("/*", "*/"),), strings=('"', "'"), not_ops=("!",),
-                       extra_ops=(">>>=", ">>>", "++", "--", "->", "::", "&=", "|=", "^="))
 HOLDER = "BfaKernels"
 RESULT = "bfa$r"
 DOUBLE_FALLBACK = "0x7ff8bfa0fa11bac5L"
@@ -221,14 +219,16 @@ class JavaAdapter(bfa_host.HostAdapter):
         self.lines = {}
         self.index = {}
         self.methods = {}
+        self.spans = {}         # the outermost class's binary name -> [(first line, last line, its `methods` value)]
         for f in r["files"]:
             with open(os.path.join(self.root, f["file"]), encoding="utf-8", errors="replace") as fh:
                 self.lines[f["file"]] = bfa_host.split_lines(fh.read())
             for c in walk_classes(f["classes"]):
                 for m, fid in method_ids(c):
                     portable = "static" in m["mods"] and c["kind"] == "CLASS" and m.get("body") is not None
-                    self.methods[(c["binary"], m["name"], method_descriptor(m))] = \
-                        (fid, portable, f["file"], m["start_line"])
+                    hit = (fid, portable, f["file"], m["start_line"])
+                    self.methods[(c["binary"], m["name"], method_descriptor(m))] = hit
+                    self.spans.setdefault(c["binary"].split("$")[0], []).append((m["start_line"], m["end_line"], hit))
                     if portable and fid not in self.index:
                         self.index[fid] = (f["file"], c, m)
         return r
@@ -322,21 +322,24 @@ class JavaAdapter(bfa_host.HostAdapter):
         return super().run_cases(function, id, self._impl(function, impl), timeout_ms, start, count,
                                  stop_on_timeout, **kw)
 
-    def function_source(self, function, **_):
+    def function_source(self, function, file=None, line=None, **_):
+        function = self.own_id(function, file)
         try:
             c = self._contract(function)
             a = c["adapter"]
-            return {"source": c["source"], "file": a["file"], "line": a["start_line"], "end_line": a["end_line"]}
+            return {"function": function, "source": c["source"], "file": a["file"], "line": a["start_line"], "end_line": a["end_line"]}
         except ValueError:
+            if function not in self.index:
+                return self.edit_source(function, file, line)
             rel, _c, m = self._find(function)
             lines = self.lines[rel]
-            return {"source": "\n".join(lines[m["start_line"] - 1:m["end_line"]]) + "\n", "file": rel,
+            return {"function": function, "source": "\n".join(lines[m["start_line"] - 1:m["end_line"]]) + "\n", "file": rel,
                     "line": m["start_line"], "end_line": m["end_line"]}
 
     # -- planted bugs: only mutants that compile
     def plant(self, function, count=3, seed=0, **_):
         src = self.function_source(function)
-        cands = bfa_mutate.plant(src["source"], JAVA, count + 12, seed, first_line=src["line"])
+        cands = bfa_mutate.plant(src["source"], bfa_mutate.JAVA, count + 12, seed, first_line=src["line"])
         if not cands:
             return {"mutants": []}
         ok = self.runner.call("compile_check", {"file": src["file"], "start_line": src["line"],
@@ -371,15 +374,22 @@ class JavaAdapter(bfa_host.HostAdapter):
             shutil.rmtree(tmp, ignore_errors=True)
         stats, samples = {}, 0
         for one in per.get("files", []):
-            hits = [(self.methods.get((f["class"], f["method"], f["desc"])), f) for f in one["functions"]]
-            hits = [(h, f) for h, f in hits if h is not None]
-            if not hits:
+            stacks = []
+            for n, *frames in one["stacks"]:
+                hits = []       # innermost first; what the JDK does for a function is part of it
+                for k, line in zip(frames[::2], frames[1::2]):
+                    hit = self._ran(one["methods"][k], line)
+                    if hit and hit not in hits:
+                        hits.append(hit)
+                stacks.append((n, hits))
+            if not any(hits for _, hits in stacks):
                 continue  # a JVM that ran none of the project's code (javac, a build tool)
-            samples += one["samples"]
-            for (fid, portable, file, line), f in hits:
-                s = stats.setdefault(fid, {"self": 0, "total": 0, "file": file, "line": line, "portable": portable})
-                s["self"] += f["self"]
-                s["total"] += f["total"]
+            for n, hits in stacks:
+                samples += n
+                for k, (fid, portable, file, line) in enumerate(hits):
+                    s = stats.setdefault(fid, {"self": 0, "total": 0, "file": file, "line": line, "portable": portable})
+                    s["self"] += 0 if k else n
+                    s["total"] += n
         out = []
         for fid, s in stats.items():
             sf, tf = s["self"] / max(samples, 1), s["total"] / max(samples, 1)
@@ -388,6 +398,15 @@ class JavaAdapter(bfa_host.HostAdapter):
                         "portable": s["portable"]})
         out.sort(key=lambda x: -x["self"])
         return {"functions": out, "wall_s": wall, "samples": samples}
+
+    def _ran(self, m, line):
+        """What `methods` has on a frame. Lambdas, and methods of classes without a name, count for the method that they
+        are written in: the innermost one of the outermost class's file that has the line."""
+        hit = self.methods.get((m["class"], m["method"], m["desc"]))
+        if hit or "$" not in m["class"] + m["method"] or line < 1:
+            return hit
+        around = [x for x in self.spans.get(m["class"].split("$")[0], []) if x[0] <= line <= x[1]]
+        return max(around, key=lambda x: x[0])[2] if around else None
 
     def capture(self, functions, run=None, limit=160, max_elems=1 << 16, seed=0, **_):
         if not run:
