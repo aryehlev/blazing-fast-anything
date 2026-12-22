@@ -31,6 +31,7 @@ import platform
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,11 @@ MACOS = sys.platform == "darwin"
 ARCHS = ("x86_64", "aarch64")
 TARGET = {"arch": {"arm64": "aarch64", "AMD64": "x86_64"}.get(platform.machine(), platform.machine()),
           "os": "macos" if MACOS else "linux"}
+
+
+# What `call_each` passes, by type (three of them for a sequence): the protocol's scalar types.
+FLOAT = {"f": struct.unpack("<Q", struct.pack("<d", 1.5))[0]}
+SAMPLE = {**{t: 2 for t in ("bigint", "i64", "i32", "u64", "u32", "u8")}, "f64": FLOAT, "f32": FLOAT, "bool": True}
 
 
 class Failure(Exception):
@@ -98,12 +104,32 @@ class Adapter:
             f.close()
 
 
+def call_each(a):
+    """Call every function the pack reads once, as written, through its runner: the program that runs a function for
+    the lab, built from the project with the project's own tools and settings."""
+    for f in a.functions():
+        try:
+            c = a.call("inspect", function=f)
+        except Declined:
+            continue
+        case = []
+        for p in c["params"]:
+            of = re.search(r"<(\w+)>", p["type"])
+            one = SAMPLE[of[1] if of else p["type"]]
+            case.append([one, one, one] if of else one)
+        a.call("load_corpus", id=f, contract=c, cases=[case])
+        out = a.call("execute", function=f, impl={"kind": "reference"}, corpus=f)["outcomes"]
+        if len(out) != 1 or out[0]["timeout"] or out[0]["error"]:
+            raise Failure(f"{f}{tuple(case)}, called by the pack's runner: {out}")
+
+
 def port(lang, root, state):
     """Port every function the pack lowers, as crates/bfa-engine/src/port.rs writes it.
     Returns the ported functions, {declined function: why} and, for each architecture, the functions
     whose kernel the pack writes for this machine but not for that one: {arch: {function: why}}."""
     a = Adapter(lang, root, state)
     try:
+        call_each(a)
         files = a.call("port_files")
         native = os.path.join(root, "bfa_native")
         for name, text in files["files"].items():

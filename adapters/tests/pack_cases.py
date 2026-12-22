@@ -1289,7 +1289,13 @@ publish = false
 
 [workspace]
 ''',
-        "src/lib.rs": "pub mod kernels;\n",
+        ".cargo/config.toml": "[build]\nrustflags = [\"--cfg\", \"packs\"]\n",
+        "src/lib.rs": '''\
+pub mod kernels;
+
+#[cfg(not(packs))]
+compile_error!("built without this project's .cargo/config.toml");
+''',
         "src/kernels.rs": '''\
 //! Kernels: @LATIN@.
 

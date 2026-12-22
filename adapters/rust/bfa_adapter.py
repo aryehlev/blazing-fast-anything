@@ -146,6 +146,7 @@ class Crate:
         pkg = cargo_toml.get("package")
         if not isinstance(pkg, dict) or "name" not in pkg:
             raise ValueError("Cargo.toml has no [package]: run BFA in a crate's directory (a workspace member)")
+        self.toml = cargo_toml
         self.package = pkg["name"]
         ed = pkg.get("edition", "2015")
         self.edition = str(ed) if not isinstance(ed, dict) else "2021"
@@ -425,8 +426,13 @@ class RustAdapter(bfa_host.HostAdapter):
         key = hashlib.sha1(f"{crate_root}|{tag}".encode()).hexdigest()[:16]
         hdir = os.path.join(self.state_dir, "rust", key)
         os.makedirs(os.path.join(hdir, "src"), exist_ok=True)
-        files = {"Cargo.toml": harness.harness_manifest(crate.package, crate_root),
+        files = {"Cargo.toml": harness.harness_manifest(crate.package, crate_root, crate.toml),
                  "src/main.rs": harness.harness_source(entries, self.status_paths(crate))}
+        try:
+            with open(os.path.join(crate_root, "Cargo.lock"), encoding="utf-8") as fh:
+                files["Cargo.lock"] = fh.read()     # the crate's versions of its dependencies
+        except OSError:
+            pass
         for name, text in files.items():
             p = os.path.join(hdir, name)
             try:
@@ -438,12 +444,14 @@ class RustAdapter(bfa_host.HostAdapter):
                 with open(p, "w", encoding="utf-8") as fh:
                     fh.write(text)
         env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(hdir, "target"), CARGO_TERM_COLOR="never")
-        r = subprocess.run([cargo(), "build", "--release", "--quiet", "--manifest-path",
-                            os.path.join(hdir, "Cargo.toml")], cwd=hdir, env=env, capture_output=True, text=True,
-                           timeout=1800)
+        # In the crate's folder, whose rust-toolchain.toml and .cargo/config.toml then count as in its own builds.
+        r = subprocess.run([cargo(), "build", "--release", "--quiet", "--message-format=json-render-diagnostics",
+                            "--manifest-path", os.path.join(hdir, "Cargo.toml")], cwd=crate_root, env=env,
+                           capture_output=True, text=True, timeout=1800)
         if r.returncode != 0:
             raise bfa_host.RunnerError("building BFA's runner for the crate failed:\n" + r.stderr[-4000:])
-        return os.path.join(hdir, "target", "release", "bfa-harness")
+        built = [json.loads(line).get("executable") for line in r.stdout.splitlines() if line.startswith("{")]
+        return next(exe for exe in reversed(built) if exe)
 
     # -- kernels
     def load_cases(self, id, cases, **kw):
