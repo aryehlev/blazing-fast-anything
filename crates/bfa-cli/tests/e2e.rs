@@ -91,7 +91,7 @@ fn native_port_is_verified_applied_and_undone() {
     assert!(features.is_empty() || features == ["avx", "avx2"], "{k}");
     assert_eq!(features.contains(&"avx2"), k["provenance"].as_str().unwrap().contains("AVX2"), "{k}");
     assert!(k.get("flags").is_none() && k.get("cflags").is_none(), "nothing is compiled, so there are no flags: {k}");
-    assert_eq!(manifest["version"], 3, "{manifest}");
+    assert_eq!(manifest["version"], bfa_engine::port::VERSION, "{manifest}");
     // A CPU without a required extension keeps the original Python.
     let check = format!(
         "import kernels, bfa_native, json; t = json.loads({:?}); print(json.dumps([bfa_native._missing(t), bfa_native._missing(dict(t, features=t['features'] + ['bfa_no_such_isa'])), bfa_native._missing(dict(t, arch='riscv64'))]))",
@@ -275,7 +275,7 @@ fn a_ported_project_can_be_ported_again() {
     };
     let kernels = |root: &Path| -> Vec<String> {
         let m: J = serde_json::from_str(&std::fs::read_to_string(root.join("bfa_native/kernels.json")).unwrap()).unwrap();
-        assert_eq!(m["version"], 3, "{m}");
+        assert_eq!(m["version"], bfa_engine::port::VERSION, "{m}");
         m["kernels"].as_array().unwrap().iter().map(|k| k["function"].as_str().unwrap().to_string()).collect()
     };
     p.expect(&["scan"], "measured");
@@ -323,7 +323,9 @@ fn a_ported_project_can_be_ported_again() {
 
     // A port of an earlier version of BFA, which did not write down the function's text.
     let manifest = p.dir.join("bfa_native/kernels.json");
-    let old = std::fs::read_to_string(&manifest).unwrap().replace("\"version\": 3", "\"version\": 2");
+    let current = std::fs::read_to_string(&manifest).unwrap();
+    let old = current.replace(&format!("\"version\": {}", bfa_engine::port::VERSION), "\"version\": 2");
+    assert_ne!(old, current);
     std::fs::write(&manifest, old).unwrap();
     std::fs::remove_file(p.dir.join("bfa_native/kernels/bfa_kernels_close_pairs/function.txt")).unwrap();
     p.expect(&["scan", "--quick"], "measured");
