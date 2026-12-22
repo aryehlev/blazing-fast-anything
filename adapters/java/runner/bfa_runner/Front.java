@@ -24,10 +24,13 @@ import javax.tools.ToolProvider;
 import java.io.File;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * The front half of the Java front-end: javac parses and attributes the
@@ -71,6 +74,18 @@ final class Front {
         } else {
             for (String f : files) {
                 File abs = new File(root, f);
+                String src = Files.readString(abs.toPath());
+                if (src.contains("--- bfa:native")) {
+                    String plain = blankHooks(src);
+                    units.add(new SimpleJavaFileObject(abs.toURI(), JavaFileObject.Kind.SOURCE) {
+                        @Override
+                        public CharSequence getCharContent(boolean ignore) {
+                            return plain;
+                        }
+                    });
+                    rel.put(abs.toURI().toString(), f);
+                    continue;
+                }
                 for (JavaFileObject o : fm.getJavaFileObjects(abs)) {
                     units.add(o);
                     rel.put(o.toUri().toString(), f);
@@ -112,6 +127,12 @@ final class Front {
             }
         }
         return Json.map("files", out, "errors", errors);
+    }
+
+    /** The bfa:native blocks of a ported file turned to spaces: the file as it was, the rest in its place. */
+    static String blankHooks(String src) {
+        Matcher m = Pattern.compile("(?ms)^[^\\n]*--- bfa:native.*?--- end bfa:native ---[^\\n]*").matcher(src);
+        return m.replaceAll(r -> Matcher.quoteReplacement(r.group().replaceAll("[^\\r\\n]", " ")));
     }
 
     private long line(long p) {

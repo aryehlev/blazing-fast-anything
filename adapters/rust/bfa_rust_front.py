@@ -1548,6 +1548,7 @@ class Translator:
             v = self.int_lit_value(e.e)
             return None if v is None else -v
         if e.kind == "path" and len(e.path) == 1 and self.lookup(e.path[0]) is None and e.path[0] in self.consts:
+            self.used_consts[e.path[0]] = self.consts[e.path[0]]  # compiled in: the port re-checks it
             v = self.consts[e.path[0]][1]
             return v if isinstance(v, int) and not isinstance(v, bool) else None
         return None

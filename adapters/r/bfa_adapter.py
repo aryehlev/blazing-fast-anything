@@ -369,23 +369,10 @@ class RAdapter(bfa_host.HostAdapter):
 
     def port_hook(self, text, hook=None, contract=None, file=None, **_):
         """The hook for `file`: at the end, before a main guard if there is one."""
-        if "--- bfa:native" in text:
-            return {"text": text}
         file = (file or (contract or {}).get("adapter", {}).get("file") or "").replace(os.sep, "/")
         rel = "../" * file.count("/")
         block = HOOK.replace("{rel}", rel).replace("{file}", file).replace("{base}", file.rsplit("/", 1)[-1])
-        lines = text.splitlines(keepends=True)
-        at = len(lines)
-        for i in range(len(lines) - 1, -1, -1):
-            if MAIN_GUARD.match(lines[i]):
-                at = i
-                break
-        head = "".join(lines[:at])
-        if head and not head.endswith("\n"):
-            head += "\n"
-        # One blank line before the block and nothing else: removing the
-        # block and that line gives back the file exactly.
-        return {"text": head + "\n" + block + "".join(lines[at:])}
+        return {"text": bfa_host.put_hook(text, block, lambda lines: bfa_host.last_match(MAIN_GUARD, lines))}
 
 
 if __name__ == "__main__":

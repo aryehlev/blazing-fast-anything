@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "common"))
@@ -68,8 +69,10 @@ def symbol_for(function_id):
     return "bfa_" + base
 
 
-def native_const(ext):
-    return "BFA_NATIVE" + ext
+def native_const(contract):
+    """The constant that turns a function's block on. It names the function's text too: code PHP cached
+    before a deployment never takes the kernel of the code deployed since."""
+    return f"BFA_NATIVE_{contract['symbol']}_{zlib.crc32(contract['source'].encode()):08x}"
 
 
 def language_facts(params, returns, guards, widened):
@@ -179,8 +182,12 @@ class PhpAdapter(bfa_host.HostAdapter):
         try:
             with open(path, "rb") as fh:
                 data = fh.read()
-            r = self.runner.call("tokens", {"file": rel}, timeout=120)
-            d = P.FileDecls(data.decode("latin-1"), P.make_tokens(r["tokens"], data.decode("latin-1")))
+            src = data.decode("latin-1")
+            plain = bfa_host.blank_hooks(src)
+            r = self.runner.call("tokens", {"file": rel} if plain == src else {"hex": plain.encode("latin-1").hex()},
+                                 timeout=120)
+            d = P.FileDecls(plain, P.make_tokens(r["tokens"], plain))
+            d.raw = data.decode("utf-8", "replace")
             d.rel = rel
             d.sha1 = hashlib.sha1(data).hexdigest()
         except (P.Unsupported, bfa_host.RunnerError, RecursionError, ValueError) as e:
@@ -278,8 +285,8 @@ class PhpAdapter(bfa_host.HostAdapter):
     # -- contracts
     def analyze(self, function):
         d, f = self._find(function)
-        source = "\n".join(d.src.encode("latin-1").decode("utf-8", "replace").split("\n")[f.line - 1:f.end_line])
-        source += "\n"
+        lines = bfa_host.split_lines(d.raw)
+        source = bfa_host.strip_hooks("\n".join(lines[f.line - 1:f.end_line]) + "\n")
         try:
             if f.kind == "method":
                 if "T_STATIC" not in f.modifiers:
@@ -556,6 +563,8 @@ class PhpAdapter(bfa_host.HostAdapter):
         a = contract["adapter"]
         fid = contract["function"]
         file = (file or a.get("file") or "").replace(os.sep, "/")
+        ext = "_" + contract["symbol"]
+        text = bfa_host.drop_hooks(text, lambda block: f"\\{ext}(" in block)  # ported before: a new block
         d, data = self._text_decls(text)
         fs = [f for f in d.funcs if f.function == fid]
         if len(fs) != 1 or fs[0].body_close is None:
@@ -563,20 +572,19 @@ class PhpAdapter(bfa_host.HostAdapter):
         f = fs[0]
         lines = data.decode("latin-1").split("\n")
         body_line = d.t(f.body_open).line          # 1-based; the block goes after it
-        inserts = []
-        if not (body_line < len(lines) and BEGIN in lines[body_line]):
-            first = lines[body_line] if body_line < len(lines) else ""
-            ind = re.match(r"[ \t]*", first).group(0) if first.strip() and first.strip() != "}" else \
-                re.match(r"[ \t]*", lines[body_line - 1]).group(0) + "    "
-            ext = "_" + contract["symbol"]
-            args = ", ".join("$" + p["name"] for p in contract["params"])
-            ret = "return;" if contract["returns"] == "void" else "return $__bfa;"
-            block = [f"{ind}{BEGIN} (delete this block to stop using the native kernel) ---",
-                     f"{ind}if (\\defined('{native_const(ext)}') && null !== ($__bfa = \\{ext}({args}))) {{",
-                     f"{ind}    {ret}",
-                     f"{ind}}}",
-                     f"{ind}{END}"]
-            inserts.append((body_line, block))
+        first = lines[body_line] if body_line < len(lines) else ""
+        ind = re.match(r"[ \t]*", first).group(0) if first.strip() and first.strip() != "}" else \
+            re.match(r"[ \t]*", lines[body_line - 1]).group(0) + "    "
+        args = ", ".join("$" + p["name"] for p in contract["params"])
+        ret = "return;" if contract["returns"] == "void" else "return $__bfa;"
+        block = [f"{ind}{BEGIN} (delete this block to stop using the native kernel; an edited function runs its own "
+                 "code until it is ported again) ---",
+                 f"{ind}if (\\defined('{native_const(contract)}') && null !== ($__bfa = \\{ext}({args}))) {{",
+                 f"{ind}    {ret}",
+                 f"{ind}}}",
+                 f"{ind}{END}"]
+        inserts = [(body_line, block)]
+        function = lines[f.line - 1:body_line] + block + lines[body_line:f.end_line]
         if "--- bfa:native (generated" not in text:
             anchor, why = self._anchor_line(d)
             if anchor is None:
@@ -585,7 +593,9 @@ class PhpAdapter(bfa_host.HostAdapter):
             inserts.append((anchor, [""] + FILE_HOOK.format(rel=rel).rstrip("\n").split("\n")))
         for at, block in sorted(inserts, key=lambda x: -x[0]):
             lines[at:at] = block
-        return {"text": "\n".join(lines).encode("latin-1").decode("utf-8")}
+        function = "\n".join(line.rstrip("\r") for line in function) + "\n"
+        return {"text": "\n".join(lines).encode("latin-1").decode("utf-8"),
+                "function": function.encode("latin-1").decode("utf-8")}
 
 
 if __name__ == "__main__":

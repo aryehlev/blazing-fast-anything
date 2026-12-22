@@ -56,12 +56,7 @@ fn php_port_is_verified_applied_and_undone() {
             && patch.contains("null !== ($__bfa = \\_bfa_close_pairs($xs, $eps))"),
         "{patch}"
     );
-    for f in [
-        "bfa_native/bfa_native.php",
-        "bfa_native/build.php",
-        "bfa_native/kernels/bfa_close_pairs/kernel.s",
-        "bfa_native/kernels/bfa_close_pairs/glue.s",
-    ] {
+    for f in ["bfa_native/bfa_native.php", "bfa_native/build.php", "bfa_native/kernels/bfa_close_pairs/kernel.s", "bfa_native/kernels/bfa_close_pairs/glue.s"] {
         assert!(patch.contains(&format!("+++ b/{f}")), "{f} missing from the patch:\n{patch}");
     }
     for c in ["kernel.c", "glue.c", "#include", "php.h", "zend_API.h"] {
@@ -86,6 +81,10 @@ echo implode(' ', [$a, $b, $c, $st['state'], $after['calls'], $after['fallbacks'
     assert_eq!(p.run("php", &["-r", probe]).trim(), "299 0 3 native 3 1");
     assert_eq!(p.run("env", &["BFA_DISABLE=1", "php", "-r", probe]).trim(), "299 0 3 none - -", "BFA_DISABLE=1 leaves the function alone");
     assert_eq!(p.run("php", &["tests/kernels_test.php"]).trim(), "ok");
+
+    p.an_edited_function_runs_its_own_code(["kernels.php", "function close_pairs(", "$c = 0", "$c = 1000"], &expected, |own| {
+        p.run_as(own, "php", &["workload.php"])
+    });
 
     p.expect(&["undo", "--attempt", &attempt], "undone");
     assert_eq!(tree(&p.dir), before, "undo must restore the project exactly");

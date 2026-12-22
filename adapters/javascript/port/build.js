@@ -41,13 +41,14 @@ function which(cmd) {
 }
 
 function assembler() {
-  if (process.env.CC) return process.env.CC;
+  const env = (process.env.CC || '').split(/\s+/).filter(Boolean); // CC may carry arguments: "ccache gcc"
+  if (env.length) return env;
   const cc = ['clang', 'cc', 'gcc'].find(which);
   if (!cc) {
     console.error('bfa_native: no assembler driver found (clang, cc or gcc; or set CC)');
     process.exit(1);
   }
-  return cc;
+  return [cc];
 }
 
 function run(cmd, cwd) {
@@ -79,15 +80,15 @@ function main(argv) {
     }
     const h = crypto.createHash('sha256');
     for (const name of [k.source, 'glue.s']) h.update(fs.readFileSync(path.join(src, name)));
-    h.update(JSON.stringify([cc, ldextra]));
-    const digest = h.digest('hex');
+    // The sources' digest comes first: bfa_native.js compares it before it loads the library.
+    const digest = `${h.digest('hex')} ${crypto.createHash('sha256').update(JSON.stringify([cc, ldextra])).digest('hex')}`;
     const stamp = `${out}.stamp`;
     if (!force && fs.existsSync(out) && fs.existsSync(stamp) && fs.readFileSync(stamp, 'utf8') === digest) continue;
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bfa-build-'));
     try {
-      run([cc, '-c', path.join(src, k.source), '-o', path.join(tmp, 'kernel.o')], tmp);
-      run([cc, '-c', path.join(src, 'glue.s'), '-o', path.join(tmp, 'glue.o')], tmp);
-      run([cc, '-shared', path.join(tmp, 'kernel.o'), path.join(tmp, 'glue.o'), '-o', `${out}.tmp`, '-lm', ...ldextra], tmp);
+      run([...cc, '-c', path.join(src, k.source), '-o', path.join(tmp, 'kernel.o')], tmp);
+      run([...cc, '-c', path.join(src, 'glue.s'), '-o', path.join(tmp, 'glue.o')], tmp);
+      run([...cc, '-shared', path.join(tmp, 'kernel.o'), path.join(tmp, 'glue.o'), '-o', `${out}.tmp`, '-lm', ...ldextra], tmp);
       fs.renameSync(`${out}.tmp`, out);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -97,7 +98,7 @@ function main(argv) {
   }
   if (quiet) return;
   const extra = skipped.length ? `; skipped for ${here.join('/')}: ${skipped.join(', ')}` : '';
-  console.log(`bfa_native: ${(manifest.kernels || []).length} kernel(s), ${built} assembled with ${cc}${extra}`);
+  console.log(`bfa_native: ${(manifest.kernels || []).length} kernel(s), ${built} assembled with ${cc.join(' ')}${extra}`);
 }
 
 main(process.argv.slice(2));

@@ -91,7 +91,7 @@ fn native_port_is_verified_applied_and_undone() {
     assert!(features.is_empty() || features == ["avx", "avx2"], "{k}");
     assert_eq!(features.contains(&"avx2"), k["provenance"].as_str().unwrap().contains("AVX2"), "{k}");
     assert!(k.get("flags").is_none() && k.get("cflags").is_none(), "nothing is compiled, so there are no flags: {k}");
-    assert_eq!(manifest["version"], 2, "{manifest}");
+    assert_eq!(manifest["version"], 3, "{manifest}");
     // A CPU without a required extension keeps the original Python.
     let check = format!(
         "import kernels, bfa_native, json; t = json.loads({:?}); print(json.dumps([bfa_native._missing(t), bfa_native._missing(dict(t, features=t['features'] + ['bfa_no_such_isa'])), bfa_native._missing(dict(t, arch='riscv64'))]))",
@@ -101,6 +101,10 @@ fn native_port_is_verified_applied_and_undone() {
     assert_eq!(missing[0], json!([]), "this machine runs the kernel it verified: {missing}");
     assert_eq!(missing[1], json!(["bfa_no_such_isa"]), "{missing}");
     assert!(missing[2][0].as_str().unwrap().starts_with("riscv64/"), "{missing}");
+
+    p.an_edited_function_runs_its_own_code(["kernels.py", "def close_pairs(", "n = 0", "n = 1000"], &expected, |own| {
+        p.run_as(own, "python3", &["workload.py"])
+    });
 
     // A second apply would overwrite installed files; it is refused.
     let (ok, again, _) = p.bfa(&["apply", "--attempt", &attempt]);
@@ -251,6 +255,81 @@ fn out_of_bounds_kernel_is_rejected_and_cannot_be_applied() {
 
     let (ok, v, _) = p.bfa(&["apply"]);
     assert!(!ok, "a rejected attempt must not be applied: {v}");
+}
+
+/// The paths a patch touches.
+fn touched(patch: &str) -> Vec<&str> {
+    patch.lines().filter_map(|l| l.strip_prefix("diff --git a/")?.split(" b/").next()).collect()
+}
+
+#[test]
+fn a_ported_project_can_be_ported_again() {
+    if !prerequisites() {
+        return;
+    }
+    let _serial = timing();
+    let p = Project::new("python-kernels", "again");
+    let prepare = |f: &str| {
+        let prep = p.expect(&["prepare", "--port", "--focus", f], "needs-edit");
+        (PathBuf::from(prep["data"]["workspace"].as_str().unwrap()), text(&p.expect(&["diff"], "ready")))
+    };
+    let kernels = |root: &Path| -> Vec<String> {
+        let m: J = serde_json::from_str(&std::fs::read_to_string(root.join("bfa_native/kernels.json")).unwrap()).unwrap();
+        assert_eq!(m["version"], 3, "{m}");
+        m["kernels"].as_array().unwrap().iter().map(|k| k["function"].as_str().unwrap().to_string()).collect()
+    };
+    p.expect(&["scan"], "measured");
+    prepare("kernels.close_pairs");
+    let v = p.expect(&["verify"], "verified");
+    p.expect(&["apply", "--attempt", v["attempt"].as_str().unwrap()], "applied");
+
+    // As it is, there is nothing to change.
+    p.expect(&["scan", "--quick"], "measured");
+    let (_, patch) = prepare("kernels.close_pairs");
+    assert_eq!(touched(&patch), Vec::<&str>::new(), "{patch}");
+
+    // A second function: the first keeps its kernel, and nothing of it changes.
+    let (ws, patch) = prepare("kernels.dot");
+    let files = touched(&patch);
+    assert!(files.contains(&"bfa_native/kernels.json") && files.iter().all(|f| !f.contains("close_pairs") && *f != "kernels.py"), "{files:?}");
+    assert_eq!(kernels(&ws), ["kernels.close_pairs", "kernels.dot"]);
+
+    // The kernel of a function that is not in focus is verified all the same once it is edited:
+    // this one says there are no pairs, whatever it is given.
+    let kernel = ws.join("bfa_native/kernels/bfa_kernels_close_pairs/kernel.s");
+    let s = std::fs::read_to_string(&kernel).unwrap();
+    let label = if std::env::consts::OS == "macos" { "\n_bfa_kernels_close_pairs:\n" } else { "\nbfa_kernels_close_pairs:\n" };
+    let none = match std::env::consts::ARCH {
+        "x86_64" => "\tmovq\t$0, (%rdx)\n\txorl\t%eax, %eax\n\tret\n",
+        _ => "\tstr\txzr, [x2]\n\tmov\tw0, #0\n\tret\n",
+    };
+    assert_eq!(s.matches(label).count(), 1, "{s}");
+    std::fs::write(&kernel, s.replace(label, &format!("{label}{none}"))).unwrap();
+    let (_, v, err) = p.bfa(&["verify"]);
+    assert_eq!(v["outcome"], "rejected", "{}\n{err}", text(&v));
+    assert!(v["summary"].as_str().unwrap().contains("kernels.close_pairs"), "{}", v["summary"]);
+
+    // The first function is edited (it computes the same): its kernel is out of use, but still there.
+    p.edit("kernels.py", "def close_pairs(", "n = 0", "n = 0 * 1");
+    p.expect(&["scan", "--quick"], "measured");
+    let (ws, _) = prepare("kernels.dot");
+    assert_eq!(kernels(&ws), ["kernels.close_pairs", "kernels.dot"]);
+    let (_, v, err) = p.bfa(&["verify"]);
+    let t = text(&p.expect(&["context", "--attempt", v["attempt"].as_str().unwrap()], "ready"));
+    // The second is a small part of the workload: every check passes, whatever the timing says.
+    assert!(!t.lines().any(|l| l.trim_start().starts_with("FAIL")) && t.contains("native kernels.dot: V3"), "{t}\n{err}");
+    assert!(t.contains("the function changed after its kernel was verified"), "{t}");
+    p.edit("kernels.py", "def close_pairs(", "n = 0 * 1", "n = 0");
+
+    // A port of an earlier version of BFA, which did not write down the function's text.
+    let manifest = p.dir.join("bfa_native/kernels.json");
+    let old = std::fs::read_to_string(&manifest).unwrap().replace("\"version\": 3", "\"version\": 2");
+    std::fs::write(&manifest, old).unwrap();
+    std::fs::remove_file(p.dir.join("bfa_native/kernels/bfa_kernels_close_pairs/function.txt")).unwrap();
+    p.expect(&["scan", "--quick"], "measured");
+    let (ws, _) = prepare("kernels.dot");
+    assert_eq!(kernels(&ws), ["kernels.close_pairs", "kernels.dot"]);
+    assert!(ws.join("bfa_native/kernels/bfa_kernels_close_pairs/function.txt").exists());
 }
 
 #[test]

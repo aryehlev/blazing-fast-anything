@@ -49,10 +49,6 @@ fn java_port_is_verified_applied_and_undone() {
     assert!(t.contains("demo.Kernels.closePairs") && t.contains("port (exact lowering)"), "{t}");
 
     let (ok, go, err) = p.bfa(&["go", "--port", "--focus", "demo.Kernels.closePairs"]);
-    if compiler_already_as_fast(&go) {
-        assert_eq!(sources(&p.dir), before, "a run that found nothing faster changed the project");
-        return;
-    }
     assert!(ok && go["outcome"] == "verified", "go --port: {}\n{}\n{err}", go["outcome"], text(&go));
     let attempt = go["attempt"].as_str().unwrap().to_string();
     assert!(go["summary"].as_str().unwrap().contains("verified at V4"), "{}", go["summary"]);
@@ -127,6 +123,10 @@ fn java_port_is_verified_applied_and_undone() {
     let tests = "mkdir -p target/test && javac -nowarn -encoding UTF-8 -d target/test $(find src test bfa_native -name '*.java') \
                  && exec java -cp target/test demo.KernelsTest";
     assert_eq!(p.run("sh", &["-c", tests]).trim(), "ok");
+
+    p.an_edited_function_runs_its_own_code(["src/demo/Kernels.java", "int closePairs(", "n = 0", "n = 1000"], &expected, |own| {
+        p.run_as(own, "sh", &["run.sh", "demo.Workload"])
+    });
 
     p.expect(&["undo", "--attempt", &attempt], "undone");
     assert_eq!(sources(&p.dir), before, "undo must restore the project exactly");

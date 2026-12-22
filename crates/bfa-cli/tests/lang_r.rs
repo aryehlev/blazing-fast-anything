@@ -87,6 +87,10 @@ cat("\n")"#;
     assert_eq!(off.trim(), "299\t44850\terror\tnone\t-\t-\tFALSE", "BFA_DISABLE=1 leaves the function alone");
     assert_eq!(p.run("Rscript", &["test/test_kernels.R"]).trim(), "ok");
 
+    p.an_edited_function_runs_its_own_code(["kernels.R", "close_pairs <- function", "count <- 0L", "count <- 1000L"], &expected, |own| {
+        p.run_as(own, "Rscript", &["workload.R"])
+    });
+
     p.expect(&["undo", "--attempt", &attempt], "undone");
     assert_eq!(tree(&p.dir), before, "undo must restore the project exactly");
 }

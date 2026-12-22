@@ -56,25 +56,29 @@ for d in "$here"/kernels/*/; do
   fi
   out="$here/_build/_$sym.$ext"
   stamp="$here/_build/_$sym.stamp"
-  sum=$(cat "$d/kernel.s" "$d/glue.s" | cksum)
-  if [ "$force" = 0 ] && [ -f "$out" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$sum" ]; then
-    ready=$((ready + 1))
-    continue
-  fi
-  tmp="$here/_build/tmp.$$"
-  rm -rf "$tmp"
-  mkdir -p "$tmp"
-  "$cc" -c "$d/kernel.s" -o "$tmp/kernel.o"
-  "$cc" -c "$d/glue.s" -o "$tmp/glue.o"
-  if [ "$os" = macos ]; then
-    "$cc" -shared "$tmp/kernel.o" "$tmp/glue.o" -o "$tmp/lib.$ext" -lm
+  if [ "$force" = 0 ] && [ -f "$out" ] && [ -f "$stamp" ] && cat "$d/kernel.s" "$d/glue.s" | cmp -s - "$stamp"; then
+    :
   else
-    "$cc" -shared "$tmp/kernel.o" "$tmp/glue.o" -o "$tmp/lib.$ext" -lm -Wl,-Bsymbolic
+    tmp="$here/_build/tmp.$$"
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+    # $cc unquoted: CC may carry arguments ("ccache gcc")
+    $cc -c "$d/kernel.s" -o "$tmp/kernel.o"
+    $cc -c "$d/glue.s" -o "$tmp/glue.o"
+    if [ "$os" = macos ]; then
+      $cc -shared "$tmp/kernel.o" "$tmp/glue.o" -o "$tmp/lib.$ext" -lm
+    else
+      $cc -shared "$tmp/kernel.o" "$tmp/glue.o" -o "$tmp/lib.$ext" -lm -Wl,-Bsymbolic
+    fi
+    rm -f "$stamp"
+    mv -f "$tmp/lib.$ext" "$out"
+    # What it was built from: BfaNative.cs loads it only while the assembly is still this.
+    cat "$d/kernel.s" "$d/glue.s" > "$stamp"
+    rm -rf "$tmp"
+    say "built $out"
   fi
-  mv -f "$tmp/lib.$ext" "$out"
-  printf '%s\n' "$sum" > "$stamp"
-  rm -rf "$tmp"
-  say "built $out"
+  # The code its method must have for the kernel to run.
+  cp "$d/code.txt" "$here/_build/_$sym.code"
   ready=$((ready + 1))
 done
 say "bfa_native: $ready kernel(s) ready, $skipped for other machines"

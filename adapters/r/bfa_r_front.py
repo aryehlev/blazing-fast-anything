@@ -64,6 +64,8 @@ import math
 import re
 import struct
 
+import bfa_host
+
 INT, DBL, LGL, RAW = "int", "float", "bool", "raw"
 RNAME = {INT: "integer", DBL: "double", LGL: "logical", RAW: "raw"}
 PY_RESERVED = set(keyword.kwlist) | {"len", "range", "abs", "min", "max", "int", "float", "bool", "sum", "math",
@@ -162,7 +164,7 @@ class FileInfo:
 
     def __init__(self, rel, parsed, text):
         self.rel = rel
-        self.lines = text.splitlines()
+        self.lines = bfa_host.split_lines(text)
         self.defs = []
         self.consts = {}
         counts = {}

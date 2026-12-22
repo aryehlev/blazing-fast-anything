@@ -112,6 +112,10 @@ fn go_port_is_verified_applied_and_undone() {
     assert_eq!(native, "299 0 native 2 1");
     assert_eq!(disabled, "299 0 disabled (BFA_DISABLE=1) <nil> <nil>");
 
+    p.an_edited_function_runs_its_own_code(["kernels/kernels.go", "func ClosePairs(", "n := 0", "n := 1000"], &expected, |own| {
+        p.run_as(own, "go", &["run", "."])
+    });
+
     p.expect(&["undo", "--attempt", &attempt], "undone");
     assert_eq!(tree(&p.dir), before, "undo must restore the project exactly");
 }

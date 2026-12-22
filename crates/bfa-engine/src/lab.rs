@@ -137,7 +137,9 @@ impl Lab {
         };
         let pin = cfg.native.bench.cpu.unwrap_or(tc.cpu_count.saturating_sub(1));
         let cmd = adapter_command(&cfg.project.language, &cfg.project.python, &state)?;
-        let adapter = Adapter::start(cmd, &root, json!({"root": root.display().to_string(), "state_dir": state.display().to_string(), "pin_cpu": pin}))?;
+        // Every candidate is held against the function's own code, in a ported project too.
+        let init = json!({"root": root.display().to_string(), "state_dir": state.display().to_string(), "pin_cpu": pin});
+        let adapter = Adapter::start(cmd, &root, init, false)?;
         let ai = ai::provider(&cfg.ai, &state.join("ai"))?;
         Ok(Lab { cfg, root, state, tc, adapter, ai, verbose: true, logger: None })
     }
@@ -930,7 +932,8 @@ impl Lab {
             report.reason = Some(if order.is_empty() {
                 "no correct candidate was measurably faster than the original".into()
             } else {
-                format!("no finalist reached {min_level:?} with a significant speedup")
+                // The best one is the first.
+                format!("no finalist reached {min_level:?} with a significant speedup: {}", why_not(&evals[order[0]], min_level))
             });
         }
         report.evaluations = evals;
@@ -953,7 +956,13 @@ impl Lab {
 
     /// The adapter's boundary glue for a kernel: assembly for this target.
     pub fn glue(&mut self, contract: &Contract, ext: &str) -> Result<Glue> {
-        let target = self.target();
+        let (arch, os) = (self.tc.arch.clone(), self.tc.os.clone());
+        self.glue_for(contract, ext, &arch, &os)
+    }
+
+    /// The boundary glue for any kind of machine (it is only text until it is built).
+    pub fn glue_for(&mut self, contract: &Contract, ext: &str, arch: &str, os: &str) -> Result<Glue> {
+        let target = json!({"arch": arch, "os": os});
         let r = self.call_ok("glue", json!({"contract": contract, "ext_name": ext, "target": target}), 60)?;
         if r["language"].as_str().is_some_and(|l| l != "asm") {
             bail!("the adapter's glue is {} instead of assembly", r["language"]);
@@ -974,6 +983,7 @@ impl Lab {
                 t.native = true;
                 t.signature = Some(c.summary());
                 t.lowerable = c.adapter.get("lowerable").and_then(J::as_bool).unwrap_or(false);
+                t.ported = crate::port::is_ported(&self.root, &c, &self.tc.arch, &self.tc.os);
                 t.native_reason = c.adapter.get("lower_error").and_then(J::as_str).map(str::to_string);
             }
             Err(e) => {
@@ -982,6 +992,20 @@ impl Lab {
             }
         }
     }
+}
+
+/// What kept a finalist from winning.
+fn why_not(ev: &Evaluation, min_level: Level) -> String {
+    let speed = ev.speedup.as_ref().map(|s| s.describe()).unwrap_or_else(|| "not measured".into());
+    if let Some(f) = &ev.failure {
+        return f.clone();
+    }
+    if ev.level.is_some_and(|l| l >= min_level) {
+        return format!("its speedup is not clear, {speed}");
+    }
+    let skipped = ev.gates.iter().find(|g| g.gate != Gate::Lanes && matches!(g.status, Status::Skipped(_)));
+    let why = skipped.map(|g| format!(", {} skipped ({})", g.gate.title(), g.status.detail())).unwrap_or_default();
+    format!("{speed} at {}{why}", ev.level.map(|l| l.to_string()).unwrap_or_else(|| "no level".into()))
 }
 
 /// Adapter facts + developer configuration from `[[kernel]]`.

@@ -44,15 +44,16 @@ function bfa_which(string $cmd): bool
     return false;
 }
 
-function bfa_assembler(): string
+function bfa_assembler(): array
 {
-    $cc = getenv('CC');
-    if (is_string($cc) && $cc !== '') {
+    // CC may carry arguments: "ccache gcc"
+    $cc = preg_split('/\s+/', (string)getenv('CC'), -1, PREG_SPLIT_NO_EMPTY);
+    if ($cc) {
         return $cc;
     }
     foreach (['clang', 'cc', 'gcc'] as $c) {
         if (bfa_which($c)) {
-            return $c;
+            return [$c];
         }
     }
     bfa_fail('no assembler driver found (clang, cc or gcc; or set CC)');
@@ -111,8 +112,13 @@ function bfa_main(array $argv): void
         $out = "$build/{$k['ext']}.so";
         $t = $k['target'] ?? [];
         $contract = json_decode((string)file_get_contents("$src/contract.json"), true);
+        // the function as it was verified, with its hook block; the block names the CRC-32 of the function
+        $text = rtrim((string)file_get_contents("$src/function.txt"), "\n");
+        if (!preg_match('/BFA_NATIVE' . $k['ext'] . '_([0-9a-f]{8})\b/', $text, $id)) {
+            bfa_fail("$src/function.txt is not a ported function");
+        }
         $kernels[] = ['function' => $k['function'], 'file' => $k['file'], 'ext' => $k['ext'], 'target' => $t,
-                      'php' => $contract['adapter']['php'] ?? []];
+                      'php' => $contract['adapter']['php'], 'text' => $text, 'id' => hexdec($id[1])];
         if ([$t['arch'] ?? null, $t['os'] ?? null] !== $machine) {
             $skipped[] = "{$k['function']} ({$t['arch']}/{$t['os']})";
             continue;
@@ -131,10 +137,9 @@ function bfa_main(array $argv): void
         $tmp = sys_get_temp_dir() . '/bfa-php-' . bin2hex(random_bytes(6));
         mkdir($tmp, 0700);
         try {
-            bfa_run([$cc, '-c', "$src/{$k['source']}", '-o', "$tmp/kernel.o"], $tmp);
-            bfa_run([$cc, '-c', "$src/glue.s", '-o', "$tmp/glue.o"], $tmp);
-            bfa_run(array_merge([$cc, '-shared', "$tmp/kernel.o", "$tmp/glue.o", '-o', "$out.tmp", '-lm'], $ldextra),
-                    $tmp);
+            bfa_run([...$cc, '-c', "$src/{$k['source']}", '-o', "$tmp/kernel.o"], $tmp);
+            bfa_run([...$cc, '-c', "$src/glue.s", '-o', "$tmp/glue.o"], $tmp);
+            bfa_run([...$cc, '-shared', "$tmp/kernel.o", "$tmp/glue.o", '-o', "$out.tmp", '-lm', ...$ldextra], $tmp);
             rename("$out.tmp", $out);
         } finally {
             bfa_rmtree($tmp);
@@ -154,7 +159,7 @@ function bfa_main(array $argv): void
     }
     $extra = $skipped ? '; skipped for ' . implode('/', $machine) . ': ' . implode(', ', $skipped) : '';
     $fresh = $current ? ", $current already built" : '';
-    echo 'bfa_native: ' . count($manifest['kernels']) . " kernel(s), $built assembled with $cc$fresh$extra\n";
+    echo 'bfa_native: ' . count($manifest['kernels']) . " kernel(s), $built assembled with " . implode(' ', $cc) . "$fresh$extra\n";
 }
 
 bfa_main($argv);

@@ -79,6 +79,9 @@ pub struct Target {
     pub native_reason: Option<String>,
     pub lowerable: bool,
     pub signature: Option<String>,
+    /// The project has a kernel for the function as it is now.
+    #[serde(default)]
+    pub ported: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

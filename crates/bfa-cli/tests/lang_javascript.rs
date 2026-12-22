@@ -88,6 +88,10 @@ console.log(Object.keys(st).length, K.closePairs.toString().startsWith('function
     assert_eq!(p.run("node", &["-e", disabled]).trim(), "0 true", "BFA_DISABLE=1 keeps the original");
     assert_eq!(p.run("node", &["test/kernels.test.js"]).trim(), "ok");
 
+    p.an_edited_function_runs_its_own_code(["kernels.js", "function closePairs(", "n = 0", "n = 1000"], &expected, |own| {
+        p.run_as(own, "node", &["workload.js"])
+    });
+
     p.expect(&["undo", "--attempt", &attempt], "undone");
     assert_eq!(tree(&p.dir), before, "undo must restore the project exactly");
 }

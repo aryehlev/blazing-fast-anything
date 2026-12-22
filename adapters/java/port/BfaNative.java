@@ -3,6 +3,7 @@ package bfa_native;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -35,6 +36,11 @@ import java.util.Set;
  * has every instruction-set extension its assembly may use. Otherwise, or if a
  * kernel is not built, its build is older than kernels.json, or it fails to
  * load, the method stays Java. Nothing here throws.
+ *
+ * A kernel stands for one text of its method. Before the first call, the method's
+ * bytecode (read from its class file; constants are part of it) is compared with
+ * what javac made of the verified text: an edited method runs its own code until
+ * it is ported again, and so does one that another compiler built.
  *
  * This class must be compiled with the project (bfa_native/ as a source root, or
  * this file copied into the source tree); without it every method stays Java.
@@ -79,10 +85,10 @@ public final class BfaNative {
 
     /**
      * The absolute path of the library with `function`'s kernel, or null when the
-     * Java code must run. The caller (the class's BfaKernels) loads it with
+     * Java code must run. The caller (`holder`, the class's BfaKernels) loads it with
      * System.load, so the JVM binds its native methods, then calls linked().
      */
-    public static synchronized String library(String function) {
+    public static synchronized String library(String function, Class<?> holder, String key) {
         try {
             if ("1".equals(System.getenv("BFA_DISABLE"))) {
                 STATE.put(function, "disabled");
@@ -114,6 +120,16 @@ public final class BfaNative {
             Path path = Paths.get(p.getProperty("dir"), "_build", lib);
             if (!Files.isRegularFile(path)) {
                 STATE.put(function, "not built (" + lib + " is missing)");
+                return null;
+            }
+            Class<?> top = holder;
+            while (top.getDeclaringClass() != null) {
+                top = top.getDeclaringClass();
+            }
+            List<String> codes = new ArrayList<>();
+            codes(top, holder.getName().replace('.', '/') + "." + key + ".Z", codes);
+            if (codes.isEmpty() || !Arrays.asList(p.getProperty(k + "code", "").split(" ")).containsAll(codes)) {
+                STATE.put(function, "edited since its kernel was verified (or not compiled by javac): runs as Java");
                 return null;
             }
             STATE.put(function, "load failed");
@@ -184,6 +200,192 @@ public final class BfaNative {
             }
         }
         return sb.append('"').toString();
+    }
+
+    // ------------------------------------------------------------- bytecode
+    /** The fingerprints of the methods in c and the classes inside it that call the kernel of `gate`: the ported one,
+     *  and any copy of it. */
+    private static void codes(Class<?> c, String gate, List<String> out) throws Exception {
+        String name = c.getName();
+        try (InputStream in = c.getResourceAsStream(name.substring(name.lastIndexOf('.') + 1) + ".class")) {
+            if (in == null) {
+                throw new IllegalStateException("no class file for " + name + " to compare its code with");
+            }
+            out.addAll(fingerprints(in.readAllBytes(), null, gate));
+        }
+        for (Class<?> inner : c.getDeclaredClasses()) {
+            codes(inner, gate, out);
+        }
+    }
+
+    /**
+     * A hash of the bytecode of `method` (name and descriptor, as `f([DD)I`) or, for null, of each method that reads
+     * the field `gate`. Constants and jump targets count by value: where the class keeps its constants does not
+     * matter. A leading `if (gate) { ... }` block, the call to the kernel, is not part of it.
+     */
+    static List<String> fingerprints(byte[] classFile, String method, String gate) throws Exception {
+        ByteBuffer b = ByteBuffer.wrap(classFile);
+        int[] pool = new int[u2(b, 8)];
+        int p = 10;
+        for (int i = 1; i < pool.length; i++) {
+            pool[i] = p;
+            int tag = b.get(p);
+            p += tag == 1 ? 3 + u2(b, p + 1) : tag == 5 || tag == 6 ? 9 : tag == 15 ? 4
+                    : tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20 ? 3 : 5;
+            if (tag == 5 || tag == 6) {
+                i++;    // a long or a double takes two places
+            }
+        }
+        int field = 0;  // the constant that names the gate
+        for (int i = 1; i < pool.length && field == 0; i++) {
+            field = pool[i] > 0 && b.get(pool[i]) == 9 && constant(b, pool, i).equals(gate) ? i : 0;
+        }
+        List<String> out = new ArrayList<>();
+        if (method == null && field == 0) {
+            return out;
+        }
+        p += 6;         // flags, class, superclass
+        p += 2 + 2 * u2(b, p);
+        for (int kind = 0; kind < 2; kind++) {      // fields, methods
+            int members = u2(b, p);
+            p += 2;
+            for (; members > 0; members--) {
+                boolean named = kind == 1 && (method == null
+                        || method.equals(constant(b, pool, u2(b, p + 2)) + constant(b, pool, u2(b, p + 4))));
+                int attributes = u2(b, p + 6);
+                p += 8;
+                for (; attributes > 0; attributes--) {
+                    if (named && constant(b, pool, u2(b, p)).equals("Code")
+                            && (method != null || reads(b, p + 14, b.getInt(p + 10), field))) {
+                        byte[] text = code(b, pool, p + 10, field).getBytes(StandardCharsets.UTF_8);
+                        out.add(hex(Arrays.copyOf(MessageDigest.getInstance("SHA-256").digest(text), 16)));
+                    }
+                    p += 6 + b.getInt(p + 2);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Whether the code at start has a getstatic of the field. */
+    private static boolean reads(ByteBuffer b, int start, int length, int field) {
+        for (int at = start; at < start + length; at += size(b, at, start)) {
+            if (b.get(at) == (byte) 0xB2 && u2(b, at + 1) == field) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String code(ByteBuffer b, int[] pool, int p, int field) {
+        int start = p + 4, end = start + b.getInt(p), body = start;
+        if (field != 0 && b.get(start) == (byte) 0xB2 && u2(b, start + 1) == field && b.get(start + 3) == (byte) 0x99) {
+            body = start + 3 + b.getShort(start + 4);       // getstatic gate; ifeq body
+        }
+        int[] number = new int[end - start + 1];    // of the instruction at each address, from 1 on
+        int n = 0;
+        for (int at = body; at < end; at += size(b, at, start)) {
+            number[at - start] = ++n;
+        }
+        number[end - start] = n + 1;
+        StringBuilder s = new StringBuilder();
+        for (int at = body; at < end; at += size(b, at, start)) {
+            int op = b.get(at) & 0xFF, next = at + size(b, at, start);
+            if (op == 0x12) {                                                   // ldc
+                s.append("ldc ").append(constant(b, pool, b.get(at + 1) & 0xFF));
+            } else if (op == 0x13 || op == 0x14) {                              // ldc_w, ldc2_w
+                s.append("ldc ").append(constant(b, pool, u2(b, at + 1)));
+            } else if (op >= 0xB2 && op <= 0xC5 && op != 0xC4 && next - at > 2) {   // fields, methods, classes
+                s.append(op).append(' ').append(constant(b, pool, u2(b, at + 1)));
+                for (int i = at + 3; i < next; i++) {
+                    s.append(' ').append(b.get(i));
+                }
+            } else if (op >= 0x99 && op <= 0xA8 || op == 0xC6 || op == 0xC7) {  // jumps
+                s.append(op).append(" to ").append(number[at - start + b.getShort(at + 1)]);
+            } else if (op == 0xC8 || op == 0xC9) {                              // goto_w, jsr_w
+                s.append(op - 33).append(" to ").append(number[at - start + b.getInt(at + 1)]);
+            } else if (op == 0xAA || op == 0xAB) {                              // tableswitch, lookupswitch
+                int q = operands(at, start);
+                s.append(op).append(" to ").append(number[at - start + b.getInt(q)]);
+                for (int i = q + 4; i < next; i += 4) {
+                    boolean jump = op == 0xAA ? i >= q + 12 : i >= q + 8 && (i - q) % 8 == 4;
+                    s.append(' ').append(jump ? number[at - start + b.getInt(i)] : b.getInt(i));
+                }
+            } else {
+                for (int i = at; i < next; i++) {
+                    s.append(b.get(i) & 0xFF).append(' ');
+                }
+            }
+            s.append('\n');
+        }
+        for (int i = 0, at = end + 2; i < u2(b, end); i++, at += 8) {           // the exception table
+            s.append("catch ").append(number[u2(b, at)]).append(' ').append(number[u2(b, at + 2)]).append(' ')
+                    .append(number[u2(b, at + 4)]).append(' ')
+                    .append(u2(b, at + 6) == 0 ? "any" : constant(b, pool, u2(b, at + 6))).append('\n');
+        }
+        return s.toString();
+    }
+
+    private static int u2(ByteBuffer b, int p) {
+        return b.getShort(p) & 0xFFFF;
+    }
+
+    private static String constant(ByteBuffer b, int[] pool, int index) {
+        int p = pool[index], tag = b.get(p);
+        switch (tag) {
+            case 1:
+                return new String(b.array(), p + 3, u2(b, p + 1), StandardCharsets.UTF_8);
+            case 3:
+            case 4:
+                return tag + ":" + b.getInt(p + 1);
+            case 5:
+            case 6:
+                return tag + ":" + b.getLong(p + 1);
+            case 7:
+                return constant(b, pool, u2(b, p + 1));
+            case 8:
+            case 16:
+            case 19:
+            case 20:
+                return tag + ":" + constant(b, pool, u2(b, p + 1));
+            case 15:
+                return tag + ":" + b.get(p + 1) + constant(b, pool, u2(b, p + 2));
+            case 17:
+            case 18:
+                return tag + ":" + u2(b, p + 1) + constant(b, pool, u2(b, p + 3));
+            default:    // a field, a method, a name and its type
+                return constant(b, pool, u2(b, p + 1)) + "." + constant(b, pool, u2(b, p + 3));
+        }
+    }
+
+    /** Where the operands of the switch at p start: at a multiple of four from the start of the code. */
+    private static int operands(int p, int start) {
+        return start + (p - start + 4 & ~3);
+    }
+
+    /** The length of the instruction at p. */
+    private static int size(ByteBuffer b, int p, int start) {
+        int op = b.get(p) & 0xFF;
+        if (op == 0xAA) {
+            int q = operands(p, start);
+            return q + 12 + 4 * (b.getInt(q + 8) - b.getInt(q + 4) + 1) - p;
+        }
+        if (op == 0xAB) {
+            int q = operands(p, start);
+            return q + 8 + 8 * b.getInt(q + 4) - p;
+        }
+        if (op == 0xC4) {
+            return b.get(p + 1) == (byte) 0x84 ? 6 : 4;
+        }
+        if (op == 0x10 || op == 0x12 || op >= 0x15 && op <= 0x19 || op >= 0x36 && op <= 0x3A || op == 0xA9
+                || op == 0xBC) {
+            return 2;
+        }
+        if (op == 0x11 || op == 0x13 || op == 0x14 || op == 0x84 || op >= 0x99 && op <= 0xA8 || op >= 0xB2 && op <= 0xB8
+                || op == 0xBB || op == 0xBD || op == 0xC0 || op == 0xC1 || op == 0xC6 || op == 0xC7) {
+            return 3;
+        }
+        return op == 0xC5 ? 4 : op == 0xB9 || op == 0xBA || op == 0xC8 || op == 0xC9 ? 5 : 1;
     }
 
     // ---------------------------------------------------------------- build

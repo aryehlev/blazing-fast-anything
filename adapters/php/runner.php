@@ -183,7 +183,7 @@ final class BfaRunner
         $ys = [0.5, 7];
         $copy = $ys;
         $r = $fn(1.5, 7, true, 'ab', [2.5, -3], $ys);
-        if ($r !== 42) {
+        if (!is_int($r) || ($r & 0xff) !== 42) {
             return 'probe check ' . var_export($r, true) . ' failed';
         }
         if ($ys !== [4.25, 7] || $copy !== [0.5, 7]) {
@@ -272,10 +272,11 @@ final class BfaRunner
         ];
     }
 
-    /** Tokens of a file or text: [name, byte offset, byte length, line], no whitespace. */
+    /** Tokens of a file or text (as text or hex): [name, byte offset, byte length, line], no whitespace. */
     public static function m_tokens(array $p): array
     {
-        $src = array_key_exists('text', $p) ? $p['text'] : file_get_contents(self::$root . '/' . $p['file']);
+        $src = array_key_exists('text', $p) ? $p['text']
+            : (array_key_exists('hex', $p) ? hex2bin($p['hex']) : file_get_contents(self::$root . '/' . $p['file']));
         if ($src === false) {
             throw new RuntimeException("cannot read {$p['file']}");
         }

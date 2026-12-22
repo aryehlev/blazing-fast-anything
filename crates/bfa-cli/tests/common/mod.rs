@@ -117,9 +117,46 @@ impl Project {
 
     /// Run a program in the project; returns its stdout (it must succeed).
     pub fn run(&self, cmd: &str, args: &[&str]) -> String {
-        let out = Command::new(cmd).args(args).current_dir(&self.dir).env("PYTHONDONTWRITEBYTECODE", "1").output().unwrap();
+        self.run_env(cmd, args, &[])
+    }
+
+    pub fn run_env(&self, cmd: &str, args: &[&str], env: &[(&str, &str)]) -> String {
+        let mut c = Command::new(cmd);
+        c.args(args).current_dir(&self.dir).env("PYTHONDONTWRITEBYTECODE", "1").envs(env.iter().copied());
+        let out = c.output().unwrap();
         assert!(out.status.success(), "{cmd} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    /// `run`, with the project's own code instead of its kernels if `own`.
+    pub fn run_as(&self, own: bool, cmd: &str, args: &[&str]) -> String {
+        self.run_env(cmd, args, if own { &[("BFA_DISABLE", "1")] } else { &[] })
+    }
+
+    /// Change `from`, the first after `start` in `file`, to `to`; returns the text as it was.
+    pub fn edit(&self, file: &str, start: &str, from: &str, to: &str) -> String {
+        let path = self.dir.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let at = text.find(start).unwrap_or_else(|| panic!("no {start:?} in {file}"));
+        let i = at + text[at..].find(from).unwrap_or_else(|| panic!("no {from:?} after {start:?} in {file}"));
+        std::fs::write(&path, format!("{}{to}{}", &text[..i], &text[i + from.len()..])).unwrap();
+        text
+    }
+
+    /// A kernel stands for one text of its function: edited after the port
+    /// (as `edit` does), the function runs its own code, with nothing but the
+    /// project's own build. `run(own)` builds and runs the workload, which
+    /// printed `expected` before; `own`: with BFA_DISABLE=1.
+    pub fn an_edited_function_runs_its_own_code(&self, edit: [&str; 4], expected: &str, run: impl Fn(bool) -> String) {
+        let [file, start, from, to] = edit;
+        // C and C++ know a file by its time stamp, in seconds.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let text = self.edit(file, start, from, to);
+        let own = run(true);
+        assert_ne!(own, expected, "the edit of {file} does not show in the output");
+        assert_eq!(run(false), own, "an edited function still runs its old kernel");
+        std::fs::write(self.dir.join(file), text).unwrap();
+        assert_eq!(run(false), expected, "with the edit undone");
     }
 }
 
@@ -140,21 +177,4 @@ pub fn attempt_ids(v: &J) -> Vec<(String, String)> {
         .as_array()
         .map(|a| a.iter().map(|x| (x["id"].as_str().unwrap().to_string(), x["decision"].as_str().unwrap().to_string())).collect())
         .unwrap_or_default()
-}
-
-/// On AArch64 the optimizer of a compiled language (LLVM for Rust, C2 for
-/// Java) vectorizes the examples' counting loop much as the native kernel
-/// does, so the lab can honestly find nothing faster; bfa must then install
-/// nothing. True when `go` is that outcome on such a CPU (the caller checks
-/// the project is untouched), false when the test should go on as usual.
-pub fn compiler_already_as_fast(go: &J) -> bool {
-    let t = text(go);
-    let same = cfg!(target_arch = "aarch64")
-        && go["outcome"] == "needs-input"
-        && go.get("attempt").is_none_or(J::is_null)
-        && t.contains("no correct candidate was measurably faster than the original");
-    if same {
-        eprintln!("on this CPU the compiler's own code is as fast as the native kernel; nothing was installed:\n{t}");
-    }
-    same
 }

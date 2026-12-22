@@ -77,12 +77,12 @@ public final class Build {
                     || !Files.readString(stampFile).equals(stamp)) {
                 Path tmp = Files.createTempDirectory(build, "tmp");
                 try {
-                    run(List.of(cc, "-c", src.resolve((String) k.get("source")).toString(), "-o",
+                    run(command(cc, "-c", src.resolve((String) k.get("source")).toString(), "-o",
                             tmp.resolve("kernel.o").toString()), tmp);
-                    run(List.of(cc, "-c", src.resolve("glue.s").toString(), "-o", tmp.resolve("glue.o").toString()),
+                    run(command(cc, "-c", src.resolve("glue.s").toString(), "-o", tmp.resolve("glue.o").toString()),
                             tmp);
-                    List<String> link = new ArrayList<>(List.of(cc, "-shared", tmp.resolve("kernel.o").toString(),
-                            tmp.resolve("glue.o").toString(), "-o", out + ".tmp", "-lm"));
+                    List<String> link = command(cc, "-shared", tmp.resolve("kernel.o").toString(),
+                            tmp.resolve("glue.o").toString(), "-o", out + ".tmp", "-lm");
                     link.addAll(ldextra);
                     run(link, tmp);
                     Files.move(Paths.get(out + ".tmp"), out, StandardCopyOption.REPLACE_EXISTING,
@@ -104,6 +104,8 @@ public final class Build {
                 feats.append(feats.length() > 0 ? " " : "").append(f);
             }
             props.setProperty(key + "features", feats.toString());
+            // what the bytecode of the method the kernel stands for must hash to
+            props.setProperty(key + "code", String.join(" ", Files.readAllLines(src.resolve("code.txt"))));
         }
         Path pf = build.resolve("kernels.properties");
         Path tmp = build.resolve("kernels.properties.tmp");
@@ -116,6 +118,13 @@ public final class Build {
             String extra = skipped.isEmpty() ? "" : "; skipped for " + arch + "/" + os + ": " + String.join(", ", skipped);
             System.out.println("bfa_native: " + kernels.size() + " kernel(s), " + built + " assembled with " + cc + extra);
         }
+    }
+
+    /** The driver, which may carry arguments ("ccache gcc"), and its operands. */
+    static List<String> command(String cc, String... args) {
+        List<String> out = new ArrayList<>(List.of(cc.trim().split("\\s+")));
+        out.addAll(List.of(args));
+        return out;
     }
 
     // the same names as BfaNative's (this file runs on its own: `java bfa_native/Build.java`)
@@ -160,7 +169,7 @@ public final class Build {
 
     static String driver() {
         String cc = System.getenv("CC");
-        if (cc != null && !cc.isEmpty()) {
+        if (cc != null && !cc.isBlank()) {
             return cc;
         }
         for (String c : new String[]{"clang", "cc", "gcc"}) {

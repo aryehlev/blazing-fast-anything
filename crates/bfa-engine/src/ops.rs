@@ -383,6 +383,108 @@ pub fn init(cx: &Ctx, force: bool) -> Result<Response> {
     Ok(r)
 }
 
+fn target_of(p: &Profiled) -> Target {
+    Target {
+        function: p.function.clone(),
+        file: p.file.clone(),
+        line: p.line,
+        share: p.share,
+        total_share: p.total_share,
+        calls: p.calls,
+        ..Default::default()
+    }
+}
+
+/// Keep some of the targets' real calls from the workloads as replay cases.
+fn capture(cx: &Ctx, cfg: &Config, s: &mut Session, targets: &mut [Target], rep: &mut Replayer) -> Result<()> {
+    let names: Vec<String> = targets.iter().map(|t| t.function.clone()).collect();
+    let can_capture = rep.adapter.has("capture");
+    for w in cfg.workloads.iter().filter(|_| can_capture) {
+        let Some(mut p) = workload_entry(&cfg.project.language, &w.run) else {
+            continue;
+        };
+        cx.say(&format!("capturing real calls from workload {}…", w.name));
+        p["functions"] = json!(names);
+        p["limit"] = json!(cfg.proof.replay_limit);
+        p["general"] = json!(true);
+        p["seed"] = json!(cfg.proof.seed);
+        let mut r = match rep.call("capture", p, 3600) {
+            Ok(r) => r,
+            Err(e) => {
+                s.notes.push(format!("capture failed for workload {}: {e:#}", w.name));
+                continue;
+            }
+        };
+        for t in targets.iter_mut() {
+            // Moved, not cloned: a parsed sample of large arrays is big.
+            let samples = match r.get_mut("samples").and_then(|m| m.get_mut(&t.function)).map(J::take) {
+                Some(J::Array(cs)) => cs.into_iter().filter_map(|c| if let J::Array(a) = c { Some(a) } else { None }).collect(),
+                _ => Vec::new(),
+            };
+            let mut cases = cx.store.load_cases(&s.id, &t.function).unwrap_or(Cases { function: t.function.clone(), ..Default::default() });
+            let mut all: Vec<Vec<J>> = cases.visible.drain(..).chain(cases.held_out.drain(..)).collect();
+            all.extend(samples);
+            all.truncate(cfg.proof.replay_limit);
+            let mut all = crate::lab::within_budget(all, |c| crate::lab::json_case_elems(c), crate::lab::REPLAY_ELEMS);
+            let mut idx: Vec<usize> = (0..all.len()).collect();
+            Rng::derive(cfg.proof.seed, &t.function).shuffle(&mut idx);
+            let n_hold = ((all.len() as f64) * cfg.proof.held_out.0).round() as usize;
+            for (k, i) in idx.iter().enumerate() {
+                let case = std::mem::take(&mut all[*i]);
+                if k < n_hold {
+                    cases.held_out.push(case);
+                } else {
+                    cases.visible.push(case);
+                }
+            }
+            t.captured = cases.visible.len();
+            t.held_out = cases.held_out.len();
+            t.distinct += r["distinct"][&t.function].as_u64().unwrap_or(0) as usize;
+            t.unreplayable += r["skipped"][&t.function].as_u64().unwrap_or(0) as usize;
+            cx.store.save_cases(&s.id, &cases)?;
+        }
+    }
+    Ok(())
+}
+
+/// Which of the targets can get a native kernel, and which have one.
+fn eligibility(cx: &Ctx, cfg: &Config, session: &str, targets: &mut [Target]) -> Result<()> {
+    if cfg.native.enabled && !targets.is_empty() {
+        let dir = cx.store.session_dir(session);
+        let mut lab = Lab::open(&dir.join("lab"), cfg.clone(), &dir.join("lab-state"), None)?;
+        lab.verbose = false;
+        for t in targets {
+            lab.eligibility(t);
+        }
+    }
+    Ok(())
+}
+
+/// Functions named with `--focus` that the scan did not rank (a small share
+/// of the time, a kernel that runs already, no profile) become targets too.
+pub fn add_targets(cx: &Ctx, cfg: &Config, s: &mut Session, focus: &[String]) -> Result<()> {
+    let new: Vec<&String> = focus.iter().filter(|f| !s.targets.iter().any(|t| &t.function == *f)).collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    let mut rep = Replayer::start(&cx.store, cfg, &cx.store.session_dir(&s.id).join("lab"), false)?;
+    let mut targets = vec![];
+    for f in new {
+        targets.push(match s.profile.iter().find(|p| &p.function == f) {
+            Some(p) => target_of(p),
+            None => {
+                let src = rep.call("function_source", json!({"function": f}), 60).with_context(|| format!("--focus {f}"))?;
+                Target { function: f.clone(), file: src["file"].as_str().unwrap_or_default().to_string(), ..Default::default() }
+            }
+        });
+    }
+    capture(cx, cfg, s, &mut targets, &mut rep)?;
+    drop(rep);
+    eligibility(cx, cfg, &s.id, &mut targets)?;
+    s.targets.extend(targets);
+    cx.store.save_session(s)
+}
+
 // ====================================================================== scan
 #[derive(Default)]
 pub struct ScanOpts {
@@ -419,6 +521,17 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
     };
     let lab_dir = cx.store.session_dir(&id).join("lab");
     cx.store.checkout(&id, &lab_dir)?;
+    // The project as it is runs the kernels it already has.
+    if port::read_manifest(&lab_dir).is_some() {
+        cx.say(&format!("building the kernels in {}/…", port::DIR));
+        if let Some(o) = verify::build_kernels(&cfg, &lab_dir)?.filter(|o| !o.ok()) {
+            s.notes.push(format!("the kernels in {}/ do not build ({}); measured without them: {}", port::DIR, o.describe(), o.tail(4)));
+        }
+    }
+    if let Some(o) = verify::build_project(&cfg, &lab_dir)?.filter(|o| !o.ok()) {
+        cx.store.save_session(&s)?;
+        bail!("[checks] build {} on the unmodified snapshot:\n{}", o.describe(), o.tail(10));
+    }
     // 1. clean runs
     for w in &cfg.workloads {
         cx.say(&format!("running workload {} in a clean checkout…", w.name));
@@ -446,7 +559,7 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
         });
     }
     // 2. profile
-    let mut rep = Replayer::start(&cx.store, &cfg, &lab_dir)?;
+    let mut rep = Replayer::start(&cx.store, &cfg, &lab_dir, true)?;
     for w in &cfg.workloads {
         let funcs: Vec<J> = if let Some(pc) = &o.profile_command {
             let req = json!({"version": 1, "workload": {"name": w.name, "run": w.run, "cwd": lab_dir}});
@@ -508,74 +621,20 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
     let mut targets: Vec<Target> = vec![];
     for p in ranked {
         if seen.insert(p.function.clone()) && targets.len() < limit {
-            targets.push(Target {
-                function: p.function.clone(),
-                file: p.file.clone(),
-                line: p.line,
-                share: p.share,
-                total_share: p.total_share,
-                calls: p.calls,
-                ..Default::default()
-            });
+            targets.push(target_of(p));
         }
     }
     // 4. capture replay cases
     if !o.quick && !targets.is_empty() {
-        let names: Vec<String> = targets.iter().map(|t| t.function.clone()).collect();
-        let can_capture = rep.adapter.has("capture");
-        for w in cfg.workloads.iter().filter(|w| can_capture && workload_entry(&cfg.project.language, &w.run).is_some()) {
-            cx.say(&format!("capturing real calls from workload {}…", w.name));
-            let mut p = workload_entry(&cfg.project.language, &w.run).unwrap();
-            p["functions"] = json!(names);
-            p["limit"] = json!(cfg.proof.replay_limit);
-            p["general"] = json!(true);
-            p["seed"] = json!(cfg.proof.seed);
-            let mut r = match rep.call("capture", p, 3600) {
-                Ok(r) => r,
-                Err(e) => {
-                    s.notes.push(format!("capture failed for workload {}: {e:#}", w.name));
-                    continue;
-                }
-            };
-            for t in &mut targets {
-                // Moved, not cloned: a parsed sample of large arrays is big.
-                let samples = match r.get_mut("samples").and_then(|m| m.get_mut(&t.function)).map(J::take) {
-                    Some(J::Array(cs)) => cs.into_iter().filter_map(|c| if let J::Array(a) = c { Some(a) } else { None }).collect(),
-                    _ => Vec::new(),
-                };
-                let mut cases = cx.store.load_cases(&id, &t.function).unwrap_or(Cases { function: t.function.clone(), ..Default::default() });
-                let mut all: Vec<Vec<J>> = cases.visible.drain(..).chain(cases.held_out.drain(..)).collect();
-                all.extend(samples);
-                all.truncate(cfg.proof.replay_limit);
-                let mut all = crate::lab::within_budget(all, |c| crate::lab::json_case_elems(c), crate::lab::REPLAY_ELEMS);
-                let mut idx: Vec<usize> = (0..all.len()).collect();
-                Rng::derive(cfg.proof.seed, &t.function).shuffle(&mut idx);
-                let n_hold = ((all.len() as f64) * cfg.proof.held_out.0).round() as usize;
-                for (k, i) in idx.iter().enumerate() {
-                    let case = std::mem::take(&mut all[*i]);
-                    if k < n_hold {
-                        cases.held_out.push(case);
-                    } else {
-                        cases.visible.push(case);
-                    }
-                }
-                t.captured = cases.visible.len();
-                t.held_out = cases.held_out.len();
-                t.distinct += r["distinct"][&t.function].as_u64().unwrap_or(0) as usize;
-                t.unreplayable += r["skipped"][&t.function].as_u64().unwrap_or(0) as usize;
-                cx.store.save_cases(&id, &cases)?;
-            }
+        if port::read_manifest(&lab_dir).is_some() {
+            // Calls of the functions, not of the kernels that replace them.
+            rep = Replayer::start(&cx.store, &cfg, &lab_dir, false)?;
         }
+        capture(cx, &cfg, &mut s, &mut targets, &mut rep)?;
     }
     drop(rep);
     // 5. native eligibility
-    if cfg.native.enabled && !targets.is_empty() {
-        let mut lab = Lab::open(&lab_dir, cfg.clone(), &cx.store.session_dir(&id).join("lab-state"), None)?;
-        lab.verbose = false;
-        for t in &mut targets {
-            lab.eligibility(t);
-        }
-    }
+    eligibility(cx, &cfg, &id, &mut targets)?;
     s.targets = targets;
     cx.store.save_session(&s)?;
     let top = s.targets.first().map(|t| format!("; top: {} ({} self)", t.function, pct(t.share))).unwrap_or_default();
@@ -607,7 +666,9 @@ fn context_text(s: &Session, focus: Option<&str>, cfg: &Config, store: &Store) -
     if focus.is_none() {
         let _ = writeln!(t, "\n  {:<38} {:>7} {:>7} {:>8} {:>9}  native", "function", "self", "total", "est. max", "replay");
         for x in &s.targets {
-            let native = if x.native {
+            let native = if x.ported {
+                "ported"
+            } else if x.native {
                 if x.lowerable {
                     "port (exact lowering)"
                 } else {
@@ -689,7 +750,7 @@ pub fn context(cx: &Ctx, session: Option<&str>, focus: Option<&str>, attempt: Op
     }
     if let Some(f) = &focus {
         if details {
-            let mut rep = Replayer::start(&cx.store, &cfg, &cx.store.session_dir(&s.id).join("lab"))?;
+            let mut rep = Replayer::start(&cx.store, &cfg, &cx.store.session_dir(&s.id).join("lab"), false)?;
             if let Ok(src) = rep.call("function_source", json!({"function": f}), 60) {
                 let _ = writeln!(text, "\n```{}\n{}```", crate::adapter::fence(&cfg.project.language), src["source"].as_str().unwrap_or(""));
             }
@@ -844,7 +905,7 @@ pub fn brief(cx: &Ctx, cfg: &Config, s: &Session, a: &Attempt, feedback: Option<
         pct(cfg.proof.min_gain.0),
         pct(cfg.proof.max_memory_growth.0)
     );
-    let mut rep = Replayer::start(&cx.store, cfg, &cx.store.session_dir(&s.id).join("lab"))?;
+    let mut rep = Replayer::start(&cx.store, cfg, &cx.store.session_dir(&s.id).join("lab"), false)?;
     for f in &a.focus {
         let _ = writeln!(t, "\n## {f}\n");
         if let Some(x) = s.targets.iter().find(|x| &x.function == f) {
@@ -885,6 +946,7 @@ pub fn prepare(cx: &Ctx, session: Option<&str>, focus: &[String], port_mode: boo
         bail!("prepare needs --focus FUNCTION");
     }
     let focus: Vec<String> = focus.iter().map(|f| resolve_focus(&s, f)).collect::<Result<_>>()?;
+    add_targets(cx, &cfg, &mut s, &focus)?;
     let mut a = new_attempt(cx, &mut s, Strategy::Manual, focus.clone(), port_mode)?;
     let ws = cx.store.workspace(&s.id, &a.id);
     if port_mode {
@@ -904,7 +966,7 @@ pub fn prepare(cx: &Ctx, session: Option<&str>, focus: &[String], port_mode: boo
             let cand = crate::codegen::Candidate::new(&contract, &lab.tc, origin, None, src);
             kernels.push((contract, cand));
         }
-        port::write(&ws, &mut lab, &kernels)?;
+        a.notes.extend(port::write(&ws, &mut lab, &kernels)?);
         a.notes.push("scaffolded bfa_native/ (the seed kernel is the exact lowering when available)".into());
     }
     let b = brief(cx, &cfg, &s, &a, None)?;

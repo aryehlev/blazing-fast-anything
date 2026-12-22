@@ -7,12 +7,13 @@
 //! (nondeterministic output, timing noise).
 //!
 //! 1. scope: only the focus functions (and `bfa_native/`) may change.
-//! 2. build: `[checks] build`, plus `bfa_native/build.py` for ports.
+//! 2. build: the kernels of every checkout that has some, then `[checks] build`.
 //! 3. native: generated files audited; every lab gate on each kernel.
 //! 4. tests: `[checks] test` must pass on the original and the trial.
 //! 5. replay: captured calls (visible + held out) and generated cases,
 //!    original vs trial, nondeterminism removed via control; planted bugs
-//!    must be caught by the same cases.
+//!    must be caught by the same cases. The original runs its own code, also
+//!    where it has kernels from an earlier port.
 //! 6. workloads: exit status, stdout, declared outputs, state, undeclared
 //!    file changes.
 //! 7. timing: interleaved original/control/trial rounds, peak memory,
@@ -48,11 +49,11 @@ pub struct Replayer {
 }
 
 impl Replayer {
-    pub fn start(store: &Store, cfg: &Config, root: &Path) -> Result<Replayer> {
+    /// `kernels`: whether ported functions run their kernels or their own code.
+    pub fn start(store: &Store, cfg: &Config, root: &Path, kernels: bool) -> Result<Replayer> {
         let cmd = adapter_command(&cfg.project.language, &cfg.project.python, &store.dir)?;
-        let adapter =
-            Adapter::start(cmd, root, json!({"root": root.display().to_string(), "state_dir": store.dir.join("adapter-state").display().to_string()}))?;
-        Ok(Replayer { adapter })
+        let init = json!({"root": root.display().to_string(), "state_dir": store.dir.join("adapter-state").display().to_string()});
+        Ok(Replayer { adapter: Adapter::start(cmd, root, init, kernels)? })
     }
 
     pub fn call(&mut self, method: &str, params: J, secs: u64) -> Result<J> {
@@ -98,6 +99,25 @@ fn argv_for(cfg: &Config, argv: &[String]) -> Vec<String> {
 
 fn run_argv(cfg: &Config, argv: &[String], dir: &Path, env: &BTreeMap<String, String>, timeout: Duration) -> Result<RunOut> {
     proc::run_measured(&argv_for(cfg, argv), dir, env, None, timeout)
+}
+
+/// Build the kernels of the project in `dir` (their `_build/` is never part
+/// of a checkout); `None` when it has none.
+pub fn build_kernels(cfg: &Config, dir: &Path) -> Result<Option<RunOut>> {
+    let mut argv = crate::adapter::port_build(&cfg.project.language, &cfg.project.python);
+    if argv.is_empty() || !dir.join(port::DIR).join("kernels.json").exists() {
+        return Ok(None);
+    }
+    argv.push("--quiet".into());
+    proc::run_measured(&argv, dir, &BTreeMap::new(), None, cfg.checks.timeout.0).map(Some)
+}
+
+/// `[checks] build` in `dir`; `None` when there is none.
+pub fn build_project(cfg: &Config, dir: &Path) -> Result<Option<RunOut>> {
+    if cfg.checks.build.is_empty() {
+        return Ok(None);
+    }
+    run_argv(cfg, &cfg.checks.build, dir, &BTreeMap::new(), cfg.checks.timeout.0).map(Some)
 }
 
 fn filtered(stdout: &str, ignore: &[regex::Regex]) -> String {
@@ -208,13 +228,17 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
         let is_port_file = |p: &str| p.starts_with(&format!("{}/", port::DIR));
         let has_port = changed.iter().any(|p| is_port_file(p));
         let mut scope_problems = vec![];
-        let mut orig_rep = Replayer::start(store, cfg, &orig)?;
+        let mut orig_rep = Replayer::start(store, cfg, &orig, false)?;
         for p in &changed {
             if is_port_file(p) {
                 continue;
             }
             if !attempt.scope.iter().any(|s| s == p) {
-                scope_problems.push(format!("{p} is outside the attempt's scope ({})", attempt.scope.join(", ")));
+                // A port also brings the hooks of kernels ported earlier up to date (audited below).
+                let read = |d: &Path| std::fs::read_to_string(d.join(p)).ok();
+                if !has_port || !read(&orig).zip(read(&trial)).is_some_and(|(old, new)| port::only_adds_hooks(&old, &new)) {
+                    scope_problems.push(format!("{p} is outside the attempt's scope ({})", attempt.scope.join(", ")));
+                }
                 continue;
             }
             let lang = crate::adapter::language_for_file(p);
@@ -223,7 +247,7 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                 // Without scope analysis, a source file may only gain the hook.
                 let old = std::fs::read_to_string(orig.join(p)).unwrap_or_default();
                 let new = std::fs::read_to_string(trial.join(p)).unwrap_or_default();
-                if port::strip_hook(&new) != port::strip_hook(&old) {
+                if !port::only_adds_hooks(&old, &new) {
                     scope_problems.push(format!(
                         "{p}: changes more than the bfa:native hook, and the {} adapter cannot tell which functions changed",
                         crate::adapter::display_name(&cfg.project.language)
@@ -268,11 +292,30 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
         });
 
         // ------------------------------------------------------------ build
+        // Kernels first: some languages compile them into the project. The
+        // original gets its own from earlier ports, so that this patch is
+        // timed against the project as it is.
         let t = Instant::now();
-        if !cfg.checks.build.is_empty() {
-            let o = run_argv(cfg, &cfg.checks.build, &orig, &BTreeMap::new(), cfg.checks.timeout.0)?;
-            let tr = run_argv(cfg, &cfg.checks.build, &trial, &BTreeMap::new(), cfg.checks.timeout.0)?;
-            let _ = run_argv(cfg, &cfg.checks.build, &ctrl, &BTreeMap::new(), cfg.checks.timeout.0)?;
+        let native = build_kernels(cfg, &trial)?;
+        let had = build_kernels(cfg, &orig)?;
+        let _ = build_kernels(cfg, &ctrl)?;
+        if let Some(o) = native {
+            let build = crate::adapter::port_build(&cfg.project.language, &cfg.project.python).join(" ");
+            let broken = had.is_some_and(|h| !h.ok());
+            let check = if o.ok() {
+                let was = if broken { "; the kernels the project has now do not build here, so the original is measured without them" } else { "" };
+                Check::pass("native build", format!("`{build}` assembled every kernel{was}")).required()
+            } else if broken && !has_port {
+                // Not this patch's doing.
+                Check::not_run("native build", format!("the project's own kernels do not build here, measured without them: {}", o.tail(4)))
+            } else {
+                Check::fail("native build", format!("{}: {}", o.describe(), o.tail(10))).required()
+            };
+            checks.push(check.millis(t.elapsed().as_millis() as u64));
+        }
+        let t = Instant::now();
+        if let (Some(o), Some(tr)) = (build_project(cfg, &orig)?, build_project(cfg, &trial)?) {
+            let _ = build_project(cfg, &ctrl)?;
             checks.push(
                 match (o.ok(), tr.ok()) {
                     (_, false) => Check::fail("build", format!("{}: {}", tr.describe(), tr.tail(8))),
@@ -284,22 +327,6 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                 .millis(t.elapsed().as_millis() as u64),
             );
         }
-        let port_build = crate::adapter::port_build(&cfg.project.language, &cfg.project.python);
-        if has_port && !port_build.is_empty() {
-            let t = Instant::now();
-            let mut argv = port_build.clone();
-            argv.push("--quiet".into());
-            let o = proc::run_measured(&argv, &trial, &BTreeMap::new(), None, cfg.checks.timeout.0)?;
-            checks.push(
-                if o.ok() {
-                    Check::pass("native build", format!("`{}` assembled every kernel", port_build.join(" ")))
-                } else {
-                    Check::fail("native build", format!("{}: {}", o.describe(), o.tail(10)))
-                }
-                .required()
-                .millis(t.elapsed().as_millis() as u64),
-            );
-        }
 
         // ------------------------------------------------------------ native gates
         if has_port {
@@ -307,7 +334,7 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
             let lab_state = store.attempt_dir(&sid, &attempt.id).join("lab");
             let mut lab = Lab::open(&orig, cfg.clone(), &lab_state, None)?;
             lab.verbose = false;
-            let (audit_checks, kernels) = port::audit(&trial, &mut lab)?;
+            let (audit_checks, kernels) = port::audit(&orig, &trial, &mut lab, &attempt.focus)?;
             checks.extend(audit_checks.into_iter().map(Check::required));
             for k in kernels {
                 let captured = store.load_cases(&sid, &k.kernel.function).map(|c| decode_cases(&c.visible)).unwrap_or_default();
@@ -361,8 +388,8 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                 ));
             }
         } else if !failed_so_far {
-            let mut ctrl_rep = Replayer::start(store, cfg, &ctrl)?;
-            let mut trial_rep = Replayer::start(store, cfg, &trial)?;
+            let mut ctrl_rep = Replayer::start(store, cfg, &ctrl, false)?;
+            let mut trial_rep = Replayer::start(store, cfg, &trial, true)?;
             let manifest = port::read_manifest(&trial);
             for function in &attempt.focus {
                 let t = Instant::now();
@@ -467,7 +494,8 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                 if hung > 0 {
                     detail.push_str(&format!("; {hung} cases dropped (the original did not finish in {tmo} ms)"));
                 }
-                let is_ported = manifest.as_ref().is_some_and(|m| m.kernels.iter().any(|k| &k.function == function));
+                // (A same-language edit of a ported function turns its kernel off.)
+                let is_ported = has_port && manifest.as_ref().is_some_and(|m| m.kernels.iter().any(|k| &k.function == function));
                 let mut native_problem = None;
                 if is_ported {
                     let state = native["state"].as_str().unwrap_or("not imported");

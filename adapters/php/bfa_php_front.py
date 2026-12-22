@@ -215,6 +215,12 @@ def walk_expr(e):
         yield from walk_expr(x)
 
 
+def stores_elements(stmts):
+    """Whether the statements write to an element of an array."""
+    return any(x.k in ("Assign", "IncDec") and x.target.k == "Index"
+               for st in walk_stmts(stmts) for e in stmt_exprs(st) for x in walk_expr(e))
+
+
 def assigned_vars(stmts):
     """name -> [assignment nodes] for every variable written (=, op=, ++, foreach, for)."""
     out = {}
@@ -645,6 +651,8 @@ class Translator:
         if bound_vars & set(body_assigned) or var in body_assigned:
             return None
         if any(x.k in ("Assign", "IncDec") for x in P_walk(c.right)):
+            return None
+        if any(x.k == "Index" for x in P_walk(c.right)) and stores_elements(s.body):
             return None
         others = [a for a in s.init if a is not inits[0]]
         if any(a.k != "Assign" or a.target.k != "Var" or a.target.name == var for a in others):

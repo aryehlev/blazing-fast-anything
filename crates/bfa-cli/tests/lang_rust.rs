@@ -17,6 +17,22 @@ fn cargo(p: &Project, target: &Path, args: &[&str], env: &[(&str, &str)]) -> Str
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
+/// On AArch64, LLVM compiles the example's pair loop to the two-lane loop the
+/// kernel has (fabd, fcmgt, sub), so the lab can honestly find nothing faster
+/// than the Rust code; bfa must then install nothing. True when `go` is that
+/// outcome on such a CPU, false when the test should go on as usual.
+fn as_fast_as_it_gets(go: &serde_json::Value) -> bool {
+    let t = text(go);
+    let same = cfg!(target_arch = "aarch64")
+        && go["outcome"] == "needs-input"
+        && go.get("attempt").is_none_or(serde_json::Value::is_null)
+        && t.contains("no correct candidate was measurably faster than the original");
+    if same {
+        eprintln!("on this CPU rustc's code is as fast as the native kernel; nothing was installed:\n{t}");
+    }
+    same
+}
+
 const PROBE: &str = r#"use rust_kernels::kernels;
 
 fn main() {
@@ -54,7 +70,7 @@ fn rust_port_is_verified_applied_and_undone() {
     assert!(t.contains("kernels.close_pairs") && t.contains("port (exact lowering)"), "{t}");
 
     let (ok, go, err) = p.bfa(&["go", "--port", "--focus", "kernels.close_pairs"]);
-    if compiler_already_as_fast(&go) {
+    if as_fast_as_it_gets(&go) {
         assert_eq!(tree(&p.dir), before, "a run that found nothing faster changed the project");
         return;
     }
@@ -109,6 +125,10 @@ fn rust_port_is_verified_applied_and_undone() {
     assert_eq!(probe(&[("BFA_DISABLE", "1")]).trim(), "299 0 disabled (BFA_DISABLE=1) 0 0");
     std::fs::remove_dir_all(&examples).unwrap();
     cargo(&p, &target, &["test", "--quiet"], &[]);
+
+    p.an_edited_function_runs_its_own_code(["src/kernels.rs", "pub fn close_pairs(", "n = 0", "n = 1000"], &expected, |own| {
+        cargo(&p, &target, &["run", "--release", "--quiet"], if own { &[("BFA_DISABLE", "1")] } else { &[] })
+    });
 
     p.expect(&["undo", "--attempt", &attempt], "undone");
     assert_eq!(tree(&p.dir), before, "undo must restore the project exactly");

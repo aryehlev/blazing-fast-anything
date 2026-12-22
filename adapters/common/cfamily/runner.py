@@ -21,6 +21,7 @@ function renamed and wrapped, in that copy only) and run the workload there.
 import ctypes
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -197,6 +198,9 @@ class CRunner:
         self.lang = os.environ.get("BFA_C_LANG", "c")
         self.cache = os.environ.get("BFA_C_STATE") or os.path.join(tempfile.gettempdir(), "bfa-c-harness")
         os.makedirs(self.cache, exist_ok=True)
+        # The project's functions are to run their own code. Candidates still run (their glue reads the variable
+        # too), so the project is compiled without its kernels instead.
+        self.own_code = os.environ.pop("BFA_DISABLE", None) == "1"
         self.corpora = {}
         self.cases = {}
         self.libs = {}        # .so path -> CDLL
@@ -231,11 +235,14 @@ class CRunner:
 
     # ------------------------------------------------------------ building
     def tree_stamp(self):
+        """What a harness unit may include (its cache key): it is only `#include "<file>"`, so the
+        sources count too, or an edited file would run the library built before the edit."""
         out = []
         for dp, dn, fn in os.walk(self.root):
             dn[:] = sorted(d for d in dn if d not in SKIP and not d.startswith("."))
             for f in sorted(fn):
-                if f.endswith((".h", ".hpp", ".hh", ".hxx", ".inc", ".def")):
+                if f.endswith((".h", ".hpp", ".hh", ".hxx", ".inc", ".def", ".ipp", ".tpp", ".tcc", ".c", ".cc",
+                               ".cpp", ".cxx")):
                     p = os.path.join(dp, f)
                     try:
                         st = os.stat(p)
@@ -264,6 +271,8 @@ class CRunner:
                                                                                             "-fprofile", "-Werror")):
                 continue
             keep.append(a)
+        if self.own_code:
+            keep.append("-DBFA_DISABLE")
         key = bfa_c_project.digest(unit, cc, keep, extra_inc, self.tree_stamp(), sys.platform)
         so = os.path.join(self.cache, f"{tag}-{key[:24]}.so")
         if os.path.exists(so):
@@ -299,6 +308,7 @@ class CRunner:
         except (OSError, ValueError):
             ks = []
         ext = 'extern "C" ' if self.lang == "c++" else ""
+        key = re.sub(r"[^A-Za-z0-9_]", "_", file.replace(os.sep, "/"))
         for k in ks:
             if k.get("file") != file:
                 continue
@@ -307,6 +317,7 @@ class CRunner:
             out.append(f"""
 {ext}__attribute__((visibility("default"))) int bfa_h_status_{sym}(long long *o) {{
 #ifdef BFA_NATIVE_{sym}
+    if (!bfa_current_{key}) {{ o[0] = 3; return 0; }}
     if (!(BFA_NATIVE_{sym})) {{ o[0] = 2; return 0; }}
     {stats}(o + 1);
     o[0] = 1;
@@ -325,7 +336,7 @@ class CRunner:
         extra = ()
         if impl.get("kind") == "source":
             with open(path, encoding="utf-8", errors="replace") as fh:
-                lines = fh.read().splitlines(keepends=True)
+                lines = re.findall(r"[^\n]*\n|[^\n]+", fh.read())
             a, b = impl["line"], impl["end_line"]
             src = impl["source"]
             if not src.endswith("\n"):
@@ -450,9 +461,10 @@ class CRunner:
         st = self.stats(lib, sym) if lib is not None else None
         if st is None:
             return {"state": "not imported", "calls": 0, "fallbacks": 0}
-        state = {0: "not built", 2: "unsupported-cpu"}.get(st[0])
+        state = {0: "not built, or edited since its kernel was verified", 2: "unsupported-cpu",
+                 3: "edited since bfa_native/build.py ran"}.get(st[0])
         if state is None:
-            state = "disabled" if st[3] == 2 or (st[3] == 0 and os.environ.get("BFA_DISABLE") == "1") else "native"
+            state = "disabled" if st[3] == 2 else "native"
         return {"state": state, "calls": st[1], "fallbacks": st[2]}
 
     def m_native_status(self, p):

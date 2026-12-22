@@ -169,6 +169,7 @@ pub struct Adapter {
     cmd: Vec<String>,
     root: PathBuf,
     init: J,
+    kernels: bool,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     rx: Option<Receiver<String>>,
@@ -241,8 +242,10 @@ pub fn shell_words(s: &str) -> Vec<String> {
 }
 
 impl Adapter {
-    pub fn start(cmd: Vec<String>, root: &Path, init: J) -> Result<Adapter> {
-        let mut a = Adapter { cmd, root: root.to_path_buf(), init, child: None, stdin: None, rx: None, next_id: 0, info: J::Null, generation: 0 };
+    /// `kernels`: whether functions the project at `root` has kernels for run
+    /// them; false: they run their own code, the reference for everything else.
+    pub fn start(cmd: Vec<String>, root: &Path, init: J, kernels: bool) -> Result<Adapter> {
+        let mut a = Adapter { cmd, root: root.to_path_buf(), init, kernels, child: None, stdin: None, rx: None, next_id: 0, info: J::Null, generation: 0 };
         a.spawn()?;
         Ok(a)
     }
@@ -250,7 +253,13 @@ impl Adapter {
     fn spawn(&mut self) -> Result<()> {
         self.kill();
         let (prog, args) = self.cmd.split_first().ok_or_else(|| anyhow!("empty adapter command"))?;
-        let mut child = Command::new(prog)
+        let mut cmd = Command::new(prog);
+        if self.kernels {
+            cmd.env_remove("BFA_DISABLE");
+        } else {
+            cmd.env("BFA_DISABLE", "1");
+        }
+        let mut child = cmd
             .args(args)
             .current_dir(&self.root)
             .env("PYTHONHASHSEED", "0")

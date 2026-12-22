@@ -46,6 +46,7 @@ import math
 import os
 import re
 
+import bfa_host
 import bfa_lua_parse as P
 
 INT, FLOAT, BOOL = "int", "float", "bool"
@@ -76,7 +77,7 @@ class FileInfo:
     def __init__(self, rel, src):
         self.rel = rel
         self.src = src
-        self.lines = src.splitlines()
+        self.lines = bfa_host.split_lines(src)
         self.chunk = P.parse(src)
         self.declared = P.resolve(self.chunk)
         self.modname = module_name(rel)
@@ -273,6 +274,7 @@ class Translator:
         self.loopv = {}                # Var -> (i0 python name, counter nonneg) for shifted loop variables
         self.consts = {}               # python name -> value
         self.const_names = {}          # python name -> Lua name
+        self.const_py = {}             # Var -> python name
         self.guards = {}               # key -> guard spec
         self.mutated = set()
         self.loops = 0
@@ -619,7 +621,9 @@ class Translator:
         if v.attrib != "const":
             exp = {"int": val} if type(val) is int else {"float": val.hex()}
             self.guard(("upvalue", v.name), [], exp)
-        py = "C_" + v.name
+        if v not in self.const_py:
+            self.const_py[v] = self.fresh("C_" + v.name)
+        py = self.const_py[v]
         self.consts[py] = {"float": val.hex()} if type(val) is float else val
         self.const_names[py] = v.name
         if type(val) is int:

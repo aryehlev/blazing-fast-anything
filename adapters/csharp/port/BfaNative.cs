@@ -14,7 +14,16 @@
 //     uses (/proc/cpuinfo on Linux, sysctl on macOS);
 //   * the kernel library is built: bfa_native/_build/_<symbol>.so (.dylib on
 //     macOS), made by `sh bfa_native/build.sh` from the verified assembly in
-//     kernels/<symbol>/ (kernel.s and the boundary glue, glue.s);
+//     kernels/<symbol>/ (kernel.s and the boundary glue, glue.s) as it is now;
+//   * every method that calls the kernel still has the code it was verified
+//     for: its IL (constants included) hashes to a line of code.txt, which
+//     holds the hashes of what this project's C# compiler makes of the method
+//     in Release and in Debug, and the build keeps next to the library. An
+//     edited method runs its own code until it is ported again; so does a
+//     method compiled to other IL (by another version of the compiler, or
+//     rewritten by a coverage tool), where there is no IL to read (Native
+//     AOT), and where code can change while it runs (hot reload, edit and
+//     continue);
 //   * the library loads, and the project's assembly takes this runtime's
 //     DllImport resolver (an assembly has at most one) with runtime
 //     marshalling enabled.
@@ -32,10 +41,13 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 #if NETCOREAPP3_0_OR_GREATER
 using System.Text.Json;
@@ -187,7 +199,22 @@ namespace BfaNative
                 k.State = "not built";
                 return false;
             }
+            if (!Current(k.Ext))
+            {
+                k.State = "out of date (run sh bfa_native/build.sh)";
+                return false;
+            }
             var asm = holder.Assembly;
+            if (Editable(asm))
+            {
+                k.State = "code can change while it runs (hot reload or a debugger): runs as C#";
+                return false;
+            }
+            if (!Unedited(k.Ext, holder))
+            {
+                k.State = "edited since its kernel was verified (or compiled to other IL): runs as C#";
+                return false;
+            }
             foreach (var a in asm.GetCustomAttributes(false))
             {
                 if (a.GetType().FullName == "System.Runtime.CompilerServices.DisableRuntimeMarshallingAttribute")
@@ -244,6 +271,172 @@ namespace BfaNative
                             return k.Lib;
             }
             return IntPtr.Zero;
+        }
+
+        /// Whether the library was built from the files that are here now (a pull may
+        /// bring a new kernel); true when they were not deployed.
+        static bool Current(string ext)
+        {
+            var src = Path.Combine(dir, "kernels", ext.Substring(1));
+            var kernel = Path.Combine(src, "kernel.s");
+            var glue = Path.Combine(src, "glue.s");
+            var code = Path.Combine(src, "code.txt");
+            var built = Path.Combine(dir, "_build", ext);
+            if (!File.Exists(built + ".code"))
+                return false;
+            if (!File.Exists(kernel) || !File.Exists(glue) || !File.Exists(code))
+                return true;
+            return File.Exists(built + ".stamp") && File.ReadAllText(built + ".code") == File.ReadAllText(code)
+                && File.ReadAllText(built + ".stamp") == File.ReadAllText(kernel) + File.ReadAllText(glue);
+        }
+
+        /// Hot reload and edit and continue replace the code of running methods; a kernel once bound would stay.
+        static bool Editable(Assembly asm)
+        {
+            var d = asm.GetCustomAttribute<DebuggableAttribute>();
+            return d != null && (d.DebuggingFlags & DebuggableAttribute.DebuggingModes.EnableEditAndContinue) != 0
+                && (Debugger.IsAttached || string.Equals(Environment.GetEnvironmentVariable("DOTNET_MODIFIABLE_ASSEMBLIES"),
+                    "debug", StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// Whether every method that calls the kernel (the ported one, and any copy of it)
+        /// has the code the library was verified for.
+#if NET5_0_OR_GREATER
+        [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2070", Justification = NoIl)]
+        [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = NoIl)]
+#endif
+        static bool Unedited(string ext, Type holder)
+        {
+            const BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance
+                | BindingFlags.DeclaredOnly;
+            var known = new HashSet<string>(File.ReadAllLines(Path.Combine(dir, "_build", ext + ".code")));
+            int gate = holder.GetField("On", all).MetadataToken, callers = 0;
+            var types = new List<Type> { holder.DeclaringType };
+            for (int i = 0; i < types.Count; i++)
+            {
+                types.AddRange(types[i].GetNestedTypes(all));
+                foreach (var m in types[i].GetMembers(all))
+                {
+                    var il = m is MethodBase ? ((MethodBase)m).GetMethodBody()?.GetILAsByteArray() : null;
+                    if (il == null || !Reads(il, gate))
+                        continue;
+                    callers++;
+                    if (!known.Contains(Fingerprint((MethodBase)m)))
+                        return false;
+                }
+            }
+            return callers > 0;
+        }
+
+        const string NoIl = "a method whose code is not found, or not as it was, runs that code instead of its kernel";
+
+        static OpCode[] opcodes;
+
+        /// The instruction at `at`: its opcode, where its operand starts, and where the next one is.
+        static int Next(byte[] il, int at, out OpCode op, out int arg)
+        {
+            if (opcodes == null)
+            {
+                var table = new OpCode[512];
+                foreach (var f in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
+                {
+                    var o = (OpCode)f.GetValue(null);
+                    table[(o.Value & 0xff) + (o.Size == 2 ? 256 : 0)] = o;
+                }
+                opcodes = table;
+            }
+            op = il[at] == 0xFE ? opcodes[256 + il[at + 1]] : opcodes[il[at]];
+            arg = at + op.Size;
+            switch (op.OperandType)
+            {
+                case OperandType.InlineNone:
+                    return arg;
+                case OperandType.ShortInlineBrTarget:
+                case OperandType.ShortInlineI:
+                case OperandType.ShortInlineVar:
+                    return arg + 1;
+                case OperandType.InlineVar:
+                    return arg + 2;
+                case OperandType.InlineI8:
+                case OperandType.InlineR:
+                    return arg + 8;
+                case OperandType.InlineSwitch:
+                    return arg + 4 + 4 * BitConverter.ToInt32(il, arg);
+                default:
+                    return arg + 4;
+            }
+        }
+
+        static bool Reads(byte[] il, int field)
+        {
+            OpCode op;
+            for (int at = 0, arg; at < il.Length;)
+            {
+                at = Next(il, at, out op, out arg);
+                if (op == OpCodes.Ldsfld && BitConverter.ToInt32(il, arg) == field)
+                    return true;
+            }
+            return false;
+        }
+
+        /// A hash of what a method does: its signature, locals, exception handlers and IL,
+        /// with the names of what the IL refers to in place of its metadata tokens.
+#if NET5_0_OR_GREATER
+        [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = NoIl)]
+#endif
+        internal static string Fingerprint(MethodBase m)
+        {
+            var body = m.GetMethodBody();
+            var il = body.GetILAsByteArray();
+            var sb = new StringBuilder(Name(m)).Append(body.InitLocals ? " init" : "");
+            foreach (var v in body.LocalVariables)
+                sb.Append('\n').Append(v.LocalType).Append(v.IsPinned ? " pinned" : "");
+            foreach (var h in body.ExceptionHandlingClauses)
+                sb.Append('\n').Append(h.Flags).Append(' ').Append(h.TryOffset).Append(' ').Append(h.TryLength).Append(' ')
+                    .Append(h.HandlerOffset).Append(' ').Append(h.HandlerLength).Append(' ')
+                    .Append(h.Flags == ExceptionHandlingClauseOptions.Clause ? h.CatchType.ToString()
+                        : h.Flags == ExceptionHandlingClauseOptions.Filter ? h.FilterOffset.ToString() : "");
+            OpCode op;
+            for (int at = 0, arg, end; at < il.Length; at = end)
+            {
+                end = Next(il, at, out op, out arg);
+                sb.Append('\n').Append(op.Name).Append(' ');
+                switch (op.OperandType)
+                {
+                    case OperandType.InlineNone:
+                        break;
+                    case OperandType.InlineField:
+                    case OperandType.InlineMethod:
+                    case OperandType.InlineTok:
+                    case OperandType.InlineType:
+                        sb.Append(Name(m.Module.ResolveMember(BitConverter.ToInt32(il, arg))));
+                        break;
+                    case OperandType.InlineString:
+                        sb.Append(m.Module.ResolveString(BitConverter.ToInt32(il, arg)));
+                        break;
+                    case OperandType.InlineSig:
+                        sb.Append(BitConverter.ToString(m.Module.ResolveSignature(BitConverter.ToInt32(il, arg))));
+                        break;
+                    default:
+                        sb.Append(BitConverter.ToString(il, arg, end - arg));
+                        break;
+                }
+            }
+            using (var h = SHA256.Create())
+                return BitConverter.ToString(h.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString())), 0, 16).Replace("-", "").ToLowerInvariant();
+        }
+
+        static string Name(MemberInfo m)
+        {
+            if (m is Type)
+                return m.ToString();
+            var name = m.DeclaringType + "::" + m.Name;
+            if (m is FieldInfo)
+                return name + " " + ((FieldInfo)m).FieldType;
+            var sb = new StringBuilder(name).Append('(');
+            foreach (var p in ((MethodBase)m).GetParameters())
+                sb.Append(p.ParameterType).Append(',');
+            return sb.Append(") ").Append(m is MethodInfo ? ((MethodInfo)m).ReturnType : null).ToString();
         }
 
         static StatsFn Stats(Kernel k)

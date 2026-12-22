@@ -135,6 +135,10 @@ fn csharp_port_is_verified_applied_and_undone() {
     assert_eq!(native, "299 0 native 2 1");
     assert_eq!(disabled, "299 0 disabled (BFA_DISABLE=1) - -");
 
+    p.an_edited_function_runs_its_own_code(["Kernels.cs", "int ClosePairs(", "n = 0", "n = 1000"], &expected, |own| {
+        dotnet(&p.dir, &["run", "-c", "Release"], if own { &[("BFA_DISABLE", "1")] } else { &[] })
+    });
+
     p.expect(&["undo", "--attempt", &attempt], "undone");
     assert_eq!(source_tree(&p.dir), before, "undo must restore the project exactly");
 }

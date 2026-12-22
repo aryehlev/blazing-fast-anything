@@ -611,6 +611,19 @@ def glue_guards():
         expect(ext.stats()[1] == before[1] + 2, "constant guard did not fall back")
         expect(ext.call(7, 3) == samples.int_ops(7, 3), "constant restored")
         expect(ext.stats()[1] == before[1] + 2, "fell back with the original constant")
+        # A constant that already is another one when the kernel is bound (an edited module).
+        ext = built("int_ops", tmp, bind=False)
+        for other in (4, 3.0, True, 1 << 70):
+            samples.K = other
+            try:
+                ext.bind(samples.int_ops, samples.__dict__)
+                raise AssertionError(f"bind accepted K = {other!r}")
+            except RuntimeError as e:
+                expect("`K` changed" in str(e), str(e))
+            finally:
+                samples.K = old
+        ext.bind(samples.int_ops, samples.__dict__)
+        expect(ext.call(7, 3) == samples.int_ops(7, 3) and ext.stats() == (1, 0), "bound with its constant")
         # A builtin the kernel relies on, shadowed by a module global.
         ext = built("reductions", tmp)
         samples.min = lambda xs: 1000

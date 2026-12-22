@@ -13,7 +13,8 @@
 -- A kernel runs only on the platform it was verified for, and only if this
 -- CPU has every instruction-set extension its assembly may use (kernels.json
 -- `target`). Otherwise, or if a kernel is not built or fails to load, or the
--- function is no longer the verified definition, the function stays Lua.
+-- function is no longer the verified definition (its lines in the source file
+-- differ, or the file cannot be read), the function stays Lua.
 -- Code that copied the function into a local before its module finished
 -- loading keeps calling the original.
 --
@@ -126,6 +127,20 @@ local function same_file(source, file)
   return p == file or p:sub(-(#file + 1)) == "/" .. file
 end
 
+-- Whether the function's lines in the file it was loaded from, where it begins at line `at`, are the ones
+-- that were verified.
+local function same_text(source, at, k)
+  local text = read(source:sub(2))
+  if not text then return false end
+  local lines, n = {}, k.line - at  -- line numbers as they were then
+  for line in (text .. "\n"):gmatch("(.-)\r?\n") do
+    n = n + 1
+    if n >= k.first then lines[#lines + 1] = line end
+    if n == k.last then break end
+  end
+  return table.concat(lines, "\n") .. "\n" == k.text
+end
+
 local function install_one(k, tbl, env)
   local fn = k["function"]
   local holder = k.kind == "field" and tbl or env
@@ -140,8 +155,8 @@ local function install_one(k, tbl, env)
     return
   end
   local info = debug.getinfo(orig, "Su")
-  if info.what ~= "Lua" or info.linedefined ~= k.line or info.nparams ~= k.nparams or info.isvararg
-      or not same_file(info.source, k.file) then
+  if info.what ~= "Lua" or info.nparams ~= k.nparams or info.isvararg
+      or not same_file(info.source, k.file) or not same_text(info.source, info.linedefined, k) then
     status[fn] = {state = "changed: not the verified definition"}
     return
   end

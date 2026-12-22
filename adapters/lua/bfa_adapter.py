@@ -362,29 +362,22 @@ class LuaAdapter(bfa_host.HostAdapter):
 
     def port_hook(self, text, hook=None, contract=None, file=None, **_):
         """The hook for `file`: before the chunk's final `return`, else at the end."""
-        if "--- bfa:native" in text:
-            return {"text": text}
         file = (file or (contract or {}).get("adapter", {}).get("file") or "").replace(os.sep, "/")
         depth = file.count("/")
         rel = "../" * depth
         a = (contract or {}).get("adapter") or {}
         table = a.get("table") or "nil"
         block = HOOK.replace("{rel}", rel).replace("{file}", file).replace("{table}", table)
-        try:
-            chunk = bfa_lua_parse.parse(text)
-            last = chunk.body[-1] if chunk.body else None
-        except bfa_lua_parse.LuaSyntaxError:
-            last = None
-        lines = text.splitlines(keepends=True)
-        at = len(lines)
-        if last is not None and last.k == "Return" and lines[last.line - 1].lstrip().startswith("return"):
-            at = last.line - 1
-        head = "".join(lines[:at])
-        if head and not head.endswith("\n"):
-            head += "\n"
-        # One blank line before the block and nothing else: removing the
-        # block and that line gives back the file exactly.
-        return {"text": head + "\n" + block + "".join(lines[at:])}
+
+        def place(lines):
+            try:
+                body = bfa_lua_parse.parse("".join(lines)).body
+            except bfa_lua_parse.LuaSyntaxError:
+                body = []
+            if body and body[-1].k == "Return" and lines[body[-1].line - 1].lstrip().startswith("return"):
+                return body[-1].line - 1
+            return len(lines)
+        return {"text": bfa_host.put_hook(text, block, place)}
 
 
 if __name__ == "__main__":

@@ -119,6 +119,17 @@ def assigned_ids(stmts):
     return out
 
 
+def stores_elements(stmts):
+    """Does anything in stmts assign an element (xs[i] = , op=, ++, a range target)?"""
+    for n in walk(stmts):
+        k = n.get("k")
+        targets = n["lhs"] if k == "AssignStmt" else [n["x"]] if k == "IncDecStmt" \
+            else [n.get("key"), n.get("value")] if k == "RangeStmt" else []
+        if any((unparen(t) or {}).get("k") == "IndexExpr" for t in targets):
+            return True
+    return False
+
+
 class Translator:
     def __init__(self, fn, gotypes):
         self.fn = fn
@@ -348,6 +359,27 @@ class Translator:
             return f"(~{a})", t
         self.fail(e, f"unary {op} on {t}")
 
+    def find_products(self, body):
+        """The variables that may hold a product, however it reaches them (`p := a * b`, `var p = a * b`,
+        `p *= a`, `p = -q`, `p = q`): Go fuses across statements, so the fusion check follows them."""
+        pairs = []
+        for n in walk(body):
+            k = n.get("k")
+            if k == "AssignStmt" and n["tok"] in ("=", ":=") and len(n["lhs"]) == len(n["rhs"]):
+                pairs += [((unparen(t).get("obj") or {}).get("id"), r) for t, r in zip(n["lhs"], n["rhs"])
+                          if unparen(t).get("k") == "Ident"]
+            elif k == "AssignStmt" and n["tok"] == "*=" and unparen(n["lhs"][0]).get("k") == "Ident":
+                t = unparen(n["lhs"][0])
+                if self.gotype(t) == "float64":
+                    self.products.add((t.get("obj") or {}).get("id"))
+            elif k == "ValueSpec" and len(n.get("values") or []) == len(n["names"]):
+                pairs += [(nm["id"], r) for nm, r in zip(n["names"], n["values"])]
+        while True:
+            new = {i for i, r in pairs if i and i not in self.products and self.is_product(r)}
+            if not new:
+                return
+            self.products |= new
+
     def is_product(self, e):
         e = unparen(e)
         if not e:
@@ -566,6 +598,21 @@ class Translator:
             return f"{p}[{self.index(t['index'], p)}]", elem_type(self.params[p])
         self.fail(node, "unsupported assignment target")
 
+    def check_target_order(self, s, lhs):
+        """Go evaluates every index on the left before it assigns anything; the
+        lowering evaluates each target's index as it stores, left to right."""
+        changed, stored = set(), False
+        for t in map(unparen, lhs):
+            if t.get("k") == "Ident":
+                changed.add((t.get("obj") or {}).get("id"))
+            elif t.get("k") == "IndexExpr":
+                for n in walk(t["index"]):
+                    if n.get("k") == "Ident" and (n.get("obj") or {}).get("id") in changed \
+                            or stored and n.get("k") == "IndexExpr":
+                        self.fail(s, "an assignment that changes a value its own left side then indexes with: "
+                                     "write it as separate statements")
+                stored = True
+
     def assign(self, s, ind):
         ln = s.get("l")
         tok = s["tok"]
@@ -575,6 +622,8 @@ class Translator:
         if tok in ("=", ":="):
             vals = [self.ex(r)[0] for r in rhs]
             targets = []
+            if len(lhs) > 1:
+                self.check_target_order(s, lhs)
             for t in lhs:
                 u = unparen(t)
                 if u.get("k") == "Ident" and u["name"] == "_":
@@ -587,9 +636,6 @@ class Translator:
             pairs = [(t, v) for t, v in zip(targets, vals) if t is not None]
             if not pairs:
                 return
-            for t, r in zip(lhs, rhs):
-                if self.is_product(r) and unparen(t).get("k") == "Ident":
-                    self.products.add((unparen(t).get("obj") or {}).get("id"))
             if len(pairs) == 1:
                 self.emit(ind, f"{pairs[0][0]} = {pairs[0][1]}", ln)
             else:
@@ -686,9 +732,13 @@ class Translator:
         return False
 
     def invariant(self, e, body):
-        """Free of calls (but len) and of variables the body assigns."""
+        """Free of calls (but len), of variables the body assigns and, when the
+        body stores to any slice, of elements (slices may share memory)."""
         changed = assigned_ids(body)
+        stores = stores_elements(body)
         for n in walk(e):
+            if stores and n.get("k") == "IndexExpr":
+                return False
             if n.get("k") == "CallExpr" and not (n["fun"].get("name") == "len"
                                                  and (n["fun"].get("obj") or {}).get("kind") == "builtin"):
                 return False
@@ -715,7 +765,8 @@ class Translator:
         elif post["k"] == "AssignStmt" and post["tok"] in ("+=", "-=") and is_var(post["lhs"][0], vid) \
                 and "c" in post["rhs"][0] and int(post["rhs"][0]["c"]["v"]) == 1:
             step = 1 if post["tok"] == "+=" else -1
-        if step is None or vid in assigned_ids(s["body"]) or not self.invariant(cond["y"], s["body"]):
+        if step is None or vid in assigned_ids(s["body"]) or not self.invariant(cond["y"], s["body"]) \
+                or any(is_var(n, vid) for n in walk(cond["y"])):
             return None
         op = cond["op"]
         if (step == 1 and op not in ("<", "<=")) or (step == -1 and op not in (">", ">=")):
@@ -841,13 +892,7 @@ def translate(fn):
         if ret_go not in SCALAR:
             raise Unsupported(f"the result has type {ret_go}: supported are int, int64, int32, float64 and bool")
         ret = SCALAR[ret_go]
-    # products assigned to variables anywhere (for the fusion check)
-    for n in walk(fn["body"]):
-        if n.get("k") == "AssignStmt" and len(n["lhs"]) == len(n["rhs"]):
-            for t, r in zip(n["lhs"], n["rhs"]):
-                r = unparen(r)
-                if r and r.get("k") == "BinaryExpr" and r.get("op") == "*" and r.get("t") == "float64":
-                    tr.products.add((unparen(t).get("obj") or {}).get("id"))
+    tr.find_products(fn["body"])
     if results and results[0]["name"] and results[0]["name"] != "_":
         ident = {"k": "Ident", "name": results[0]["name"], "obj": {"kind": "var", "id": results[0]["id"],
                                                                    "type": ret_go}, "t": ret_go}
@@ -868,6 +913,6 @@ def translate(fn):
         if ln:
             line_map[len(lines)] = ln
     py = "\n".join(lines) + "\n"
-    info = {"fusable": sorted({x for x in tr.fusable if x}), "ret_go": ret_go,
+    info = {"fused_line": sorted({x for x in tr.fusable if x}), "ret_go": ret_go,
             "go_params": [p.pop("go") for p in params]}
     return py, params, ret, line_map, info

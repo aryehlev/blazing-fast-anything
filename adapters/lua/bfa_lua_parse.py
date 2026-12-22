@@ -202,12 +202,12 @@ def lex(src):
             return toks
         c = src[i]
         start = i
-        if c.isalpha() or c == "_":
+        if c == "_" or c.isascii() and c.isalpha():
             m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", src[i:])
             w = m.group(0)
             i += len(w)
             toks.append(Tok("kw" if w in KEYWORDS else "name", w, line, start, i))
-        elif c.isdigit() or (c == "." and i + 1 < n and src[i + 1].isdigit()):
+        elif c in "0123456789" or (c == "." and i + 1 < n and src[i + 1] in "0123456789"):
             if src.startswith(("0x", "0X"), i):
                 m = re.match(r"0[xX](?:[0-9a-fA-F]*\.?[0-9a-fA-F]*)(?:[pP][+-]?[0-9]+)?", src[i:])
             else:

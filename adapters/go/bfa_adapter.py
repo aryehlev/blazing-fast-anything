@@ -262,8 +262,8 @@ class GoAdapter(bfa_host.HostAdapter):
     def analyze(self, function):
         data, pkg, fn = self._find(function)
         with open(os.path.join(self.root, fn["file"]), encoding="utf-8", errors="replace") as fh:
-            lines = fh.read().splitlines()
-        source = "\n".join(lines[fn["line"] - 1:fn["end_line"]]) + "\n"
+            lines = bfa_host.split_lines(fh.read())
+        source = bfa_host.strip_hooks("\n".join(lines[fn["line"] - 1:fn["end_line"]]) + "\n")
         try:
             if pkg["name"] == "main":
                 raise front.Unsupported("functions of package main cannot be called from a test harness or "
@@ -280,6 +280,10 @@ class GoAdapter(bfa_host.HostAdapter):
             if "/internal/" in "/" + pkg["dir"].replace(os.sep, "/") + "/" and \
                     not pkg["dir"].replace(os.sep, "/").startswith("internal"):
                 raise front.Unsupported("a nested internal package cannot be imported by the test harness")
+            after = lines[fn["body_line"] - 1].encode()[fn["lbrace_col"]:].strip()
+            if after and not after.startswith(b"//"):
+                raise front.Unsupported(f"line {fn['body_line']}: the body's `{{` must end its line (the port adds "
+                                        "its block on the next line); reformat with gofmt, one statement per line")
             py, params, ret, line_map, info = front.translate(fn)
         except front.Unsupported as e:
             raise ValueError(f"{function}: {e}")
@@ -312,7 +316,8 @@ class GoAdapter(bfa_host.HostAdapter):
                 "body_line": fn["body_line"],
                 "go_params": info["go_params"],
                 "ret_go": info["ret_go"],
-                "fusable": info["fusable"],
+                "fused_line": info["fused_line"],
+                "const_checks": const_checks(fn.get("body"), data["module"]),
                 "port_import": port_import,
             },
         }
@@ -323,9 +328,9 @@ class GoAdapter(bfa_host.HostAdapter):
 
     def _lower(self, contract, target):
         a = contract["adapter"]
-        if target.arch == "aarch64" and a.get("fusable"):
+        if target.arch == "aarch64" and a.get("fused_line"):
             raise bfa_lower.Unsupported(
-                f"line {a['fusable'][0]}: on arm64 the Go compiler fuses a float64 product and an addition into "
+                f"line {a['fused_line'][0]}: on arm64 the Go compiler fuses a float64 product and an addition into "
                 "one FMA instruction (one rounding); the kernel would round twice. Write float64(x*y) + z to "
                 "make Go round the product, or keep this function in Go on arm64")
         return super()._lower(contract, target)
@@ -462,6 +467,7 @@ class GoAdapter(bfa_host.HostAdapter):
         if port_present and funcs:
             imp += f"\tbfaport {json.dumps(self._port_import(data))}\n"
         gen = ("package main\n\nimport (\n" + imp + ")\n\n"
+               "var _ *bn.Kernel  // used even when no function here has a kernel\n\n"
                "func init() {\n"
                + ("\tnativePresent = true\n\tportStatus = bfaport.Status\n" if port_present and funcs else
                   f"\tnativePresent = {'true' if port_present else 'false'}\n")
@@ -634,41 +640,47 @@ class GoAdapter(bfa_host.HostAdapter):
         return {"files": files, "hook": HOOK, "build": "build.go"}
 
     def port_hook(self, text, hook=None, contract=None, file=None, **_):
-        """Two blocks: the import and the kernel variable after the file's
-        imports, and the call at the top of the function's body."""
+        """Two blocks: the import, the file's own text and the kernel variable after the
+        file's imports, and the call at the top of the function's body."""
         if contract is None:
             raise ValueError("the Go hook needs the function's contract")
         a = contract["adapter"]
         name = a["qualname"]
         var = f"bfa_k_{name}"
-        lines = text.split("\n")
+        lines = bfa_host.drop_hooks(text, lambda b: f"bfa_k := {var};" in b).split("\n")
         # the function, found again in this text (an earlier hook may have moved it)
         pat = re.compile(r"^func\s+" + re.escape(name) + r"\s*[(\[]")
         at = [i for i, line in enumerate(lines) if pat.match(line)]
         if len(at) != 1:
             raise ValueError(f"cannot find func {name} in {file}")
-        i = at[0]
-        depth_line = i
-        while depth_line < len(lines) and not lines[depth_line].rstrip().endswith("{"):
-            depth_line += 1
-        if depth_line >= len(lines):
+        # the line that opens the body: as far below `func` as the contract says
+        depth_line = at[0] + a["body_line"] - a["line"]
+        if depth_line >= len(lines) or not re.search(r"\{\s*(//.*)?$", lines[depth_line]):
             raise ValueError(f"cannot find the body of {name} in {file}")
-        if depth_line + 1 < len(lines) and BEGIN in lines[depth_line + 1]:
-            return {"text": text}   # already hooked
         gts = a["go_params"]
         args = [p["name"] for p in contract["params"]]
         ret = a.get("ret_go")
-        block = [f"\t{BEGIN}delete this block to stop using the native kernel) ---",
-                 f"\tif bfa_k := {var}; bfa_k != nil {{",
+        checks = "".join(f" && {x}" for x in a.get("const_checks") or [])
+        block = [f"\t{BEGIN}delete this block to stop using the native kernel; an edited function runs its own "
+                 "code until it is ported again) ---",
+                 f"\tif bfa_k := {var}; bfa_k != nil{checks} {{",
                  "\t\tvar bfa_f bfa_native.Frame"]
         block += frame_lines(contract["params"], gts, args, "\t\t")
         block += ["\t\tif bfa_k.Call(&bfa_f) {",
                   f"\t\t\treturn bfa_f.{GETTER[ret]}()" if ret else "\t\t\treturn",
                   "\t\t}", "\t}", f"\t{END}"]
         lines[depth_line + 1:depth_line + 1] = block
-        decl = f"var {var} = bfa_native.Load({json.dumps(contract['function'])}, {json.dumps(contract['symbol'])})"
+        function = lines[at[0]:at[0] + contract["source"].count("\n") + len(block)]
+        base = os.path.basename(file or a["file"])
+        src = "bfa_src_" + re.sub(r"\W", "_", base[:-3])
+        if src != "bfa_src_" + base[:-3]:
+            src += "_" + hashlib.sha1(base.encode()).hexdigest()[:6]
+        decl = (f"var {var} = bfa_native.Load({json.dumps(contract['function'])}, {json.dumps(contract['symbol'])}, "
+                f"{src})")
         begin_top = [k for k, line in enumerate(lines) if line.startswith(BEGIN)]
-        if begin_top:
+        if decl in lines:
+            pass    # ported before
+        elif begin_top:
             k = begin_top[0]
             while not lines[k].startswith(END):
                 k += 1
@@ -677,9 +689,44 @@ class GoAdapter(bfa_host.HostAdapter):
             at = import_end(lines)
             top = [(f"{BEGIN}delete this block, and the blocks at the top of the ported functions, to stop "
                     "using native kernels) ---"),
-                   f"import bfa_native {json.dumps(a['port_import'])}", "", decl, "", END]
+                   'import _ "embed"', f"import bfa_native {json.dumps(a['port_import'])}", "",
+                   "// The text of this file: an edited function runs its own code until it is ported again.",
+                   "//", f"//go:embed {base if re.fullmatch(r'[^\s\"`]+', base) else json.dumps(base)}",
+                   f"var {src} string", "", decl, "", END]
             lines[at:at] = [""] + top
-        return {"text": "\n".join(lines)}
+        return {"text": "\n".join(lines),
+                "function": "\n".join(line.rstrip("\r") for line in function) + "\n"}
+
+
+def const_checks(body, module):
+    """Go conditions that hold while the package constants the kernel has built in keep their values."""
+    out = {}
+    stack = [body]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, list):
+            stack.extend(x)
+            continue
+        if not isinstance(x, dict):
+            continue
+        o = x.get("obj") or {}
+        if x.get("k") in ("Ident", "SelectorExpr") and o.get("kind") == "const" and o.get("global"):
+            name = x.get("name")
+            if x["k"] == "SelectorExpr":
+                pkg = x.get("pkg") or ""
+                if "." not in pkg.split("/")[0] and pkg != module and not pkg.startswith(module + "/"):
+                    continue  # the standard library's
+                name = f"{x['x']['name']}.{x['sel']}"
+            c = o["c"]
+            if c["kind"] == "bool":
+                out[name] = name if c["v"] else f"!{name}"
+            elif c["kind"] == "int":
+                out[name] = f"{name} == {c['v']}"
+            elif c["kind"] == "float":
+                out[name] = f"float64({name}) == {c['v']}"
+            continue
+        stack.extend(v for k, v in x.items() if k != "obj")
+    return [out[k] for k in sorted(out)]
 
 
 def go_list(xs):

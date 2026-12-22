@@ -67,7 +67,7 @@ def generate(contract, ext, target):
     fb, fb_free = f.label(), f.label()
     bump(calls)
     args = list(f.params)
-    kargs, lens, bufs, writeback = [], {}, [], []
+    kargs, lens, muts = [], {}, []
     for p in params:
         t, name = p["type"], p["name"]
         d = domain.get(name)
@@ -91,18 +91,21 @@ def generate(contract, ext, target):
             G.loop(f, n, check)
         lens[name] = n
         if t.startswith("mut_"):
-            buf = f.var(I, f"buf_{name}")
-            f.li(0, d=buf)
-            bufs.append(buf)
-            nbytes = f.alui("mul", n, size) if size != 1 else f.copy(n)
-            f.mov(buf, f.call("malloc", [f.alui("add", nbytes, 8)], ret=I))
-            f.bri("eq", buf, 0, fb_free)
-            f.call("memcpy", [buf, ptr, nbytes])
-            writeback.append((ptr, buf, nbytes))
-            kargs += [buf, n]
-        else:
-            kargs += [ptr, n]
-    G.equal_len(f, contract, lens, fb_free)
+            muts.append((len(kargs), name, ptr, n, size))
+        kargs += [ptr, n]
+    G.equal_len(f, contract, lens, fb)
+    # Copies only once every check has passed: nothing to free before this point.
+    bufs = [f.var(I, f"buf_{name}") for _, name, _, _, _ in muts]
+    for buf in bufs:
+        f.li(0, d=buf)
+    writeback = []
+    for (at, _, ptr, n, size), buf in zip(muts, bufs):
+        nbytes = f.alui("mul", n, size) if size != 1 else f.copy(n)
+        f.mov(buf, f.call("malloc", [f.alui("add", nbytes, 8)], ret=I))
+        f.bri("eq", buf, 0, fb_free)
+        f.call("memcpy", [buf, ptr, nbytes])
+        writeback.append((ptr, buf, nbytes))
+        kargs[at] = buf
     if ret != "void":
         kargs.append(args.pop(0))
     st = f.call(contract["symbol"], kargs, ret=I)

@@ -85,6 +85,10 @@ print(a, b, c, st.state, after.calls, after.fallbacks, debug.getinfo(K.close_pai
     assert_eq!(off.trim(), "299\t44850\t0\tnil\tnil\tLua", "BFA_DISABLE=1 leaves the function alone");
     assert_eq!(p.run("lua", &["test/kernels_test.lua"]).trim(), "ok");
 
+    p.an_edited_function_runs_its_own_code(["kernels.lua", "function M.close_pairs", "n = 0", "n = 1000"], &expected, |own| {
+        p.run_as(own, "lua", &["workload.lua"])
+    });
+
     p.expect(&["undo", "--attempt", &attempt], "undone");
     assert_eq!(tree(&p.dir), before, "undo must restore the project exactly");
 }

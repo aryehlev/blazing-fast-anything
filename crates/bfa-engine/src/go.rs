@@ -16,7 +16,7 @@ use crate::codegen::Candidate;
 use crate::config::Config;
 use crate::lab::Lab;
 use crate::model::{Attempt, Evidence, Session, Strategy};
-use crate::ops::{brief, new_attempt, resolve_focus, verify_attempt, Ctx, Response};
+use crate::ops::{add_targets, brief, new_attempt, resolve_focus, verify_attempt, Ctx, Response};
 use crate::port;
 use crate::proc;
 use crate::verify::{decode_cases, Replayer};
@@ -87,6 +87,8 @@ struct Run<'a> {
     cfg: Config,
     s: Session,
     results: Vec<(Attempt, Evidence)>,
+    /// Functions ported before, with the very kernel the lab found again.
+    kept: Vec<String>,
     notes: Vec<String>,
     separate: bool,
     runs: Option<usize>,
@@ -137,7 +139,13 @@ impl Run<'_> {
             let a = new_attempt(run.cx, &mut run.s, strategy, focus, true)?;
             let ws = run.cx.store.workspace(&run.s.id, &a.id);
             let kernels: Vec<(Contract, Candidate)> = group.iter().map(|g| (g.0.clone(), g.1.clone())).collect();
-            port::write(&ws, lab, &kernels)?;
+            let notes = port::write(&ws, lab, &kernels)?;
+            run.notes.extend(notes);
+            if run.cx.store.draft_patch(&run.s.id, &a.id)?.0.is_empty() {
+                run.cx.store.drop_attempt(&mut run.s, &a.id)?;
+                run.kept.extend(a.focus);
+                return Ok(Decision::Verified);
+            }
             let b = brief(run.cx, &run.cfg, &run.s, &a, None)?;
             std::fs::write(run.cx.store.attempt_dir(&run.s.id, &a.id).join("BRIEF.md"), b)?;
             run.verify(a)
@@ -162,7 +170,7 @@ impl Run<'_> {
     fn same(&mut self, f: &str, opts: &GoOpts) -> Result<bool> {
         let sid = self.s.id.clone();
         let lab_dir = self.cx.store.session_dir(&sid).join("lab");
-        let mut rep = Replayer::start(&self.cx.store, &self.cfg, &lab_dir)?;
+        let mut rep = Replayer::start(&self.cx.store, &self.cfg, &lab_dir, false)?;
         let src = rep.call("function_source", json!({"function": f}), 60)?;
         let file = src["file"].as_str().unwrap_or_default().to_string();
         let qual = f.strip_prefix(&format!("{}.", file.trim_end_matches(".py").trim_end_matches("/__init__").replace('/', "."))).unwrap_or(f).to_string();
@@ -263,26 +271,35 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
     let cfg = cx.cfg()?;
     let _lock = cx.store.lock()?;
     let sid = cx.store.resolve_session(session)?;
-    let s = cx.store.load_session(&sid)?;
+    let mut s = cx.store.load_session(&sid)?;
     let mode = if opts.mode.is_empty() { "auto" } else { opts.mode.as_str() };
     let limit = if opts.limit == 0 { 3 } else { opts.limit };
     let focus: Vec<String> = if opts.focus.is_empty() {
-        s.targets.iter().take(limit).map(|t| t.function.clone()).collect()
+        s.targets.iter().filter(|t| !t.ported).take(limit).map(|t| t.function.clone()).collect()
     } else {
         opts.focus.iter().map(|f| resolve_focus(&s, f)).collect::<Result<_>>()?
     };
     if focus.is_empty() {
-        bail!("no targets: the scan found no portable hot functions (see `bfa context`, or pass --focus)");
+        if s.targets.is_empty() {
+            bail!("no targets: the scan found no portable hot functions (see `bfa context`, or pass --focus)");
+        }
+        bail!("every hot function the scan found is ported already (see `bfa context`, or pass --focus)");
     }
-    let mut run = Run { cx, cfg: cfg.clone(), s, results: vec![], notes: vec![], separate: opts.separate, runs: opts.runs };
+    add_targets(cx, &cfg, &mut s, &focus)?;
+    let mut run = Run { cx, cfg: cfg.clone(), s, results: vec![], kept: vec![], notes: vec![], separate: opts.separate, runs: opts.runs };
     let mut done: Vec<String> = vec![];
     if mode == "port" || mode == "auto" {
         let eligible: Vec<String> =
             focus.iter().filter(|f| cfg.native.enabled && run.s.targets.iter().any(|t| &t.function == *f && t.native)).cloned().collect();
         for f in focus.iter().filter(|f| !eligible.contains(f)) {
             if mode == "port" {
-                let why =
-                    run.s.targets.iter().find(|t| &t.function == f).and_then(|t| t.native_reason.clone()).unwrap_or_else(|| "not a scanned target".into());
+                let why = run
+                    .s
+                    .targets
+                    .iter()
+                    .find(|t| &t.function == f)
+                    .and_then(|t| t.native_reason.clone())
+                    .unwrap_or_else(|| "[native] enabled is off in bfa.toml".into());
                 run.notes.push(format!("{f}: not eligible for a native port ({})", why.lines().next().unwrap_or("")));
             }
         }
@@ -319,10 +336,12 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
         "verified"
     } else if run.results.iter().any(|(_, e)| e.conclusion.decision == Decision::Inconclusive) {
         "inconclusive"
-    } else if run.results.is_empty() {
-        "needs-input"
-    } else {
+    } else if !run.results.is_empty() {
         "rejected"
+    } else if !run.kept.is_empty() {
+        "ready"
+    } else {
+        "needs-input"
     };
     let summary = match best {
         Some((a, e)) => format!(
@@ -331,6 +350,7 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
             e.conclusion.level.map(|l| format!(" at {l}")).unwrap_or_default(),
             e.timings.iter().map(|t| format!("{} {:.2}x", t.workload, t.gain)).collect::<Vec<_>>().join(", ")
         ),
+        None if run.results.is_empty() && !run.kept.is_empty() => format!("{}: ported already, with this very kernel", run.kept.join(", ")),
         None if run.results.is_empty() => format!("no attempt could be made{}", run.notes.first().map(|n| format!(": {n}")).unwrap_or_default()),
         None => format!("{} attempt(s), none verified", run.results.len()),
     };

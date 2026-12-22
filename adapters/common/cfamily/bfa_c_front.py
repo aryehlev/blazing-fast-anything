@@ -34,7 +34,8 @@ const is a `slice<T>`, a pointer the function writes through is a
 `mut_slice<T>`; T is `double`, `int`, `long` / `long long` / `int64_t` or
 `unsigned char` / `uint8_t`. In C++, `std::span<T>` and
 `std::vector<T>` (by const reference or reference, never resized) are
-slices too, with `.size()` their length.
+slices too, with `.size()` their length. T may be spelled through the
+project's own typedefs.
 """
 
 import bisect
@@ -206,7 +207,8 @@ def run_clang(clang, flags, path, name, cwd, cxx, text=None):
                          "-Xclang", "-ast-dump-filter", "-Xclang", name] + flags + \
         ["-iquote", os.path.dirname(path), "-x", "c++" if cxx else "c", "-" if text is not None else path]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, cwd=cwd, input=text)
+        r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=300, cwd=cwd,
+                           input=text)
     except FileNotFoundError:
         raise Unsupported(f"`{clang[0]}` is not installed: the {'C++' if cxx else 'C'} front-end parses with clang "
                           "(set BFA_CLANG to another clang)")
@@ -223,7 +225,27 @@ def run_clang(clang, flags, path, name, cwd, cxx, text=None):
             break
         o, i = dec.raw_decode(s, i)
         objs.append(o)
+    if text is not None and not text.isascii():
+        char_offsets(objs, text)
     return objs
+
+
+def char_offsets(objs, text):
+    """clang counts bytes; the rest of the front-end indexes `text`: convert every offset in place."""
+    at = []
+    for i, ch in enumerate(text):
+        at += [i] * len(ch.encode("utf-8", "surrogatepass"))
+    at.append(len(text))
+    stack = list(objs)
+    while stack:
+        x = stack.pop()
+        if isinstance(x, dict):
+            o = x.get("offset")
+            if isinstance(o, int):
+                x["offset"] = at[min(o, len(at) - 1)]
+            stack.extend(x.values())
+        elif isinstance(x, list):
+            stack.extend(x)
 
 
 def kids(n):
@@ -255,37 +277,64 @@ def scalar_kind(t):
     return SCALARS.get(s)
 
 
-def pointer_elem(t):
-    """(elem kind, const?) of `T *` (with T one of ELEMS), else None."""
-    s = qtype(t).strip()
-    m = re.match(r"^(.*?)\s*\*\s*((?:const|restrict|__restrict__|__restrict|\s)*)$", s)
+def pointee(t):
+    """(T, const?) of `T *`, else None."""
+    m = re.match(r"^(.*?)\s*\*\s*((?:const|restrict|__restrict__|__restrict|\s)*)$", qtype(t).strip())
     if not m or "*" in m.group(1) or "(" in m.group(1) or "volatile" in m.group(1):
         return None
-    pointee = m.group(1)
-    is_const = bool(re.search(r"\bconst\b", pointee))
-    e = ELEMS.get(bare(pointee))
-    return (e, is_const) if e else ("?" + bare(pointee), is_const)
+    return bare(m.group(1)), bool(re.search(r"\bconst\b", m.group(1)))
 
 
 CXX_SEQ = re.compile(r"^(const\s+)?std::(?:__\w+::)?(span|vector)<\s*(const\s+)?([\w :]+?)\s*(?:,[^<>]*(?:<[^<>]*>)?[^<>]*)?>"
                      r"\s*(&)?\s*$")
 
 
-def cxx_seq(t):
-    """(elem kind, const?, container, by_ref) for std::span<T> / std::vector<T> [&], else None."""
-    for s in (qtype(t), (t or {}).get("qualType") or ""):
+def cxx_seq(t, names):
+    """(T, const?, container, by reference?) for std::span<T> / std::vector<T> [&], else None."""
+    written = (t or {}).get("qualType") or ""
+    alias = re.match(r"^(const\s+)?([\w:]+)(\s*&)?$", written)
+    seen_through = f"{alias.group(1) or ''}{names.get(alias.group(2), '')}{alias.group(3) or ''}" if alias else ""
+    for s in (qtype(t), written, seen_through):
         m = CXX_SEQ.match(s.strip())
         if m:
-            cont = m.group(2)
-            outer_const = bool(m.group(1))
-            inner_const = bool(m.group(3))
-            by_ref = bool(m.group(5))
-            if cont == "vector" and not by_ref:
-                return ("by value", True, cont, False)
-            e = ELEMS.get(bare(m.group(4))) or ELEMS.get(TYPEDEFS.get(bare(m.group(4)), ""))
-            const = inner_const if cont == "span" else outer_const
-            return (e or "?" + bare(m.group(4)), const, cont, by_ref)
+            const = m.group(3) if m.group(2) == "span" else m.group(1)
+            return bare(m.group(4)), bool(const), m.group(2), bool(m.group(5))
     return None
+
+
+def aliases(decl):
+    """{name: the type it stands for} for the typedefs and aliases of the function's scalars and arrays."""
+    out = {}
+    stack = [decl]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, dict):
+            real = x.get("desugaredQualType")
+            if real:
+                out[bare(x["qualType"])] = \
+                    re.sub(r"\s*\b(const|restrict|__restrict)$", "", real) if "*" in real else bare(real)
+            stack.extend(x.values())
+        elif isinstance(x, list):
+            stack.extend(x)
+    return out
+
+
+def element(t, decl, pid, names):
+    """The type of an array's elements, seen through typedefs: `t` as the parameter `pid` spells it."""
+    if t in ELEMS:
+        return t
+    indexed = ""
+    stack = [decl]
+    while stack and not indexed:
+        x = stack.pop()
+        if x.get("kind") in ("ArraySubscriptExpr", "CXXOperatorCallExpr") and len(kids(x)) > 1:
+            base = kids(x)[-2]
+            while base.get("kind") in ("ImplicitCastExpr", "ParenExpr") and kids(base):
+                base = kids(base)[0]
+            if (base.get("referencedDecl") or {}).get("id") == pid:
+                indexed = bare(qtype(x.get("type")))
+        stack.extend(kids(x))
+    return next((r for r in (names.get(t), indexed, TYPEDEFS.get(t)) if r in ELEMS), t)
 
 
 # ============================================================ translation
@@ -469,7 +518,15 @@ class Fn:
         return str(v), k
 
     def e_CharacterLiteral(self, n):
-        return str(int(n["value"])), self.kind_of(n)
+        v = int(n["value"])
+        if bare(qtype(n.get("type"))) == "char":  # C++; in C it is an int
+            if v > 127:
+                self.fail(n, f"`{self.src(n)}`, a character outside ASCII (its sign depends on the platform)")
+            return str(v), "u8"
+        k = self.kind_of(n)
+        if k in SIGNED and v > RANGES[k][1]:
+            v -= 1 << 32  # clang prints '\xff' (an int of value -1) unsigned
+        return (f"({v})" if v < 0 else str(v)), k
 
     def e_CXXBoolLiteralExpr(self, n):
         return ("True" if n.get("value") else "False"), "bool"
@@ -727,7 +784,7 @@ class Fn:
         sl = self.seq_of(base)
         return self.index_py(sl, idx), sl["kind"]
 
-    # C++ containers: v[i], v.size(), v.data() is declined
+    # C++ containers: v[i], v.size(), v.empty()
     def e_CXXOperatorCallExpr(self, n):
         ks = kids(n)
         callee = ks[0] if ks else {}
@@ -740,10 +797,10 @@ class Fn:
 
     def e_CXXMemberCallExpr(self, n):
         m = kids(n)[0] if kids(n) else {}
-        if m.get("kind") == "MemberExpr" and m.get("name") == "size" and not kids(n)[1:]:
-            sl = self.seq_of(kids(m)[0])
-            return f"len({sl['py']})", self.kind_of(n)
-        self.fail(n, f"`{self.src(n)}` (only .size() of a span or vector is supported)")
+        if m.get("kind") == "MemberExpr" and m.get("name") in ("size", "empty") and not kids(n)[1:]:
+            length = f"len({self.seq_of(kids(m)[0])['py']})"
+            return (length if m["name"] == "size" else f"({length} == 0)"), self.kind_of(n)
+        self.fail(n, f"`{self.src(n)}` (only .size() and .empty() of a span or vector are supported)")
 
     # ------------------------------------------------------------ statements
     def stmts(self, n, ind):
@@ -1268,31 +1325,35 @@ class Fn:
         return "\n".join(lines) + "\n", line_map
 
 
-def signature(decl, text, cxx):
-    """Parameters with their roles (slice / len / scalar), and the result kind."""
-    fn_type = qtype(decl.get("type"))
-    if "..." in fn_type:
-        raise Unsupported("variadic function")
-    if decl.get("variadic"):
-        raise Unsupported("variadic function")
-    ret_t = fn_type.split("(")[0].strip()
+def signature_return(decl):
+    """The type the function returns, seen through a typedef."""
+    ret_t = qtype(decl.get("type")).split("(")[0].strip()
     if bare(ret_t) not in SCALARS and bare(ret_t) != "void":
-        # a typedef: its canonical type is on the value a return statement converts
+        # its canonical type is on the value a return statement converts
         stack = [decl]
         while stack:
             x = stack.pop()
             if x.get("kind") == "ReturnStmt" and kids(x):
                 t = kids(x)[0].get("type") or {}
                 if (t.get("qualType") or "").strip() == ret_t and t.get("desugaredQualType"):
-                    ret_t = t["desugaredQualType"]
-                    break
+                    return t["desugaredQualType"]
             stack.extend(kids(x))
-        ret_t = TYPEDEFS.get(bare(ret_t), ret_t)
+    return TYPEDEFS.get(bare(ret_t), ret_t)
+
+
+def signature(decl, cxx):
+    """Parameters with their roles (slice / len / scalar), the result's kind and type, and what the
+    typedefs of the function stand for."""
+    fn_type = qtype(decl.get("type"))
+    if "..." in fn_type:
+        raise Unsupported("variadic function")
+    if decl.get("variadic"):
+        raise Unsupported("variadic function")
+    ret_t = signature_return(decl)
     ret_kind = None if bare(ret_t) == "void" else SCALARS.get(bare(ret_t))
     if ret_kind is None and bare(ret_t) != "void":
         raise Unsupported(f"returns {ret_t}; the kernel returns void, double, bool or a 32/64-bit integer")
-    if ret_kind == "u8":
-        ret_kind = "u8"
+    names = aliases(decl)
     params = []
     plist = [k for k in kids(decl) if k.get("kind") == "ParmVarDecl"]
     run = []
@@ -1301,25 +1362,26 @@ def signature(decl, text, cxx):
         if not name:
             raise Unsupported("an unnamed parameter")
         t = p.get("type")
-        pe = pointer_elem(t) if not cxx or "std::" not in qtype(t) else None
-        cs = cxx_seq(t) if cxx else None
-        if cs:
-            e, const, cont, by_ref = cs
-            if e == "by value":
+        cs = cxx_seq(t, names) if cxx else None
+        pe = pointee(t) if not cs else None
+        if cs or pe:
+            spelled, const = (cs or pe)[:2]
+            e = element(spelled, decl, p["id"], names)
+            if cs and cs[2] == "vector" and not cs[3]:
                 raise Unsupported(f"`{name}` is a std::vector passed by value (pass a const reference or a span)")
-            if e.startswith("?"):
-                raise Unsupported(f"`{name}` holds {e[1:]}; arrays of double, int, long and unsigned char are supported")
-            params.append({"id": p["id"], "name": name, "role": "slice", "elem": e, "const": const, "cxx": cont,
-                           "ctype": (t or {}).get("qualType")})
-            continue
-        if pe:
-            e, const = pe
-            if e.startswith("?"):
-                raise Unsupported(f"`{name}` points to {e[1:]}; arrays of double, int, long and unsigned char are "
-                                  "supported")
-            params.append({"id": p["id"], "name": name, "role": "ptr", "elem": e, "const": const,
-                           "ctype": (t or {}).get("qualType")})
-            run.append(params[-1])
+            if e not in ELEMS:
+                raise Unsupported(f"`{name}` {'holds' if cs else 'points to'} {e}; arrays of double, int, long and "
+                                  "unsigned char are supported")
+            q = {"id": p["id"], "name": name, "role": "slice" if cs else "ptr", "elem": ELEMS[e], "const": const}
+            names[spelled] = e
+            c = "const " if const else ""
+            if not cs:
+                run.append(dict(q, ctype=f"{c}{e} *"))
+                params.append(run[-1])
+            elif cs[2] == "vector":
+                params.append(dict(q, cxx="vector", ctype=f"{c}std::vector<{e}> &"))
+            else:
+                params.append(dict(q, cxx="span", ctype=f"std::span<{c}{e}>"))
             continue
         k = scalar_kind(t)
         if k is None:
@@ -1331,18 +1393,19 @@ def signature(decl, text, cxx):
             for q in run:
                 q["role"] = "slice"
                 q["group_first"] = run[0]["id"]
-            params.append({"id": p["id"], "name": name, "role": "len", "kind": k, "ctype": (t or {}).get("qualType"),
+            params.append({"id": p["id"], "name": name, "role": "len", "kind": k, "ctype": bare(qtype(t)),
                            "group_first": run[0]["id"], "group": [q["name"] for q in run]})
             run = []
             continue
-        params.append({"id": p["id"], "name": name, "role": "scalar", "kind": k, "ctype": (t or {}).get("qualType")})
+        params.append({"id": p["id"], "name": name, "role": "scalar", "kind": k, "ctype": bare(qtype(t))})
     if run:
         raise Unsupported(f"pointer parameter `{run[0]['name']}` is not followed by an integer length "
                           "(the array convention is `T *p, ..., size_t n`)")
     for p in params:
         if p["role"] == "slice" and "group_first" not in p:
             p["group_first"] = p["id"]
-    return params, ret_kind, ret_t
+    names[bare(qtype(decl.get("type")).split("(")[0])] = bare(ret_t)
+    return params, ret_kind, ret_t, names
 
 
 def writes(decl):
@@ -1423,9 +1486,10 @@ def coupled_lengths(py, seqs):
     return [g for g in groups.values() if len(g) > 1]
 
 
-def analyze(decl, text, sem, cxx, line):
-    """(python source, line map, params, contract param list, returns, info)."""
-    params, ret_kind, ret_t = signature(decl, text, cxx)
+def analyze(decl, text, code, sem, cxx, line):
+    """(python source, line map, params, contract param list, returns, info). `code` is the function's own
+    text, without comments and literals."""
+    params, ret_kind, ret_t, names = signature(decl, cxx)
     w = writes(decl)
     for p in params:
         if p["role"] in ("slice", "ptr"):
@@ -1448,5 +1512,7 @@ def analyze(decl, text, sem, cxx, line):
     returns = "void" if ret_kind is None else CONTRACT[ret_kind]
     for p in params:
         p["py"] = fn.names.get(p["id"], p["name"])
-    return py, line_map, params, cparams, returns, {"ret_kind": ret_kind, "ret_ctype": ret_t,
-                                                     "float_ops": fn.has_mul or fn.has_addsub}
+    # The project's own type names in the function: the kernel is for what they stand for.
+    own = set(re.findall(r"[A-Za-z_][\w:]*", code)) - set(TYPEDEFS) - set(SCALARS)
+    return py, line_map, params, cparams, returns, {"ret_kind": ret_kind, "float_ops": fn.has_mul or fn.has_addsub,
+                                                     "types": {n: t for n, t in names.items() if n in own and n != t}}

@@ -546,7 +546,7 @@ class Front:
 
     def num_lit(self, v):
         if isinstance(v, int):
-            if v <= EXACT:
+            if abs(v) <= EXACT:
                 return str(v), tint(v, v)
             return flit(float(v)), TF
         if v.is_integer() and abs(v) <= EXACT:

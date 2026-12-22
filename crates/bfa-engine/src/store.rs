@@ -301,6 +301,14 @@ impl Store {
         write_json(&self.attempt_dir(session, &a.id).join("attempt.json"), a)
     }
 
+    /// Forget an attempt that turned out to change nothing.
+    pub fn drop_attempt(&self, s: &mut Session, attempt: &str) -> Result<()> {
+        self.remove_checkout(&s.id, &self.workspace(&s.id, attempt))?;
+        std::fs::remove_dir_all(self.attempt_dir(&s.id, attempt))?;
+        s.attempts.retain(|a| a != attempt);
+        self.save_session(s)
+    }
+
     pub fn next_attempt_id(&self, s: &Session) -> String {
         format!("a{}", s.attempts.len() + 1)
     }

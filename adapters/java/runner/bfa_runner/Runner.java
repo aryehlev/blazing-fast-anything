@@ -30,6 +30,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.HashSet;
@@ -76,6 +77,7 @@ public final class Runner {
     final List<String> extraCp = new ArrayList<>();
     OutputStream out;
     Path classes;
+    Path plainClasses;      // without local variable tables, made when asked for
     String classesKey;
     URLClassLoader project;
     final Map<String, Corpus> corpora = new HashMap<>();
@@ -155,6 +157,8 @@ public final class Runner {
             case "compile":
                 ensureCompiled();
                 return Json.map("classes", classes.toString());
+            case "code":
+                return code(p);
             case "load_corpus":
                 return loadCorpus(p);
             case "drop":
@@ -221,6 +225,10 @@ public final class Runner {
         try (Stream<Path> s = Files.walk(base)) {
             s.filter(f -> f.toString().endsWith(".java") && Files.isRegularFile(f)).forEach(f -> {
                 Path rel = base.relativize(f);
+                String name = f.getFileName().toString();
+                if (name.endsWith("Test.java") || name.endsWith("Tests.java") || name.equals("module-info.java")) {
+                    return;  // as bfa_adapter.py: tests need JUnit, a module cannot see the runner
+                }
                 for (int k = 0; k < rel.getNameCount() - 1; k++) {
                     String seg = rel.getName(k).toString();
                     if (seg.startsWith(".") || SKIP_DIRS.contains(seg)) {
@@ -257,25 +265,8 @@ public final class Runner {
         if (key.equals(classesKey)) {
             return;
         }
-        Path dir = state.resolve("classes-" + key);
-        if (!Files.isDirectory(dir)) {
-            Path tmp = Files.createTempDirectory(state, "compile-");
-            List<String> abs = new ArrayList<>();
-            for (String f : files) {
-                abs.add(Paths.get(root, f).toString());
-            }
-            String err = compile(abs, tmp, extraCp);
-            if (err != null) {
-                throw new IllegalStateException("the project does not compile:\n" + err);
-            }
-            try {
-                Files.move(tmp, dir, StandardCopyOption.ATOMIC_MOVE);
-            } catch (IOException e) {
-                if (!Files.isDirectory(dir)) {
-                    throw e;
-                }
-            }
-        }
+        Path dir = compiled(files, "classes-" + key, "-g");
+        plainClasses = null;
         classes = dir;
         classesKey = key;
         List<URL> urls = new ArrayList<>();
@@ -288,13 +279,60 @@ public final class Runner {
         mutants.clear();
     }
 
+    /** The project's classes, compiled into `name` under the state directory unless they are there. */
+    private Path compiled(List<String> files, String name, String debug) throws IOException {
+        Path dir = state.resolve(name);
+        if (!Files.isDirectory(dir)) {
+            Path tmp = Files.createTempDirectory(state, "compile-");
+            List<String> abs = new ArrayList<>();
+            for (String f : files) {
+                abs.add(Paths.get(root, f).toString());
+            }
+            String err = compile(abs, tmp, extraCp, debug);
+            if (err != null) {
+                throw new IllegalStateException("the project does not compile:\n" + err);
+            }
+            try {
+                Files.move(tmp, dir, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException e) {
+                if (!Files.isDirectory(dir)) {
+                    throw e;
+                }
+            }
+        }
+        return dir;
+    }
+
+    /**
+     * What a port compares a method's bytecode with (bfa_native.BfaNative's fingerprint, compiled here from the same
+     * source): one hash for javac -g, as Maven and Gradle run it, and one for javac's own default if it differs (a
+     * final local with a constant value is only stored with -g).
+     */
+    Object code(Map<String, Object> p) throws Exception {
+        ensureCompiled();
+        if (plainClasses == null) {
+            plainClasses = compiled(sources(), "classes-" + classesKey + "-plain", "-g:source,lines");
+        }
+        String file = ((String) p.get("class")).replace('.', '/') + ".class";
+        Set<Object> out = new LinkedHashSet<>();
+        for (Path dir : List.of(classes, plainClasses)) {
+            List<String> h = BfaNative.fingerprints(Files.readAllBytes(dir.resolve(file)), (String) p.get("method"),
+                    (String) p.get("gate"));
+            if (h.size() != 1) {
+                throw new IllegalStateException("no " + p.get("method") + " in " + file);
+            }
+            out.addAll(h);
+        }
+        return Json.map("code", new ArrayList<>(out));
+    }
+
     /** javac in process; null on success, else the diagnostics. */
-    static String compile(List<String> files, Path outDir, List<String> cp) throws IOException {
+    static String compile(List<String> files, Path outDir, List<String> cp, String debug) throws IOException {
         JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
         DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
         try (StandardJavaFileManager fm = javac.getStandardFileManager(diags, null, StandardCharsets.UTF_8)) {
             List<String> opts = new ArrayList<>(List.of("-d", outDir.toString(), "-proc:none", "-encoding", "UTF-8",
-                    "-nowarn", "-Xlint:none", "-g"));
+                    "-nowarn", "-Xlint:none", debug));
             if (!cp.isEmpty()) {
                 opts.add("-classpath");
                 opts.add(String.join(File.pathSeparator, cp));
@@ -440,7 +478,7 @@ public final class Runner {
             Path dir = Files.createTempDirectory(state, "holder-");
             Path file = dir.resolve("Holder.java");
             Files.writeString(file, src);
-            String err = compile(List.of(file.toString()), dir.resolve("out"), List.of(runnerDir()));
+            String err = compile(List.of(file.toString()), dir.resolve("out"), List.of(runnerDir()), "-g");
             if (err != null) {
                 throw new IllegalStateException("holder class: " + err);
             }
@@ -565,7 +603,7 @@ public final class Runner {
         Path f = dir.resolve("src").resolve(Paths.get(file).getFileName());
         Files.createDirectories(f.getParent());
         Files.writeString(f, String.join("\n", outLines));
-        return compile(List.of(f.toString()), dir.resolve("out"), classpathFor(true));
+        return compile(List.of(f.toString()), dir.resolve("out"), classpathFor(true), "-g");
     }
 
     Object compileCheck(Map<String, Object> p) throws Exception {
@@ -869,7 +907,7 @@ public final class Runner {
         }
         List<String> cp = new ArrayList<>(extraCp);
         cp.add(runnerDir());
-        String err = compile(files, dir.resolve("classes"), cp);
+        String err = compile(files, dir.resolve("classes"), cp, "-g");
         if (err != null) {
             throw new IllegalStateException("the instrumented project does not compile:\n" + err);
         }

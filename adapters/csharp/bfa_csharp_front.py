@@ -131,6 +131,12 @@ def written(ops):
     return out
 
 
+def stores_elements(ops):
+    """Does anything in the operations assign an array element?"""
+    return any(n.get("k") in ("SimpleAssignment", "CompoundAssignment", "Increment", "Decrement")
+               and (n.get("target") or {}).get("k") == "ArrayElementReference" for n in walk(ops))
+
+
 def declared(ops):
     """Locals (ids) declared inside the operations."""
     out = set()
@@ -301,9 +307,10 @@ class Translator:
         return f"({text} if {lit(rng[0])} <= {text} <= {lit(rng[1])} else {FAIL})"
 
     def int_result(self, raw, t, iv, checked, op, wrap_children):
-        """The text for integer operation `raw` of type t whose exact result lies in iv."""
+        """The text for integer operation `raw` of type t whose exact result lies in iv (when
+        `wrap_children`, once the parts of `raw` left unwrapped are wrapped)."""
         rng = RANGE[t]
-        if fits(iv, rng):
+        if fits(iv, rng) and not wrap_children:
             return E(raw, t, iv, raw)
         if checked:
             if t == "long":
@@ -311,7 +318,7 @@ class Translator:
             return E(self.guard(raw, rng), t, rng)
         if t == "long" and op in ("Add", "Subtract") and not wrap_children:
             return E(raw, t, rng, raw)  # checked: an overflow falls back and C# wraps
-        return E(f"{WRAP[t]}({raw})", t, rng, raw)
+        return E(f"{WRAP[t]}({raw})", t, iv if fits(iv, rng) else rng, raw)
 
     @staticmethod
     def part(e, t):
@@ -361,7 +368,8 @@ class Translator:
         ai, bi = a.iv or rng, b.iv or rng
         if kind in ARITH or kind in BITS:
             sym = ARITH.get(kind) or BITS[kind]
-            (ra, wa), (rb, wb) = self.part(a, t), self.part(b, t)
+            # checked: C# checks this operation on operands already wrapped
+            (ra, wa), (rb, wb) = ((a.text, False), (b.text, False)) if checked else (self.part(a, t), self.part(b, t))
             raw = f"({ra} {sym} {rb})"
             if kind == "Add":
                 iv = (ai[0] + bi[0], ai[1] + bi[1])
@@ -445,11 +453,11 @@ class Translator:
             self.fail(op, f"unary {kind} on {x.t}")
         rng = RANGE[t]
         xi = x.iv or rng
-        rx, wx = self.part(x, t)
+        rx, wx = (x.text, False) if op.get("checked") else self.part(x, t)
         if kind == "Minus":
             raw = f"(-{rx})"
             iv = (-xi[1], -xi[0])
-            if fits(iv, rng):
+            if fits(iv, rng) and not wx:
                 return E(raw, t, iv, raw)
             if op.get("checked"):
                 return E(raw if t == "long" else self.guard(raw, rng), t, rng)
@@ -833,6 +841,8 @@ class Translator:
         bound = cond["r"]
         if refs(bound) & body_w:
             return None
+        if any(n.get("k") == "ArrayElementReference" for n in walk(bound)) and stores_elements(s.get("body")):
+            return None   # an element bound: read again on every iteration
         for n in walk(bound):
             if n.get("k") in ("Invocation", "FieldReference") and "c" not in n:
                 return None

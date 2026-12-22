@@ -30,6 +30,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -378,13 +379,21 @@ namespace BfaRunner
             return sb.ToString();
         }
 
-        public static List<SyntaxTree> Trees(Dictionary<string, string> replace = null)
+        static readonly Regex Hooks = new Regex(@"^[^\n]*--- bfa:native.*?--- end bfa:native ---[^\n]*",
+            RegexOptions.Multiline | RegexOptions.Singleline);
+
+        /// A file's text with its bfa:native blocks turned to spaces: a ported file as it was, the rest in its place.
+        public static string Plain(string text) => Hooks.Replace(text, m => Regex.Replace(m.Value, @"[^\r\n]", " "));
+
+        /// The project's sources (`plain`: without their bfa:native blocks), some of them replaced.
+        public static List<SyntaxTree> Trees(Dictionary<string, string> replace = null, bool plain = false)
         {
             var po = ParseOptions();
             var trees = new List<SyntaxTree>();
             foreach (var f in Project.Compile)
             {
-                string text = replace != null && replace.TryGetValue(f, out var r) ? r : File.ReadAllText(f);
+                string text = replace != null && replace.TryGetValue(f, out var r) ? r
+                    : plain ? Plain(File.ReadAllText(f)) : File.ReadAllText(f);
                 trees.Add(CSharpSyntaxTree.ParseText(text, po, f, Encoding.UTF8));
             }
             if (Project.Usings.Count > 0)
@@ -392,7 +401,8 @@ namespace BfaRunner
             return trees;
         }
 
-        public static CSharpCompilation Compilation(List<SyntaxTree> trees, bool withProbe = false)
+        /// `style`: the compiler flags that decide how IL is emitted (the default: the project's in Release).
+        public static CSharpCompilation Compilation(List<SyntaxTree> trees, bool withProbe = false, string style = null)
         {
             var p = Project;
             var kind = p.OutputType.Equals("Exe", StringComparison.OrdinalIgnoreCase) ? OutputKind.ConsoleApplication
@@ -405,10 +415,10 @@ namespace BfaRunner
                 "annotations" => NullableContextOptions.Annotations,
                 _ => NullableContextOptions.Disable,
             };
-            var opts = new CSharpCompilationOptions(kind,
-                optimizationLevel: p.Optimize ? OptimizationLevel.Release : OptimizationLevel.Debug,
-                checkOverflow: p.Checked, allowUnsafe: p.Unsafe, nullableContextOptions: nullable,
-                deterministic: true, concurrentBuild: false);
+            var flags = (style ?? (p.Optimize ? "/optimize+" : "/optimize-")).Split(' ');
+            var opts = CSharpCommandLineParser.Default.Parse(flags, p.State, null).CompilationOptions.WithOutputKind(kind)
+                .WithOverflowChecks(p.Checked).WithAllowUnsafe(p.Unsafe).WithNullableContextOptions(nullable)
+                .WithDeterministic(true).WithConcurrentBuild(false);
             var refs = new List<MetadataReference>(Framework());
             foreach (var r in p.References) refs.Add(MetadataReference.CreateFromFile(r));
             if (withProbe) refs.Add(MetadataReference.CreateFromFile(typeof(Probe).Assembly.Location));
@@ -439,25 +449,29 @@ namespace BfaRunner
             if (File.Exists(cached)) image = File.ReadAllBytes(cached);
             else
             {
-                var comp = Compilation(trees, withProbe);
-                using var ms = new MemoryStream();
-                var res = comp.Emit(ms);
-                if (!res.Success)
-                {
-                    var errs = res.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Take(5).Select(d => d.ToString());
-                    throw new RunnerError("the project does not compile: " + string.Join("; ", errs));
-                }
-                image = ms.ToArray();
+                image = Emit(Compilation(trees, withProbe));
                 var tmp = cached + ".tmp" + Environment.ProcessId;
                 File.WriteAllBytes(tmp, image);
                 File.Move(tmp, cached, true);
             }
-            var alc = new ProjectContext(label + "-" + key);
-            var asm = alc.LoadFromStream(new MemoryStream(image));
-            var b = new Build { Assembly = asm, Key = key };
+            var b = new Build { Assembly = Load(image, label + "-" + key), Key = key };
             builds[key] = b;
             return b;
         }
+
+        public static byte[] Emit(CSharpCompilation comp)
+        {
+            using var ms = new MemoryStream();
+            var res = comp.Emit(ms);
+            if (!res.Success)
+            {
+                var errs = res.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Take(5).Select(d => d.ToString());
+                throw new RunnerError("the project does not compile: " + string.Join("; ", errs));
+            }
+            return ms.ToArray();
+        }
+
+        public static Assembly Load(byte[] image, string label) => new ProjectContext(label).LoadFromStream(new MemoryStream(image));
 
         public static Build Current() => Get("current", () => Trees());
 
@@ -1077,6 +1091,8 @@ namespace BfaRunner
                 case "hello":
                     return new JsonObject { ["runtime"] = "dotnet", ["version"] = RuntimeInformation.FrameworkDescription };
                 case "parse": return Parse(p);
+                case "locate": return Locate(p);
+                case "code": return Code(p);
                 case "load_corpus": return LoadCorpus(p);
                 case "drop":
                     corpora.Remove((string)p["id"]);
@@ -1122,7 +1138,7 @@ namespace BfaRunner
         static JsonNode Parse(JsonObject p)
         {
             NeedProject();
-            var trees = Compiler.Trees();
+            var trees = Compiler.Trees(plain: true);
             var comp = Compiler.Compilation(trees);
             var errors = comp.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).Take(3).Select(d => d.ToString()).ToList();
             var files = new JsonArray();
@@ -1152,6 +1168,31 @@ namespace BfaRunner
                 ["errors"] = new JsonArray(errors.Select(e => (JsonNode)JsonValue.Create(e)).ToArray()),
                 ["entry_file"] = entry?.Locations.FirstOrDefault()?.SourceTree?.FilePath,
             };
+        }
+
+        /// The lines of a method's braces in a file's text.
+        static JsonNode Locate(JsonObject p)
+        {
+            NeedProject();
+            var root = CSharpSyntaxTree.ParseText(Compiler.Plain((string)p["text"]), Compiler.ParseOptions()).GetRoot();
+            var m = root.DescendantNodes().OfType<MethodDeclarationSyntax>()
+                .FirstOrDefault(x => x.Parent is TypeDeclarationSyntax && x.Body != null && Ids.Of(x) == (string)p["function"]);
+            return m == null ? new JsonObject()
+                : new JsonObject { ["open"] = Ids.Line(m.Body.OpenBraceToken), ["close"] = Ids.Line(m.Body.CloseBraceToken) };
+        }
+
+        /// The fingerprints (the port's: BfaNative.cs) of a method that has its hook, compiled the ways a build may.
+        static JsonNode Code(JsonObject p)
+        {
+            NeedProject();
+            var replace = new Dictionary<string, string> { [(string)p["file"]] = (string)p["text"], [(string)p["runtime"]] = (string)p["runtime_text"] };
+            var trees = Compiler.Trees(replace, plain: true);
+            if (!trees.Any(t => t.FilePath == (string)p["runtime"]))
+                trees.Add(CSharpSyntaxTree.ParseText((string)p["runtime_text"], Compiler.ParseOptions(), (string)p["runtime"], Encoding.UTF8));
+            var hashes = new SortedSet<string>();
+            foreach (var flags in new[] { "/optimize+", "/optimize+ /debug+", "/debug+" })
+                hashes.Add(BfaNative.Runtime.Fingerprint(Find(Compiler.Load(Compiler.Emit(Compiler.Compilation(trees, style: flags)), "code"), p["clr"])));
+            return new JsonObject { ["code"] = new JsonArray(hashes.Select(h => (JsonNode)JsonValue.Create(h)).ToArray()) };
         }
 
         // ------------------------------------------------------------ calling functions

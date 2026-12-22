@@ -167,11 +167,16 @@ HOOK_BEGIN = "# --- bfa:native"
 HOOK_END = "# --- end bfa:native ---"
 
 
+def split_lines(text):
+    """Lines as Python numbers them: a form feed ends none (str.splitlines says it does)."""
+    return re.findall(r"[^\n]*\n|[^\n]+", text)
+
+
 def strip_hook(text):
     """Remove the generated bfa_native hook block (if any)."""
     if HOOK_BEGIN not in text:
         return text, False
-    lines = text.splitlines(keepends=True)
+    lines = split_lines(text)
     out, skipping, found = [], False, False
     for ln in lines:
         if ln.startswith(HOOK_BEGIN):
@@ -215,10 +220,10 @@ def replace_function(text, qualname, new_source):
     start = node.lineno if not body.lstrip().startswith("@") else \
         min([node.lineno] + [d.lineno for d in node.decorator_list])
     end = node.end_lineno
-    lines = text.splitlines(keepends=True)
+    lines = split_lines(text)
     indent = re.match(r"\s*", lines[node.lineno - 1]).group(0)
     ast.parse(body)  # must be valid on its own
-    new = "".join(indent + ln if ln.strip() else ln for ln in body.splitlines(keepends=True))
+    new = "".join(indent + ln if ln.strip() else ln for ln in split_lines(body))
     if not new.endswith("\n"):
         new += "\n"
     return "".join(lines[:start - 1]) + new + "".join(lines[end:])

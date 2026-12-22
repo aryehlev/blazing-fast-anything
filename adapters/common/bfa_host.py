@@ -59,6 +59,7 @@ for execute/bench, and {"kind": "current"} or {"kind": "source", "source",
 import json
 import os
 import queue
+import re
 import struct
 import subprocess
 import sys
@@ -146,6 +147,73 @@ def timeout_outcome():
 
 
 # ------------------------------------------------------------------ runner
+def drop_hooks(text, ours):
+    """`text` without the bfa:native blocks `ours(block)` picks (each with the blank line before it, as the
+    engine strips them): a function ported again gets a new block, for its new contract."""
+    lines, out, i = split_lines(text, keepends=True), [], 0
+    while i < len(lines):
+        if "--- bfa:native" in lines[i]:
+            e = next((j for j in range(i, len(lines)) if "--- end bfa:native ---" in lines[j]), None)
+            if e is not None:
+                block = lines[i:e + 1]
+                if not ours("".join(block)):
+                    out += block
+                elif out and not out[-1].strip():
+                    out.pop()
+                i = e + 1
+                continue
+        out.append(lines[i])
+        i += 1
+    return "".join(out)
+
+
+def strip_hooks(text):
+    """`text` without any bfa:native block: the source the kernels were (or will be) verified against."""
+    return drop_hooks(text, lambda block: True) if "--- bfa:native" in text else text
+
+
+def put_hook(text, block, place):
+    """`text` with `block` as its only bfa:native block, above the line `place(lines)` picks (len(lines): at the
+    end). One blank line goes before it and nothing else: without both, the file is what it was."""
+    lines = split_lines(strip_hooks(text), keepends=True)
+    at = place(lines)
+    head = "".join(lines[:at])
+    if head and not head.endswith("\n"):
+        head += "\n"
+    return head + "\n" + block + "".join(lines[at:])
+
+
+def last_match(pattern, lines):
+    """The index of the last line `pattern` matches at its start, else len(lines)."""
+    return next((i for i in range(len(lines) - 1, -1, -1) if pattern.match(lines[i])), len(lines))
+
+
+def blank_hooks(text):
+    """`text` with its bfa:native blocks turned to spaces: a ported file as it was, for a parser, with everything
+    else where the file has it (lines, columns, offsets)."""
+    if "--- bfa:native" not in text:
+        return text
+    lines, i = split_lines(text, keepends=True), 0
+    while i < len(lines):
+        e = i
+        if "--- bfa:native" in lines[i]:
+            e = next((j + 1 for j in range(i, len(lines)) if "--- end bfa:native ---" in lines[j]), i)
+        for j in range(i, e):
+            lines[j] = re.sub(r"[^\r\n]", " ", lines[j])
+        i = max(e, i + 1)
+    return "".join(lines)
+
+
+def split_lines(text, keepends=False):
+    """The lines of a source file, as compilers and the engine count them: ended by a newline only
+    (str.splitlines also splits at form feeds and other separators, which shifts every line after)."""
+    lines = text.split("\n")
+    last = lines.pop()
+    if keepends:
+        return [ln + "\n" for ln in lines] + ([last] if last else [])
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in lines + ([last] if last else [])]
+
+
 class RunnerError(Exception):
     """The runner answered with an error."""
 

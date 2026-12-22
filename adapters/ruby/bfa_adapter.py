@@ -137,7 +137,7 @@ class RubyAdapter(bfa_host.HostAdapter):
             return hit
         r = self.runner.call("parse", {"file": rel}, timeout=120)
         with open(path, encoding="utf-8", errors="replace") as fh:
-            lines = fh.read().splitlines()
+            lines = bfa_host.split_lines(fh.read())
         hit = (mtime, r["sexp"], [tuple(d) for d in r.get("defs") or []], lines)
         self.parsed[rel] = hit
         return hit
@@ -255,26 +255,13 @@ class RubyAdapter(bfa_host.HostAdapter):
 
     def port_hook(self, text, hook=None, contract=None, file=None, **_):
         """The hook for `file`: before `__END__` and the main guard, else at the end."""
-        if "--- bfa:native" in text:
-            return {"text": text}
         rel = os.path.relpath(".", os.path.dirname(file or ".") or ".").replace(os.sep, "/")
         block = HOOK.replace("{rel}", "" if rel == "." else rel + "/")
-        lines = text.splitlines(keepends=True)
-        at = len(lines)
-        for i, line in enumerate(lines):
-            if line.rstrip("\r\n") == "__END__":
-                at = i
-                break
-        for i in range(at - 1, -1, -1):
-            if MAIN_GUARD.match(lines[i]):
-                at = i
-                break
-        head = "".join(lines[:at])
-        if head and not head.endswith("\n"):
-            head += "\n"
-        # One blank line before the block and nothing else: removing the
-        # block and that line gives back the file exactly.
-        return {"text": head + "\n" + block + "".join(lines[at:])}
+
+        def place(lines):
+            code = [line.rstrip("\r\n") for line in lines]
+            return bfa_host.last_match(MAIN_GUARD, code[:code.index("__END__")] if "__END__" in code else code)
+        return {"text": bfa_host.put_hook(text, block, place)}
 
 
 if __name__ == "__main__":

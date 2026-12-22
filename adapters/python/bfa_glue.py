@@ -15,7 +15,8 @@ stays) if they differ, e.g. on a free-threaded or ref-tracing build.
    fit (e.g. an int beyond int64);
 3. enforces the developer-declared input domain (ranges, lengths, NaN/inf),
    so the native path only ever sees inputs inside the verified envelope;
-4. re-checks the module constants and builtin names the kernel relies on;
+4. re-checks the module constants and builtin names the kernel relies on
+   (`bind` too: a kernel is for the values it was verified with);
 5. calls the kernel and converts the result back;
 6. otherwise — or when the kernel returns BFA_FALLBACK — calls the original
    Python function with the untouched arguments (vectorcall, kwargs preserved).
@@ -37,7 +38,6 @@ from bfa_asm import F, I
 INT64_MIN, INT64_MAX = -(1 << 63), (1 << 63) - 1
 METH_NOARGS, METH_O, METH_FASTCALL, METH_KEYWORDS = 0x4, 0x8, 0x80, 0x2
 SYSCTL_BUF = 4096
-PY_EQ = 2
 STACK_ELEMS = 64
 IMMORTAL = 0xFFFFFFFF  # immortal in 3.12+, a count that never reaches 0 before
 
@@ -115,6 +115,19 @@ class Glue:
         f.jmp(fail)
         f.place(ok)
         return v
+
+    def is_constant(self, v, value, fail):
+        """Goes to `fail` unless the object `v` is `value`, a module constant as the contract has it:
+        the kernel has that built in."""
+        f = self.f
+        if type(value) is bool:
+            f.br("ne", v, self.ext_obj("_Py_TrueStruct" if value else "_Py_FalseStruct"), fail)
+        elif isinstance(value, dict):
+            self.exact_type(v, self.ext_obj("PyFloat_Type"), fail)
+            f.br("ne", f.fbits(f.load("f64", v, disp=16)), f.fbits(f.lf(float.fromhex(value["float"]))), fail)
+        else:
+            self.exact_type(v, self.ext_obj("PyLong_Type"), fail)
+            f.br("ne", self.as_int64(v, f.slot(8), fail), f.li(value), fail)
 
     def scalar_guard(self, v, d, is_float, fail):
         f = self.f
@@ -195,19 +208,11 @@ class Glue:
         f.bri("eq", g, 0, fb)
         consts = self.adapter.get("consts", {})
         for i, name in enumerate(self.consts):
-            value = consts[name]
-            typ = "PyFloat_Type" if isinstance(value, dict) and "float" in value else \
-                "PyBool_Type" if type(value) is bool else "PyLong_Type"
             v = f.call("PyDict_GetItemString", [g, self.cstr(name)], ret=I)
-            f.bri("eq", v, 0, fb)
-            self.exact_type(v, self.ext_obj(typ), fb)
             same = f.label()
-            want = f.load("i64", self.data("consts"), disp=8 * i)
-            f.br("eq", v, want, same)
-            eq = self.int32(f.call("PyObject_RichCompareBool", [v, want, f.li(PY_EQ)], ret=I))
-            f.bri("eq", eq, 1, same)
-            f.call("PyErr_Clear")
-            f.jmp(fb)
+            f.br("eq", v, f.load("i64", self.data("consts"), disp=8 * i), same)  # as bind() found it
+            f.bri("eq", v, 0, fb)
+            self.is_constant(v, consts[name], fb)
             f.place(same)
         for b in self.builtins:
             # a module global shadowing the builtin changes what the name means
@@ -425,9 +430,12 @@ class Glue:
             f.call("Py_DecRef", [old])  # accepts NULL
         for i, name in enumerate(self.consts):
             v = f.call("PyDict_GetItemString", [g, self.cstr(name)], ret=I)
-            ok = f.label()
-            f.bri("ne", v, 0, ok)
-            self.raise_("PyExc_RuntimeError", f"BFA: module constant {name} missing")
+            ok, other = f.label(), f.label()
+            f.bri("eq", v, 0, other)
+            self.is_constant(v, self.adapter["consts"][name], other)
+            f.jmp(ok)
+            f.place(other)
+            self.raise_("PyExc_RuntimeError", f"`{name}` changed since the kernel was verified")
             f.place(ok)
             f.call("Py_IncRef", [v])
             slot = self.data("consts")

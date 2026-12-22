@@ -24,8 +24,9 @@
 // Either way a kernel is used only on the platform it was verified for, with
 // every instruction-set extension its assembly may use, on the PHP minor
 // version and build it was verified with (non-thread-safe, non-debug), and
-// after a probe of the engine layouts the glue reads passes. Otherwise the
-// function stays PHP.
+// after a probe of the engine layouts the glue reads passes. And it is used
+// only by the function it was verified for: one edited since runs its own code
+// until it is ported again. Otherwise the function stays PHP.
 //
 // Loading this reads _build/kernels.php (written by build.php, used only
 // while kernels.json is what it was built from); CPU extensions come from
@@ -78,9 +79,11 @@ final class BfaNative
                 return;
             }
             $rel = str_replace(DIRECTORY_SEPARATOR, '/', substr($path, strlen($root) + 1));
+            $source = null;
             foreach (self::kernels() as $k) {
                 if ($k['file'] === $rel && !isset(self::$status[$k['function']])) {
-                    self::$status[$k['function']] = self::enable($k);
+                    $source ??= str_replace("\r\n", "\n", (string)file_get_contents($path));
+                    self::$status[$k['function']] = self::enable($k, $source);
                 }
             }
         } catch (Throwable $e) {
@@ -120,15 +123,17 @@ final class BfaNative
                 return self::$kernels = $m['kernels'];
             }
         }
-        // not built, or kernels.json changed since: slower, still exact
+        // not built, or kernels.json changed since (without 'text', enable() turns nothing on)
         $m = json_decode((string)file_get_contents(__DIR__ . '/kernels.json'), true);
-        $out = [];
-        foreach ($m['kernels'] ?? [] as $k) {
-            $c = json_decode((string)file_get_contents(__DIR__ . '/' . $k['dir'] . '/contract.json'), true);
-            $out[] = ['function' => $k['function'], 'file' => $k['file'], 'ext' => $k['ext'],
-                      'target' => $k['target'], 'php' => $c['adapter']['php'] ?? []];
-        }
-        return self::$kernels = $out;
+        return self::$kernels = $m['kernels'] ?? [];
+    }
+
+    /** Whether the function still reads as it did when its kernel was verified: every call of the kernel in
+     *  the file's $source is in the hook block of such a copy. */
+    private static function unedited(string $source, array $k): bool
+    {
+        $calls = substr_count($source, '\\' . $k['ext'] . '(');
+        return $calls > 0 && $calls === substr_count($source, "\n" . $k['text']);
     }
 
     private static function machine(): array
@@ -201,7 +206,7 @@ final class BfaNative
     }
 
     /** The kernel's state: "native" once its functions are registered and probed. */
-    private static function enable(array $k): array
+    private static function enable(array $k, string $source): array
     {
         $ext = $k['ext'];
         $t = $k['target'] ?? [];
@@ -214,15 +219,21 @@ final class BfaNative
             // never run instructions this CPU may not have
             return ['state' => 'unsupported-cpu', 'missing' => $missing];
         }
-        $php = $k['php'] ?? [];
+        if (!isset($k['text'])) {
+            return ['state' => 'not built (run php bfa_native/build.php)', 'ext' => $ext];
+        }
+        $php = $k['php'];
         if (intdiv(PHP_VERSION_ID, 100) !== ($php['minor'] ?? -1) || PHP_ZTS || PHP_DEBUG || PHP_INT_SIZE !== 8) {
             return ['state' => 'unsupported PHP: verified with ' . ($php['build'] ?? '?')
                 . ', this is ' . PHP_VERSION . (PHP_ZTS ? ' ZTS' : '') . (PHP_DEBUG ? ' debug' : '')];
         }
+        if (!self::unedited($source, $k)) {
+            return ['state' => 'edited since its kernel was verified: runs as PHP'];
+        }
         if (!function_exists($ext)) {
             $lib = self::library($ext);
             if (!is_file($lib)) {
-                return ['state' => 'not built', 'ext' => $ext];
+                return ['state' => 'not built (run php bfa_native/build.php)', 'ext' => $ext];
             }
             if (getenv('USE_ZEND_ALLOC') === '0') {
                 // functions registered at run time need the engine's fast request shutdown
@@ -242,16 +253,17 @@ final class BfaNative
                 return ['state' => "not loaded: the glue refused this PHP (code $rc)", 'ext' => $ext];
             }
         }
-        $why = self::$probed[$ext] ??= (self::probe($ext) ?? '');
+        $why = self::$probed[$ext] ??= (self::probe($ext, $k['id']) ?? '');
         if ($why !== '') {
             return ['state' => "probe failed: $why", 'ext' => $ext];
         }
-        define('BFA_NATIVE' . $ext, true);
+        define(sprintf('BFA_NATIVE%s_%08x', $ext, $k['id']), true);
         return ['state' => 'native', 'ext' => $ext];
     }
 
-    /** The glue's self-test: every layout it reads, on live values. */
-    private static function probe(string $ext): ?string
+    /** The glue's self-test: every layout it reads, on live values; and that it is the glue of the function
+     *  $id names (its text's CRC-32), not of an older one PHP loaded at startup. */
+    private static function probe(string $ext, int $id): ?string
     {
         $fn = $ext . '_probe';
         if (!function_exists($fn) || !function_exists($ext . '_stats')) {
@@ -260,8 +272,8 @@ final class BfaNative
         $ys = [0.5, 7];
         $copy = $ys;
         $r = $fn(1.5, 7, true, 'ab', [2.5, -3], $ys);
-        if ($r !== 42) {
-            return 'check ' . var_export($r, true);
+        if ($r !== ($id << 8 | 42)) {
+            return ($r & 0xff) === 42 ? 'PHP loaded an older build of it: restart PHP' : 'check ' . var_export($r, true);
         }
         if ($ys !== [4.25, 7] || $copy !== [0.5, 7]) {
             return 'writing through a reference did not separate the array';

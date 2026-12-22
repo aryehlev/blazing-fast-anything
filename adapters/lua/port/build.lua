@@ -177,6 +177,7 @@ local function main(argv)
     local target = k.target or {}
     entries[#entries + 1] = {["function"] = k["function"], file = k.file, ext = k.ext, kind = a.install.kind,
                              path = a.install.path, line = a.fn_line, nparams = a.nparams,
+                             first = a.line, last = a.end_line, text = contract.source,
                              target = {arch = target.arch, os = target.os, features = target.features or {}}}
     if target.arch ~= arch or target.os ~= osname then
       skipped[#skipped + 1] = k["function"] .. " (" .. tostring(target.arch) .. "/" .. tostring(target.os) .. ")"

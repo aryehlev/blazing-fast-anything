@@ -29,6 +29,12 @@
 // extension the kernel uses. If anything is missing or stale, the function
 // runs as written: Status reports why.
 //
+// A kernel stands for one text of its function (function.txt). A file with
+// ported functions embeds itself (go:embed), so its text becomes part of the
+// program, and Load compares: an edited function runs as written until it is
+// ported again, wherever the program runs. To keep the rest of such a file out
+// of the binary, move the ported functions to a file of their own.
+//
 // No cgo: kernels are called through a small Go assembly trampoline
 // (call_amd64.s, call_arm64.s) that runs them on the calling goroutine's
 // stack, inside a reserved 16 KiB frame. A kernel does not allocate, call
@@ -195,6 +201,7 @@ func (k *Kernel) callMut(f *Frame) bool {
 type manifest struct {
 	Kernels []struct {
 		Function string `json:"function"`
+		Name     string `json:"qualname"`
 		Symbol   string `json:"symbol"`
 		Ext      string `json:"ext"`
 		Dir      string `json:"dir"`
@@ -235,15 +242,24 @@ func Machine() (string, string) {
 }
 
 // Load returns the kernel for function (nil: run the Go code) and records why.
-func Load(function, symbol string) *Kernel {
+// source is the text of the file the function is in.
+func Load(function, symbol, source string) *Kernel {
 	mu.Lock()
 	defer mu.Unlock()
-	st := load(function, symbol)
+	st := load(function, symbol, source)
 	status[function] = st
 	return st.k
 }
 
-func load(function, symbol string) *state {
+// unedited: every hook of this function in source is in a copy of the function
+// that reads as it did when the kernel was verified.
+func unedited(source, function, name string) bool {
+	source = "\n" + strings.ReplaceAll(source, "\r\n", "\n")
+	hooks := strings.Count(source, "\tif bfa_k := bfa_k_"+name+"; ")
+	return hooks > 0 && hooks == strings.Count(source, "\n"+function)
+}
+
+func load(function, symbol, source string) *state {
 	if os.Getenv("BFA_DISABLE") == "1" {
 		return &state{State: "disabled (BFA_DISABLE=1)"}
 	}
@@ -270,12 +286,15 @@ func load(function, symbol string) *state {
 		if !supported() {
 			return &state{State: "unsupported-platform"}
 		}
+		if text, err := files.ReadFile(e.Dir + "/function.txt"); err != nil || !unedited(source, string(text), e.Name) {
+			return &state{State: "edited since its kernel was verified: runs as written"}
+		}
 		if lack := lacking(e.Target.Features); len(lack) > 0 {
 			return &state{State: "unsupported-cpu", Missing: lack}
 		}
 		img, err := files.ReadFile("_build/" + symbol + ".img")
 		if err != nil {
-			return &state{State: "not built"}
+			return &state{State: "not built (run go run bfa_native/build.go)"}
 		}
 		ks, err1 := files.ReadFile(e.Dir + "/" + e.Source)
 		gs, err2 := files.ReadFile(e.Dir + "/glue.s")

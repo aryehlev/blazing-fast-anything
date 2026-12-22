@@ -11,17 +11,19 @@
 //     node bfa_native/build.js      # assemble and link (clang, cc or gcc as driver)
 //     BFA_DISABLE=1                 # run the original JavaScript everywhere
 //
-// The hook at the end of a ported module calls install(module, __filename),
-// which replaces the module's exports. Calls that go through the exports (from
-// other modules, or `module.exports.f(...)`) reach the kernel; a call inside
-// the module by the function's own name still runs the original.
+// The hook at the end of a ported module calls install(module, __filename,
+// {NAME: () => NAME, ...}), with the module constants its kernels have built
+// in, and install() replaces the module's exports. Calls that go through the
+// exports (from other modules, or `module.exports.f(...)`) reach the kernel;
+// a call inside the module by the function's own name still runs the original.
 //
 // A kernel is installed only if: this is the main thread; the export is still
-// a function whose source text is exactly the one that was verified; the
-// platform and CPU match what it was built for (kernels.json `target`; CPU
-// extensions from /proc/cpuinfo on Linux, sysctl through the glue on macOS);
-// it was built; and the Math functions it relies on are the built-in ones.
-// Otherwise the original stays.
+// a function whose source text is exactly the one that was verified, and the
+// module constants it reads have the values they had; the platform and CPU
+// match what it was built for (kernels.json `target`; CPU extensions from
+// /proc/cpuinfo on Linux, sysctl through the glue on macOS); it was built from
+// the assembly that is here; and the Math functions it relies on are the
+// built-in ones. Otherwise the original stays.
 //
 // The installed function is a small wrapper (wrapNative) around the glue's:
 // on every call it checks in JavaScript that `Math` and the Math functions the
@@ -172,7 +174,33 @@ function shape(contract) {
   return [params.length, params.map((p) => reads.has(p.name)), a.guards || []];
 }
 
-function installOne(mod, k) {
+// Whether `lib` was built from the kernel that is here now (a pull may bring a new one).
+function current(lib, k) {
+  let sources;
+  try {
+    sources = [k.source, 'glue.s'].map((name) => fs.readFileSync(path.join(HERE, k.dir, name)));
+  } catch (e) {
+    return true; // deployed without the assembly: nothing to compare
+  }
+  const h = require('crypto').createHash('sha256');
+  for (const s of sources) h.update(s);
+  try {
+    return fs.readFileSync(`${lib}.stamp`, 'utf8').split(' ')[0] === h.digest('hex');
+  } catch (e) {
+    return false;
+  }
+}
+
+// A module constant now, read the way the hook gives; undefined if there is none of that name any more.
+function valueOf(read) {
+  try {
+    return read();
+  } catch (e) {
+    return undefined;
+  }
+}
+
+function installOne(mod, k, consts) {
   const fn = k.function;
   const contract = JSON.parse(fs.readFileSync(path.join(HERE, k.dir, 'contract.json'), 'utf8'));
   const a = contract.adapter || {};
@@ -180,10 +208,14 @@ function installOne(mod, k) {
   const orig = mod.exports ? mod.exports[name] : undefined;
   if (typeof orig !== 'function') return { state: 'missing' };
   if (Function.prototype.toString.call(orig) !== a.text) return { state: 'source changed since it was verified: kept JavaScript' };
+  const edited = Object.entries(a.const_values || {}).filter(([n, v]) => !Object.is(valueOf(consts[n]), Number(v)))
+    .map(([n]) => n);
+  if (edited.length) return { state: `constants changed since it was verified: ${edited.join(', ')}: kept JavaScript` };
   let lacking = missing(k.target);
   if (lacking.length && !(machine()[1] === 'macos' && !features)) return { state: 'unsupported-cpu', missing: lacking };
   const lib = path.join(BUILD, `${k.ext}.node`);
   if (!fs.existsSync(lib)) return { state: 'not built', ext: k.ext };
+  if (!current(lib, k)) return { state: 'out of date (run node bfa_native/build.js)', ext: k.ext };
   const guards = a.guards || [];
   const changed = guards.filter((g) => !builtinMath(g));
   if (changed.length) return { state: `Math functions redefined: ${changed.join(', ')}` };
@@ -210,7 +242,7 @@ function installOne(mod, k) {
 
 // Replace the ported functions `filename` exports. Called by the hook block
 // at the end of each ported module.
-function install(mod, filename) {
+function install(mod, filename, consts) {
   if (process.env.BFA_DISABLE === '1') return;
   try {
     const rel = path.relative(ROOT, filename).split(path.sep).join('/');
@@ -228,7 +260,7 @@ function install(mod, filename) {
         continue;
       }
       try {
-        state[k.function] = installOne(mod, k);
+        state[k.function] = installOne(mod, k, consts || {});
       } catch (e) {
         state[k.function] = { state: `not installed: ${e.message}` };
       }

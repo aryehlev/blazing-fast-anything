@@ -231,6 +231,9 @@ fn main() {
     if args.len() == 3 && args[1] == "__guard" {
         std::process::exit(bfa_engine::harness::guard_main(std::path::Path::new(&args[2])));
     }
+    bfa_engine::harness::guard_with_this_process();
+    // It turns kernels off in ported programs: BFA decides itself which of its runs have them.
+    std::env::remove_var("BFA_DISABLE");
     let cli = Cli::parse();
     match run(&cli) {
         Ok(r) => {

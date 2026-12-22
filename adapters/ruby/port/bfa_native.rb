@@ -14,8 +14,10 @@
 #
 # A kernel runs only on the platform it was verified for, and only if this
 # CPU has every instruction-set extension its assembly may use (kernels.json
-# `target`). Otherwise, or if a kernel is not built or fails to load, or a
-# core method it relies on has been redefined, the method stays Ruby.
+# `target`). It replaces only the method it was verified for: one edited since
+# runs its own code until it is ported again. In either case, or if a kernel
+# is not built or fails to load, or a core method it relies on has been
+# redefined, the method stays Ruby.
 #
 # Loading this reads _build/kernels.rb (written by build.rb, used only while
 # kernels.json is byte for byte what it was built from) and parses no JSON;
@@ -61,8 +63,8 @@ module BfaNative
     def install(file)
       return if ENV["BFA_DISABLE"] == "1"
       rel = File.expand_path(file).delete_prefix("#{ROOT}/")
-      kernels = manifest
-      kernels.each { |k| install_one(k) if k["file"] == rel }
+      kernels, current = manifest
+      kernels.each { |k| install_one(k, current) if k["file"] == rel }
     rescue StandardError, ScriptError
       nil
     end
@@ -84,18 +86,26 @@ module BfaNative
 
     private
 
+    # [the kernels, whether _build/ was made from this kernels.json]
     def manifest
       text = File.binread(File.join(HERE, "kernels.json"))
       built = File.join(BUILD, "kernels.rb")
       if File.exist?(built)
         require built
-        return BfaNative::Built::KERNELS if BfaNative::Built::SOURCE.b == text
+        return [BfaNative::Built::KERNELS, true] if BfaNative::Built::SOURCE.b == text
       end
-      require "json" # not built, or kernels.json changed since: slower, still exact
-      JSON.parse(text)["kernels"].map do |k|
-        contract = JSON.parse(File.read(File.join(HERE, k["dir"], "contract.json")))
-        k.merge("core" => contract.dig("adapter", "core") || [])
-      end
+      require "json"
+      [JSON.parse(text)["kernels"], false]
+    end
+
+    # Whether `method` still reads as it did (`text`) when its kernel was verified.
+    def unedited?(method, text)
+      file, line = method.source_location
+      return false unless file
+      here = File.binread(file).gsub("\r\n", "\n").lines[line - 1, text.count("\n")]
+      !here.nil? && here.join == text.b
+    rescue SystemCallError
+      false
     end
 
     def machine
@@ -174,7 +184,7 @@ module BfaNative
       end
     end
 
-    def install_one(k)
+    def install_one(k, current)
       fn = k["function"]
       ext = k["ext"]
       owner, klass, name = begin
@@ -194,7 +204,10 @@ module BfaNative
       lacking = missing((k["target"] || {}).merge("features" => []))
       return @status[fn] = {"state" => "unsupported-cpu", "missing" => lacking} unless lacking.empty?
       path = library_path(ext)
-      return @status[fn] = {"state" => "not built", "ext" => ext} unless File.exist?(path)
+      return @status[fn] = {"state" => "not built (run ruby bfa_native/build.rb)", "ext" => ext} unless current && File.exist?(path)
+      unless unedited?(klass.instance_method(name), k["text"])
+        return @status[fn] = {"state" => "edited since its kernel was verified: runs as Ruby"}
+      end
       changed = redefined(k["core"])
       return @status[fn] = {"state" => "core methods redefined: #{changed.join(", ")}"} unless changed.empty?
       begin

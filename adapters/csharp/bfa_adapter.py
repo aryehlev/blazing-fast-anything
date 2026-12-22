@@ -292,25 +292,24 @@ class CSharpAdapter(bfa_host.HostAdapter):
         src = os.path.join(HERE, "runner")
         with open(os.path.join(src, "BfaRunner.cs"), encoding="utf-8") as fh:
             code = fh.read()
+        runtime = self.port_files()["files"]["BfaNative.cs"]    # for its Fingerprint
         # The runner targets the runtime of that SDK (whose compiler it loads), built by that SDK.
         m = re.match(r"(\d+)\.", ver)
         tfm = "net%d.0" % max(8, int(m.group(1)) if m else 8)
         with open(os.path.join(src, "BfaRunner.csproj"), encoding="utf-8") as fh:
             proj = fh.read().replace("ROSLYN_DIR", roslyn).replace("<TargetFramework>net8.0<", f"<TargetFramework>{tfm}<")
         pin = json.dumps({"sdk": {"version": ver, "rollForward": "disable"}})
-        tag = hashlib.sha256((code + proj + pin).encode()).hexdigest()[:16]
+        tag = hashlib.sha256((code + runtime + proj + pin).encode()).hexdigest()[:16]
         d = self._cache("runner-" + tag)
         dll = os.path.join(d, "out", "BfaRunner.dll")
         if os.path.exists(dll):
             return dll
         with locked(os.path.join(d, ".lock")):
             if not os.path.exists(dll):
-                with open(os.path.join(d, "BfaRunner.cs"), "w", encoding="utf-8") as fh:
-                    fh.write(code)
-                with open(os.path.join(d, "BfaRunner.csproj"), "w", encoding="utf-8") as fh:
-                    fh.write(proj)
-                with open(os.path.join(d, "global.json"), "w", encoding="utf-8") as fh:
-                    fh.write(pin + "\n")
+                for name, text in (("BfaRunner.cs", code), ("BfaNative.cs", runtime), ("BfaRunner.csproj", proj),
+                                   ("global.json", pin + "\n")):
+                    with open(os.path.join(d, name), "w", encoding="utf-8") as fh:
+                        fh.write(text)
                 self._run([dotnet(), "build", "-c", "Release", "-o", "out.tmp", "-nologo", "-v:q", "-nodeReuse:false",
                            "-p:UseSharedCompilation=false"], cwd=d, timeout=900)
                 os.replace(os.path.join(d, "out.tmp"), os.path.join(d, "out"))
@@ -438,7 +437,7 @@ class CSharpAdapter(bfa_host.HostAdapter):
         data, m = self._find(function)
         with open(m["file"], encoding="utf-8-sig", errors="replace") as fh:
             lines = fh.read().split("\n")
-        source = "\n".join(lines[m["line"] - 1:m["end_line"]]) + "\n"
+        source = bfa_host.strip_hooks("\n".join(lines[m["line"] - 1:m["end_line"]]) + "\n")
         try:
             if self.project.get("problems"):
                 raise front.Unsupported(self.project["problems"][0])
@@ -474,8 +473,6 @@ class CSharpAdapter(bfa_host.HostAdapter):
                 "line_map": {str(k): v for k, v in line_map.items()},
                 "line": m["line"],
                 "end_line": m["end_line"],
-                "body_line": m["body_line"],
-                "close_line": m["body_close_line"],
                 "indent": m.get("indent") or "",
                 "clr_type": m["clr_type"],
                 "clr_params": [p["clr"] for p in m["params"]],
@@ -671,20 +668,29 @@ class CSharpAdapter(bfa_host.HostAdapter):
         if contract is None:
             raise ValueError("the C# hook needs the function's contract")
         a = contract["adapter"]
-        holder = holder_name(contract)
-        if f"class {holder}" in text:
-            return {"text": text}   # already hooked
+        bind = f"Bind({json.dumps(contract['function'])}, "
+        for b in re.findall(r"--- bfa:native[\s\S]*?--- end bfa:native ---", text):
+            if bind in b:   # ported before: replace the block of the method and its nested class
+                was = re.search(r"class (\w+)", b).group(1)
+                text = bfa_host.drop_hooks(text, lambda x: bind in x or f"({was}.On &&" in x)
+                break
+        at = self.runner.call("locate", {"text": text, "function": contract["function"]}, timeout=600)
+        if "open" not in at:
+            raise ValueError(f"cannot find {contract['function']} in {file}")
+        hooked, name = self._hooked(text, contract, at), os.path.join(self.root, file)
+        # What the port recognizes the method's code by: the file with this one hook, compiled.
+        plain = self._hooked(bfa_host.blank_hooks(text), contract, at)
+        code = self.runner.call("code", {
+            "file": name, "text": plain, "runtime": os.path.join(self.root, PORT_DIR, "BfaNative.cs"),
+            "runtime_text": self.port_files()["files"]["BfaNative.cs"],
+            "clr": {"type": a["clr_type"], "method": a["qualname"], "params": a["clr_params"]}}, timeout=900)["code"]
+        return {"text": hooked, "files": {"code.txt": "".join(h + "\n" for h in code)}}
+
+    @staticmethod
+    def _hooked(text, contract, at):
         lines = text.split("\n")
-        # Earlier hooks in this file moved the lines: map the original's.
-        keep = original_lines(lines)
-        try:
-            body, close = keep[a["body_line"] - 1], keep[a["close_line"] - 1]
-        except IndexError:
-            body = close = -1
-        if not (0 <= body < close < len(lines)) or not lines[body].rstrip().endswith("{") \
-                or not lines[close].strip().startswith("}"):
-            raise ValueError(f"cannot find the body of {contract['function']} in {file} (lines {a['body_line']}-"
-                             f"{a['close_line']})")
+        a, holder = contract["adapter"], holder_name(contract)
+        body, close = at["open"] - 1, at["close"] - 1
         ind = re.match(r"[ \t]*", lines[body]).group(0)
         unit = "\t" if ind.startswith("\t") else "    "
         inner = ind + unit
@@ -707,25 +713,7 @@ class CSharpAdapter(bfa_host.HostAdapter):
                   f"{ind}{END}"]
         lines[close + 1:close + 1] = nested
         lines[body + 1:body + 1] = top
-        return {"text": "\n".join(lines)}
-
-
-def original_lines(lines):
-    """Index in `lines` of each line of the file without its hooks (as the
-    engine strips them: each block and the blank line before it)."""
-    keep = []
-    i = 0
-    while i < len(lines):
-        if "--- bfa:native" in lines[i]:
-            e = next((j for j in range(i, len(lines)) if "--- end bfa:native ---" in lines[j]), None)
-            if e is not None:
-                if keep and keep[-1] == i - 1 and not lines[i - 1].strip():
-                    keep.pop()
-                i = e + 1
-                continue
-        keep.append(i)
-        i += 1
-    return keep
+        return "\n".join(lines)
 
 
 def function_method_name(function):

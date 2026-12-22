@@ -11,13 +11,17 @@ concurrency:
 
 jobs:
   test:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    name: ${{ matrix.machine.name }}, ${{ matrix.part }}
+    runs-on: ${{ matrix.machine.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        include:
+        # engine: lints, the engine, Python end to end, every language pack by itself
+        # languages: `bfa go --port`, `apply` and `undo` in every other language
+        # examples: every function of every example ported, run and timed
+        part: [engine, languages, examples]
+        machine:
           - { name: Linux x86-64, os: ubuntu-latest }
           - { name: Linux AArch64, os: ubuntu-24.04-arm }
           - { name: macOS Apple Silicon, os: macos-latest }
@@ -30,17 +34,28 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.3"
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: "1.24"
           cache: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: "22"
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.x"
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: ffi
+          coverage: none
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
       - name: Lua
         run: |
           # The Lua pack targets Lua 5.4 (Homebrew's `lua` is 5.5 now).
@@ -64,6 +79,11 @@ jobs:
           go version
           node --version
           java --version
+          dotnet --version
+          php --version
+          php -r 'exit(!PHP_ZTS && extension_loaded("ffi") ? 0 : 1);'
+          Rscript --version
+          lua -v
           (clang --version || cc --version) | head -1
           if [ "$(uname)" = Darwin ]; then
             sysctl -n machdep.cpu.brand_string
@@ -72,17 +92,26 @@ jobs:
             grep -m1 -E '^(flags|Features)' /proc/cpuinfo
           fi
       - name: Format and lints
-        if: runner.os == 'Linux' && runner.arch == 'X64'
+        if: matrix.part == 'engine' && runner.os == 'Linux' && runner.arch == 'X64'
         run: |
           cargo fmt --all --check
           cargo clippy --release --workspace --all-targets -- -D warnings
-      - name: Rust tests (engine, gates, end to end)
-        run: cargo test --release --workspace --no-fail-fast
+      - name: Build
+        run: cargo build --release --workspace
+      - name: The engine, its gates, and Python end to end
+        if: matrix.part == 'engine'
+        run: cargo test --release --workspace --lib --bins --test e2e --no-fail-fast
       - name: Lowering and glue against Python
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'engine' }}
         run: python3 adapters/python/tests/test_lowering.py --cases 500 --no-qemu
+      - name: Every language pack by itself
+        if: ${{ !cancelled() && matrix.part == 'engine' }}
+        run: python3 adapters/tests/test_packs.py --require
+      - name: Every other language end to end
+        if: matrix.part == 'languages'
+        run: cargo test --release -p bfa-cli --test 'lang_*' --no-fail-fast
       - name: Port the example on this machine and run it
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'examples' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -106,7 +135,7 @@ jobs:
           time python3 workload.py
           time BFA_DISABLE=1 python3 workload.py
       - name: Port the Ruby example on this machine and run it
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'examples' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -125,7 +154,7 @@ jobs:
           time ruby workload.rb
           time BFA_DISABLE=1 ruby workload.rb
       - name: Port the Go example on this machine and run it
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'examples' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -172,7 +201,7 @@ jobs:
           time "$RUNNER_TEMP/gowl"
           time BFA_DISABLE=1 "$RUNNER_TEMP/gowl"
       - name: Port the JavaScript example on this machine and run it
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'examples' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -191,7 +220,7 @@ jobs:
           time node workload.js
           time BFA_DISABLE=1 node workload.js
       - name: Port the Lua example on this machine and run it
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'examples' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -210,7 +239,7 @@ jobs:
           time lua workload.lua
           time BFA_DISABLE=1 lua workload.lua
       - name: Port the Rust example on this machine and run it
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'examples' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -222,10 +251,10 @@ jobs:
           cd "$work"
           "$bfa" scan
           "$bfa" go --port --focus kernels.close_pairs | tee ../go.txt
-          # On AArch64 the compiler's own optimizer vectorizes this loop much as
-          # the kernel does: the honest result there is that nothing is faster.
+          # On AArch64, LLVM compiles this loop to the two-lane loop the kernel
+          # has: the honest result there is that nothing is faster.
           if [ "$(uname -m)" != x86_64 ] && grep -q 'no correct candidate was measurably faster' ../go.txt; then
-            echo "::notice::$(uname -m): the compiler's code is as fast as the native kernel, so bfa installed nothing"
+            echo "::notice::$(uname -m): rustc's code is as fast as the native kernel, so bfa installed nothing"
             exit 0
           fi
           "$bfa" apply --attempt a1
@@ -250,7 +279,7 @@ jobs:
           time ./target/release/workload
           time BFA_DISABLE=1 ./target/release/workload
       - name: Port the C example on this machine and run it
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'examples' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -281,7 +310,7 @@ jobs:
           time make -s run
           time BFA_DISABLE=1 make -s run
       - name: Port the C++ example on this machine and run it
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'examples' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -314,7 +343,7 @@ jobs:
           time make -s run
           time BFA_DISABLE=1 make -s run
       - name: Port the Java example on this machine and run it
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'examples' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -324,13 +353,7 @@ jobs:
           export BFA_HOME="$RUNNER_TEMP/bfa-home-java"
           cd "$work"
           "$bfa" scan
-          "$bfa" go --port --focus demo.Kernels.closePairs | tee ../go.txt
-          # On AArch64 the compiler's own optimizer vectorizes this loop much as
-          # the kernel does: the honest result there is that nothing is faster.
-          if [ "$(uname -m)" != x86_64 ] && grep -q 'no correct candidate was measurably faster' ../go.txt; then
-            echo "::notice::$(uname -m): the compiler's code is as fast as the native kernel, so bfa installed nothing"
-            exit 0
-          fi
+          "$bfa" go --port --focus demo.Kernels.closePairs
           "$bfa" apply --attempt a1
           java bfa_native/Build.java
           sh run.sh
@@ -355,3 +378,83 @@ jobs:
           diff <(sh run.sh demo.Workload) <(BFA_DISABLE=1 sh run.sh demo.Workload)
           time sh run.sh demo.Workload
           time BFA_DISABLE=1 sh run.sh demo.Workload
+      - name: Port the C# example on this machine and run it
+        if: ${{ !cancelled() && matrix.part == 'examples' }}
+        shell: bash
+        env: { DOTNET_CLI_TELEMETRY_OPTOUT: "1", DOTNET_NOLOGO: "1", MSBUILDDISABLENODEREUSE: "1" }
+        run: |
+          set -euo pipefail
+          bfa="$PWD/target/release/bfa"
+          work="$RUNNER_TEMP/demo-csharp/project"
+          mkdir -p "$RUNNER_TEMP/demo-csharp"
+          cp -R examples/csharp-kernels "$work"
+          export BFA_HOME="$RUNNER_TEMP/bfa-home-csharp"
+          cd "$work"
+          "$bfa" scan
+          "$bfa" go --port
+          "$bfa" apply --attempt a1
+          dotnet build -c Release -nologo -v:q
+          sh bfa_native/build.sh
+          dotnet run --project test -c Release
+          mkdir ../status
+          cat > ../status/status.csproj <<'XML'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><RollForward>Major</RollForward><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+            <ItemGroup><ProjectReference Include="../project/csharp-kernels.csproj" /></ItemGroup>
+          </Project>
+          XML
+          cat > ../status/Status.cs <<'CS'
+          using System.Reflection;
+          using System.Text.Json;
+          var asm = typeof(BidKernels.Kernels).Assembly;
+          var main = asm.EntryPoint!;
+          main.Invoke(null, main.GetParameters().Length == 0 ? null : new object[] { Array.Empty<string>() });
+          var status = (string)asm.GetType("BfaNative.Runtime")!.GetMethod("Status", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, null)!;
+          Console.WriteLine(status);
+          var states = JsonDocument.Parse(status).RootElement.EnumerateObject().Select(p => p.Value.GetProperty("state").GetString()).ToList();
+          if (states.Count == 0 || states.Any(s => s != "native")) { Console.Error.WriteLine("a kernel did not load"); return 1; }
+          return 0;
+          CS
+          dotnet run --project ../status -c Release
+          app=bin/Release/net8.0/csharp-kernels.dll
+          diff <(dotnet "$app") <(BFA_DISABLE=1 dotnet "$app")
+          time dotnet "$app"
+          time BFA_DISABLE=1 dotnet "$app"
+      - name: Port the PHP example on this machine and run it
+        if: ${{ !cancelled() && matrix.part == 'examples' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bfa="$PWD/target/release/bfa"
+          work="$RUNNER_TEMP/demo-php"
+          cp -R examples/php-kernels "$work"
+          export BFA_HOME="$RUNNER_TEMP/bfa-home-php"
+          cd "$work"
+          "$bfa" scan
+          "$bfa" go --port
+          "$bfa" apply --attempt a1
+          php bfa_native/build.php
+          php tests/kernels_test.php
+          php -r 'require "kernels.php"; $st = BfaNative::status(); echo json_encode($st), "\n"; if (!$st || array_filter($st, fn($v) => $v["state"] !== "native")) { fwrite(STDERR, "a kernel did not load\n"); exit(1); }'
+          diff <(php workload.php) <(BFA_DISABLE=1 php workload.php)
+          time php workload.php
+          time BFA_DISABLE=1 php workload.php
+      - name: Port the R example on this machine and run it
+        if: ${{ !cancelled() && matrix.part == 'examples' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bfa="$PWD/target/release/bfa"
+          work="$RUNNER_TEMP/demo-r"
+          cp -R examples/r-kernels "$work"
+          export BFA_HOME="$RUNNER_TEMP/bfa-home-r"
+          cd "$work"
+          "$bfa" scan
+          "$bfa" go --port
+          "$bfa" apply --attempt a1
+          Rscript bfa_native/build.R
+          Rscript test/test_kernels.R
+          Rscript -e 'source("kernels.R"); st <- getOption("bfa.native")$status_of(); for (f in names(st)) cat(f, st[[f]]$state, "\n"); stopifnot(length(st) > 0L, all(vapply(st, function(v) identical(v$state, "native"), NA)))'
+          diff <(Rscript workload.R) <(BFA_DISABLE=1 Rscript workload.R)
+          time Rscript workload.R
+          time BFA_DISABLE=1 Rscript workload.R

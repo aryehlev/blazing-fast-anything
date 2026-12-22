@@ -11,8 +11,13 @@
 //! (BFA_FALLBACK), the function's own Rust code runs. [`status`] reports
 //! what each kernel did.
 //!
+//! A kernel stands for one text of its function (`function.txt`). The
+//! compiler compares the two ([`unedited`], a constant: neither text is in
+//! the program), so an edited function runs its own code until it is ported
+//! again.
+//!
 //! To remove the port: delete every `bfa:native` block and this directory.
-#![allow(dead_code)]
+#![allow(dead_code, unknown_lints, long_running_const_eval)]
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
@@ -30,21 +35,52 @@ struct Entry {
 
 static KERNELS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
+/// Does the function with a hook at `line` of the file `source` still read as
+/// `function`, whose line `above` (from 0) that line of the hook is?
+pub const fn unedited(source: &str, line: u32, function: &str, above: u32) -> bool {
+    let (s, f) = (source.as_bytes(), function.as_bytes());
+    let (mut i, mut n) = (0, 1);
+    while n + above < line {
+        if i == s.len() {
+            return false;
+        }
+        if s[i] == b'\n' {
+            n += 1;
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < f.len() {
+        if i < s.len() && s[i] == b'\r' {
+            i += 1; // function.txt has \n line ends
+        }
+        if i == s.len() {
+            return j + 1 == f.len(); // the file's last line may lack its newline
+        }
+        if s[i] != f[j] {
+            return false;
+        }
+        i += 1;
+        j += 1;
+    }
+    true
+}
+
 /// May the native kernel of `function` run? `state` is the hook's own
 /// cache (0: not decided yet, 1: native, 2: Rust).
 #[inline]
-pub fn ready(function: &'static str, state: &AtomicU8, stats: Stats) -> bool {
+pub fn ready(function: &'static str, state: &AtomicU8, stats: Stats, unedited: bool) -> bool {
     match state.load(Ordering::Relaxed) {
         1 => true,
         2 => false,
-        _ => decide(function, state, stats),
+        _ => decide(function, state, stats, unedited),
     }
 }
 
 #[cold]
 #[inline(never)]
-fn decide(function: &'static str, state: &AtomicU8, stats: Stats) -> bool {
-    let verdict = check(function);
+fn decide(function: &'static str, state: &AtomicU8, stats: Stats, unedited: bool) -> bool {
+    let verdict = if unedited { check(function) } else { "edited since its kernel was verified: runs as Rust".to_string() };
     let native = verdict == "native";
     let mut list = KERNELS.lock().unwrap_or_else(|e| e.into_inner());
     if !list.iter().any(|e| e.function == function) {

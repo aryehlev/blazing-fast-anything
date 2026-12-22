@@ -76,6 +76,10 @@ puts [a, b, st["state"], BfaNative.status["Kernels.close_pairs"]["fallbacks"], $
     assert_eq!(p.run("ruby", &["-e", probe]).trim(), "299 44850 native 1 0");
     assert_eq!(p.run("ruby", &["test/kernels_test.rb"]).trim(), "ok");
 
+    p.an_edited_function_runs_its_own_code(["kernels.rb", "def self.close_pairs", "n = 0", "n = 1000"], &expected, |own| {
+        p.run_as(own, "ruby", &["workload.rb"])
+    });
+
     p.expect(&["undo", "--attempt", &attempt], "undone");
     assert_eq!(tree(&p.dir), before, "undo must restore the project exactly");
 }

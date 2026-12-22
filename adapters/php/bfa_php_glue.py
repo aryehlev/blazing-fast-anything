@@ -48,6 +48,7 @@ Each call:
 """
 
 import struct
+import zlib
 
 import bfa_asm as A
 import bfa_glue_common as G
@@ -362,7 +363,9 @@ class Glue:
     def gen_probe(self):
         """probe(1.5, 7, true, "ab", [2.5, -3], &[0.5, 7]): 42 when every layout
         the glue reads is as expected (the by-reference array gets 4.25 at 0,
-        separated from its other copy), else the number of the failed check."""
+        separated from its other copy), else the number of the failed check.
+        Above the 42 is the CRC-32 of the function this library was built for:
+        one that PHP loaded at startup may be older than the deployed code."""
         f = self.f = self.m.func("bfa_glue_probe", [I, I])
         ex, rv = f.params
         code = f.var(I, "code")
@@ -415,7 +418,7 @@ class Glue:
         arr2 = self.separate(zv)
         f.br("eq", arr2, arr, done)
         f.store("f64", f.load("i64", arr2, disp=HT_DATA), f.lf(4.25))
-        f.li(42, d=code)
+        f.li(zlib.crc32(self.c["source"].encode()) << 8 | 42, d=code)
         f.place(done)
         f.store("i64", rv, code)
         self.set_type(rv, IS_LONG)

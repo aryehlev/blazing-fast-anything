@@ -24,6 +24,7 @@ use bfa_core::gen::Case;
 use bfa_core::{AbiRegs, ArgClass, Contract, RetTy, Scalar, Status, Ty, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Encode one value as its ABI bytes; None if not representable.
@@ -322,18 +323,28 @@ pub fn trampoline(arch: &str, os: &str) -> Result<String, String> {
     Ok(s)
 }
 
-/// The `bfa` executable that runs the guard child: `BFA_EXE`, this process
-/// when it is `bfa`, or a `bfa` next to it (or one directory up, for test
-/// binaries under `target/*/deps`).
+static GUARD_EXE: OnceLock<PathBuf> = OnceLock::new();
+
+/// This process answers `__guard` (it is the command line tool, whatever its
+/// file is called), so it can run the guard child itself.
+pub fn guard_with_this_process() {
+    if let Ok(me) = std::env::current_exe() {
+        let _ = GUARD_EXE.set(me);
+    }
+}
+
+/// The executable that runs the guard child: `BFA_EXE`, this process when it
+/// is `bfa`, or a `bfa` next to it (or one directory up, for test binaries
+/// under `target/*/deps`).
 fn guard_exe() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("BFA_EXE") {
         return Some(PathBuf::from(p));
     }
+    if let Some(p) = GUARD_EXE.get() {
+        return Some(p.clone());
+    }
     let me = std::env::current_exe().ok()?;
     let name = format!("bfa{}", std::env::consts::EXE_SUFFIX);
-    if me.file_name().is_some_and(|n| n == name.as_str()) {
-        return Some(me);
-    }
     let dir = me.parent()?;
     [dir.join(&name), dir.parent()?.join(&name)].into_iter().find(|p| p.is_file())
 }

@@ -8,18 +8,11 @@ mod common;
 use common::*;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
 
 /// The project's files without build output (`make` writes `_build/`, the
 /// port build `bfa_native/_build/`).
 fn sources(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     tree(dir).into_iter().filter(|(k, _)| !k.split(['/', '\\']).any(|part| part == "_build")).collect()
-}
-
-fn run_env(dir: &Path, cmd: &str, args: &[&str], env: &[(&str, &str)]) -> String {
-    let out = Command::new(cmd).args(args).current_dir(dir).envs(env.iter().copied()).output().unwrap();
-    assert!(out.status.success(), "{cmd} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).to_string()
 }
 
 /// The C compiler the example is built with. On macOS, Apple clang already
@@ -127,8 +120,12 @@ fn c_port_is_verified_applied_and_undone() {
     let exe = probe.display().to_string();
     assert_eq!(p.run(&exe, &[]).trim(), "299 0 calls=2 fallbacks=1 state=1");
     // BFA_DISABLE=1 runs the original for every call.
-    assert_eq!(run_env(&p.dir, &exe, &[], &[("BFA_DISABLE", "1")]).trim(), "299 0 calls=0 fallbacks=0 state=2");
-    assert_eq!(run_env(&p.dir, "make", &["-s", "run"], &[("BFA_DISABLE", "1")]), expected);
+    assert_eq!(p.run_as(true, &exe, &[]).trim(), "299 0 calls=0 fallbacks=0 state=2");
+    assert_eq!(p.run_as(true, "make", &["-s", "run"]), expected);
+
+    p.an_edited_function_runs_its_own_code(["kernels.c", "size_t close_pairs(", "pairs = 0", "pairs = 1000"], &expected, |own| {
+        p.run_as(own, "make", &["-s", "run"])
+    });
 
     p.expect(&["undo", "--attempt", &attempt], "undone");
     assert_eq!(sources(&p.dir), before, "undo must restore the project exactly");

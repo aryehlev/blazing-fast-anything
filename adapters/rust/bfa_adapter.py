@@ -122,9 +122,10 @@ def language_facts(params, returns, rust_ret):
 class ModFile:
     def __init__(self, rel, text, modpath, pub, child_dir):
         self.rel = rel
-        self.text = text
-        self.lines = text.splitlines()
-        self.toks = front.tokenize(text)
+        self.raw = text
+        self.text = bfa_host.blank_hooks(text)
+        self.lines = bfa_host.split_lines(self.text)
+        self.toks = front.tokenize(self.text)
         self.items, self.inner = front.parse_items(self.toks)
         self.modpath = modpath          # Rust path of the file's module
         self.pub = pub                  # reachable from outside the crate
@@ -350,7 +351,7 @@ class RustAdapter(bfa_host.HostAdapter):
         if mf.toks[ob + 1].text == "#":
             raise ValueError(f"{function}: inner attributes in the body are not supported")
         line, end_line = it["line"], it["end_line"]
-        source = "\n".join(mf.lines[line - 1:end_line]) + "\n"
+        source = bfa_host.strip_hooks("\n".join(bfa_host.split_lines(mf.raw)[line - 1:end_line]) + "\n")
         facts = language_facts(params, ret, info["rust_ret"])
         mut = [p["name"] for p in params if p["type"].startswith("mut_")]
         used = sorted(info["const_types"])
@@ -415,7 +416,7 @@ class RustAdapter(bfa_host.HostAdapter):
     def status_paths(self, crate):
         out = []
         for mf in crate.files:
-            if RUNTIME_BEGIN in mf.text and mf.pub:
+            if RUNTIME_BEGIN in mf.raw and mf.pub:
                 out.append("::".join(mf.modpath + ["bfa_native"]))
         return out
 
@@ -479,7 +480,7 @@ class RustAdapter(bfa_host.HostAdapter):
         fns = [x for x in items if x["kind"] == "fn"]
         if len(fns) != 1:
             raise front.Unsupported("not one function")
-        py = front.translate(toks, fns[0], self._consts(c, mf, inline), text.splitlines())[0]
+        py = front.translate(toks, fns[0], self._consts(c, mf, inline), bfa_host.split_lines(text))[0]
         return py
 
     def plant(self, function, count=3, seed=0, **_):
@@ -600,7 +601,7 @@ class RustAdapter(bfa_host.HostAdapter):
             raise ValueError("no function in the crate's library can be instrumented")
         for rel, ed in edits.items():
             mf = next(f for f in c.files if f.rel == rel)
-            text = mf.text
+            text = mf.raw
             for s, e, rep in sorted(ed, key=lambda x: (x[0], x[1]), reverse=True):
                 text = text[:s] + rep + text[e:]
             with open(os.path.join(croot, rel), "w", encoding="utf-8") as fh:
@@ -694,6 +695,8 @@ class RustAdapter(bfa_host.HostAdapter):
         function = contract["function"]
         rel = os.path.relpath(".", os.path.dirname(file or ".") or ".").replace(os.sep, "/")
         up = "" if rel == "." else rel + "/"
+        marker = f"--- bfa:native {function} "
+        text = bfa_host.drop_hooks(text, lambda b: marker in b)
         toks = front.tokenize(text)
         items, _ = front.parse_items(toks)
         for name in a.get("inline") or []:
@@ -704,18 +707,18 @@ class RustAdapter(bfa_host.HostAdapter):
         it = next((x for x in items if x["kind"] == "fn" and x["name"] == a["qualname"] and x["body"]), None)
         if it is None:
             raise ValueError(f"{function} not found in {file}")
-        lines = text.splitlines(keepends=True)
+        lines = bfa_host.split_lines(text, keepends=True)
         open_line = toks[it["body"][0]].line
-        marker = f"--- bfa:native {function} "
-        if marker not in text:
-            block = function_block(contract, up, bfa_host.machine_target(None))
-            lines[open_line:open_line] = ["\n", block]
+        block = function_block(contract, up, bfa_host.machine_target(None), os.path.basename(file or a["file"]),
+                               open_line - it["line"] + 1)
+        function = "".join(lines[it["line"] - 1:open_line] + [block] + lines[open_line:it["end_line"]])
+        lines[open_line:open_line] = [block]
         out = "".join(lines)
         if RUNTIME_BEGIN not in out:
             if out and not out.endswith("\n"):
                 out += "\n"
             out += "\n" + runtime_block(up)
-        return {"text": out}
+        return {"text": out, "function": function.replace("\r\n", "\n").rstrip("\n") + "\n"}
 
 
 def copy_crate(src, dst, state_dir=None):
@@ -733,6 +736,7 @@ def runtime_block(up):
         "functions and bfa_native/ to remove the port) ---\n"
         "/// BlazinglyFastAnything's native kernels: CPU checks and status (generated).\n"
         "#[doc(hidden)]\n"
+        "#[rustfmt::skip]\n"
         f"#[path = \"{up}bfa_native/bfa_native.rs\"]\n"
         "pub mod bfa_native;\n"
         "// --- end bfa:native ---\n")
@@ -741,7 +745,8 @@ def runtime_block(up):
 OUT_TYPE = {"f64": "f64", "i64": "i64", "i32": "i32", "usize": "i64", "bool": "u8"}
 
 
-def function_block(contract, up, target):
+def function_block(contract, up, target, base, above):
+    """The block for a function of the file `base`, its first line `above` lines below the function's."""
     a = contract["adapter"]
     info = a["rust"]
     function = contract["function"]
@@ -777,12 +782,15 @@ def function_block(contract, up, target):
             lo = front.INTS[cty][0]
             guards += f" && {name} == {cty + '::MIN' if v == lo and lo < 0 else v}"
     ind = "    "
+    runtime = f"crate::{a['file_module'] + '::' if a['file_module'] else ''}bfa_native"
     body = [
         f"{ind}// --- bfa:native {function} (generated by BlazinglyFastAnything: runs the verified native kernel; "
-        "delete this block to run only the Rust code below) ---",
+        "an edited function runs its own code until it is ported again; delete this block to run only the Rust code "
+        "below) ---",
         f"{ind}#[cfg(all(target_arch = \"{arch}\", target_os = \"{cfg_os}\"))]",
-        f"{ind}#[allow(unsafe_code, unused, non_snake_case, clippy::all)]",
-        f"{ind}{{",
+        f"{ind}#[allow(unsafe_code, unused, non_snake_case, clippy::all, unknown_lints, long_running_const_eval)]",
+        f"{ind}#[rustfmt::skip]",
+        f"{ind}let _: () = {{",
         f"{ind}    mod bfa_kernel {{",
         f"{ind}        ::std::arch::global_asm!(include_str!(\"{up}bfa_native/kernels/{sym}/kernel.s\"), {opts});",
         f"{ind}        ::std::arch::global_asm!(include_str!(\"{up}bfa_native/kernels/{sym}/glue.s\"), {opts});",
@@ -792,9 +800,12 @@ def function_block(contract, up, target):
         f"{ind}        fn {ext}_stats(out: *mut u64);",
         f"{ind}    }}",
         f"{ind}    static BFA_STATE: ::std::sync::atomic::AtomicU8 = ::std::sync::atomic::AtomicU8::new(0);",
-        f"{ind}    if crate::{a['file_module'] + '::' if a['file_module'] else ''}bfa_native::ready("
-        f"\"{function}\", &BFA_STATE, {ext}_stats){guards} {{",
+        f"{ind}    const BFA_UNEDITED: bool = {runtime}::unedited(include_str!({json.dumps(base)}), line!(),",
+        f"{ind}        include_str!(\"{up}bfa_native/kernels/{sym}/function.txt\"), @above@);",
+        f"{ind}    if {runtime}::ready(\"{function}\", &BFA_STATE, {ext}_stats, BFA_UNEDITED){guards} {{",
     ]
+    k = next(i for i, x in enumerate(body) if "line!()" in x)
+    body[k + 1] = body[k + 1].replace("@above@", str(above + k))
     if out_ty:
         body.append(f"{ind}        let mut bfa_out: {out_ty} = 0{'.0' if out_ty == 'f64' else ''};")
         ok = " && bfa_out >= 0" if ret == "usize" else ""
@@ -804,7 +815,7 @@ def function_block(contract, up, target):
     else:
         body.append(f"{ind}        if unsafe {{ {ext}_call({', '.join(call)}) }} == 0 {{")
         body.append(f"{ind}            return;")
-    body += [f"{ind}        }}", f"{ind}    }}", f"{ind}}}", f"{ind}// --- end bfa:native ---"]
+    body += [f"{ind}        }}", f"{ind}    }}", f"{ind}}};", f"{ind}// --- end bfa:native ---"]
     return "\n".join(body) + "\n"
 
 

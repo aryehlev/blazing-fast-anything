@@ -11,8 +11,10 @@ untouched arguments. Behaviour is unchanged; only speed differs.
 
 A kernel runs only on the platform it was verified for, and only if this CPU
 has every instruction-set extension its assembly may use (kernels.json
-`target`). Otherwise, or if a kernel is not built or fails to load, the
-function stays Python.
+`target`). It replaces only the function it was verified for: one edited
+since compiles to other code, and runs that code until it is ported again.
+In either case, or if a kernel is not built or fails to load, the function
+stays Python.
 
 Importing this costs next to nothing: it imports only importlib.machinery,
 reads the manifest from _build/_kernels.py (written by build.py, used only
@@ -123,18 +125,40 @@ def _features(ext=None):
 
 
 def _manifest():
+    """(the kernels, whether _build/ was made from this kernels.json)."""
     with open(os.path.join(_HERE, "kernels.json"), "rb") as fh:
         text = fh.read()
     try:
         from ._build._kernels import KERNELS, SOURCE
 
         if SOURCE == text:
-            return KERNELS
+            return KERNELS, True
     except ImportError:
         pass
-    import json  # not built, or kernels.json changed since: slower, still exact
+    import json
 
-    return json.loads(text)["kernels"]
+    return json.loads(text)["kernels"], False
+
+
+def _code(code, doc):
+    """What a code object does: all of it but its name, its place in the file and its docstring."""
+    consts = code.co_consts[1:] if doc else code.co_consts
+    return (code.co_code, code.co_names, code.co_varnames, code.co_cellvars, code.co_freevars, code.co_argcount,
+            getattr(code, "co_posonlyargcount", 0), code.co_kwonlyargcount, code.co_flags & 0xFF,
+            getattr(code, "co_exceptiontable", b""),
+            [_code(c, None) if hasattr(c, "co_code") else (type(c), repr(c)) for c in consts])
+
+
+def _unedited(fn, text):
+    """Whether `fn` compiles to the same code as `text`, the function its kernel was verified for."""
+    if type(fn) is not type(_unedited):
+        return False
+    here = fn.__code__
+    for c in compile(text, "<verified>", "exec", dont_inherit=True).co_consts:
+        if hasattr(c, "co_code") and c.co_name == here.co_name:
+            doc = fn.__doc__
+            return _code(here, doc) == _code(c, doc and c.co_consts and type(c.co_consts[0]) is str)
+    return False
 
 
 def _missing(target, ext=None):
@@ -166,7 +190,7 @@ def install(module_file, g):
         return
     try:
         rel = os.path.relpath(os.path.abspath(module_file), _ROOT).replace(os.sep, "/")
-        kernels = _manifest()
+        kernels, current = _manifest()
     except (ValueError, OSError, ImportError):
         return
     for k in kernels:
@@ -187,8 +211,11 @@ def install(module_file, g):
             _status[fn] = {"state": "unsupported-cpu", "missing": missing}
             continue
         path = library_path(k["ext"])
-        if not os.path.exists(path):
-            _status[fn] = {"state": "not built", "ext": k["ext"]}
+        if not current or not os.path.exists(path):
+            _status[fn] = {"state": "not built (run python3 bfa_native/build.py)", "ext": k["ext"]}
+            continue
+        if not _unedited(original, k["text"]):
+            _status[fn] = {"state": "edited since its kernel was verified: runs as Python"}
             continue
         try:
             # Loading runs only the glue's init, which uses the baseline ISA.
@@ -203,6 +230,9 @@ def install(module_file, g):
             continue
         try:
             ext.bind(original, g)
+        except RuntimeError as e:  # a module constant the kernel has built in
+            _status[fn] = {"state": f"{e}: runs as Python"}
+            continue
         except Exception as e:  # noqa: BLE001
             _status[fn] = {"state": f"load failed: {e}", "ext": k["ext"]}
             continue

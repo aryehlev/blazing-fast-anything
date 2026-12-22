@@ -169,7 +169,7 @@ def generate(contract, ext_name, target):
     done = f.label()
     f.bri("eq", status, 0, done)
     f.li(1, d=status)
-    for _p, buf, _n in saved:
+    for p, buf, nbytes in saved:
         skip = f.label()
         f.bri("eq", buf, 0, skip)
         f.call("memcpy", [ptrs[p["name"]], buf, nbytes], ret=I)

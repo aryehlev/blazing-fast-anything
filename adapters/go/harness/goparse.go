@@ -143,7 +143,13 @@ func onePackage(fset *token.FileSet, imp types.Importer, p listPkg, root, goVers
 	}
 	var files []*ast.File
 	for _, name := range p.GoFiles {
-		f, err := parser.ParseFile(fset, filepath.Join(p.Dir, name), nil, parser.ParseComments)
+		path := filepath.Join(p.Dir, name)
+		src, err := os.ReadFile(path)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		f, err := parser.ParseFile(fset, path, blankHooks(src), parser.ParseComments)
 		if err != nil {
 			errs = append(errs, err.Error())
 			continue
@@ -180,6 +186,32 @@ func onePackage(fset *token.FileSet, imp types.Importer, p listPkg, root, goVers
 	out["errors"] = errs
 	out["funcs"] = funcs
 	return out
+}
+
+// blankHooks turns the bfa:native blocks of a ported file to spaces: the file
+// as it was, with everything else in its place.
+func blankHooks(src []byte) []byte {
+	for at := 0; ; {
+		i := bytes.Index(src[at:], []byte("--- bfa:native"))
+		if i < 0 {
+			return src
+		}
+		from := bytes.LastIndexByte(src[:at+i], '\n') + 1
+		j := bytes.Index(src[at+i:], []byte("--- end bfa:native ---"))
+		if j < 0 {
+			return src
+		}
+		to := at + i + j
+		for to < len(src) && src[to] != '\n' {
+			to++
+		}
+		for k := from; k < to; k++ {
+			if src[k] != '\n' && src[k] != '\r' {
+				src[k] = ' '
+			}
+		}
+		at = to
+	}
 }
 
 func rel(root, path string) string {
@@ -415,6 +447,7 @@ func (c *conv) obj(o types.Object) node {
 		}
 	case *types.Const:
 		n["kind"] = "const"
+		n["global"] = o.Pkg() != nil && o.Parent() == o.Pkg().Scope()
 		n["c"] = constVal(o.Val(), o.Type())
 	case *types.Func:
 		n["kind"] = "func"
