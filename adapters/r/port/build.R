@@ -85,8 +85,8 @@ local({
   }
 
   assembler <- function() {
-    cc <- Sys.getenv("CC")
-    if (nzchar(cc)) return(cc)
+    cc <- strsplit(trimws(Sys.getenv("CC")), "[[:space:]]+")[[1L]]  # it may carry arguments: "ccache gcc"
+    if (length(cc)) return(cc)
     for (c in c("clang", "cc", "gcc")) if (nzchar(Sys.which(c))) return(c)
     fail("no assembler driver found (clang, cc or gcc; or set CC)")
   }
@@ -148,8 +148,8 @@ local({
                     c("-c", shQuote(gsrc), "-o", shQuote(go)),
                     c("-shared", shQuote(ko), shQuote(go), "-o", shQuote(tmp), "-lm", ldextra))
       for (s in steps) {
-        log <- suppressWarnings(system2(cc, s, stdout = TRUE, stderr = TRUE))
-        if (!is.null(attr(log, "status"))) fail("build failed: ", cc, " ", paste(s, collapse = " "), "\n",
+        log <- suppressWarnings(system2(cc[1L], c(cc[-1L], s), stdout = TRUE, stderr = TRUE))
+        if (!is.null(attr(log, "status"))) fail("build failed: ", paste(c(cc, s), collapse = " "), "\n",
                                                  paste(log, collapse = "\n"))
       }
       unlink(c(ko, go))
@@ -166,6 +166,7 @@ local({
   if (!quiet) {
     extra <- if (length(skipped)) paste0("; skipped for ", m$arch, "/", m$os, ": ", paste(skipped, collapse = ", "))
              else ""
-    cat(sprintf("bfa_native: %d kernel(s), %d assembled with %s%s\n", length(manifest$kernels), built, cc, extra))
+    cat(sprintf("bfa_native: %d kernel(s), %d assembled with %s%s\n", length(manifest$kernels), built,
+                paste(cc, collapse = " "), extra))
   }
 })

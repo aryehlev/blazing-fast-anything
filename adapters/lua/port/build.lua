@@ -120,7 +120,7 @@ end
 
 local function assembler()
   local cc = os.getenv("CC")
-  if cc and cc ~= "" then return cc end
+  if cc and cc:find("%S") then return cc end
   for _, c in ipairs({"clang", "cc", "gcc"}) do
     if sh("command -v " .. c .. " >/dev/null 2>&1") then return c end
   end

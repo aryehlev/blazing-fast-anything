@@ -17,8 +17,10 @@ boundary glue forces them in that same order):
 logical -> bool (scalars only), double and integer vectors -> slice<f64> and
 slice<i32>, raw vectors -> slice<u8>. `!anyNA(p)` and `length(p) ==
 length(q)` may appear too. The glue runs the original for any argument with
-attributes (names, dim, class, ...), an NA or NaN, or a vector longer than
-2^31 - 1 elements: inside the kernel numbers are plain values.
+attributes (names, dim, class, ...), an NA or NaN, a vector longer than
+2^31 - 1 elements, or one R has not laid out in memory (a compact `1:n`, for
+which the glue would have to make R allocate; `1:n + 0L` is an ordinary
+vector): inside the kernel numbers are plain values.
 
 How R differs from Python, and how the translation keeps R's meaning:
 
