@@ -127,9 +127,12 @@ holds everything the workload needs:
 | C, C++ | the folder that holds all sources |
 | Ruby, JavaScript, PHP, Lua, R | the package's root |
 
-The copies leave out what git ignores, `node_modules/`, virtual environments,
-build products and secrets such as `.env`. If the workload needs installed
-packages, let `[checks] build` install them: `build = ["npm", "ci"]`.
+The copies have the packages that are installed in the project:
+`node_modules/`, Composer's `vendor/`, `renv/library/` and `lua_modules/`.
+They leave out what git ignores otherwise, virtual environments, build
+products and secrets such as `.env`. If the program needs some of it, name it:
+`[project] needs = ["data", ".env"]`. All of this is frozen with the snapshot
+and copied, so that nothing the program does in a copy reaches the project.
 
 A program may use several ported projects, even two versions of one library:
 each function runs the kernel from its own project's `bfa_native/`.
@@ -233,7 +236,10 @@ equivalent command line.
 | `mcp [--print-config json\|toml]` | MCP server over stdio, bound to the project; or print a client configuration | — |
 
 State lives under `$BFA_HOME` (default `~/.bfa`), never in your project. A
-writer lock serialises commands that change state; reads never wait.
+writer lock serialises commands that change state; reads never wait. The
+newest three sessions of a project keep their built copies of it; older ones
+keep their evidence, attempts and backups, and copy the project again if you
+go on with them.
 
 ## Strategies
 
@@ -599,6 +605,7 @@ name = "shop"
 language = "python"                 # or a command speaking the adapter protocol
 python = "python3"                  # runs Python workloads and BFA's adapters; a path (".venv/bin/python") is relative to this file
 min_share = "1%"                    # functions below this share of the profile are not targets
+needs = ["data"]                    # ignored by git, but the program needs it: every copy gets it
 
 [[workload]]                        # one or more; each is timed and its output compared
 name = "main"

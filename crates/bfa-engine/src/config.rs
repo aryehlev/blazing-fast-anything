@@ -114,6 +114,8 @@ pub struct Project {
     pub min_share: Pct,
     /// Extra paths (globs relative to the root) excluded from the snapshot.
     pub exclude: Vec<String>,
+    /// Files and folders that git ignores but the program needs (data, generated code): every copy gets them.
+    pub needs: Vec<String>,
 }
 
 impl Default for Project {
@@ -124,6 +126,7 @@ impl Default for Project {
             python: std::env::var("BFA_PYTHON").unwrap_or_else(|_| "python3".into()),
             min_share: Pct(0.01),
             exclude: vec![],
+            needs: vec![],
         }
     }
 }

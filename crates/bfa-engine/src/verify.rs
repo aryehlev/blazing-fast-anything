@@ -333,18 +333,20 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
     let ctrl = runs_dir.join("control");
     let trial = runs_dir.join("trial");
     log(&format!("verifying {} ({} changed file(s)) in fresh checkouts", attempt.id, changed.len()));
-    for d in [&orig, &ctrl, &trial] {
-        store.checkout(&sid, d)?;
-    }
     let cleanup = |store: &Store| {
         for d in [&orig, &ctrl, &trial] {
             let _ = store.remove_checkout(&sid, d);
         }
         let _ = std::fs::remove_dir_all(&runs_dir);
     };
-    if let Err(e) = store.apply_patch(&trial, &patch) {
+    let made = [&orig, &ctrl, &trial].into_iter().try_for_each(|d| {
+        store.checkout(&sid, d)?;
+        store.furnish(&sid, d, &cfg.project.needs)
+    });
+    let patched = made.and_then(|()| store.apply_patch(&trial, &patch).map_err(|e| anyhow!("the patch does not apply to the snapshot: {e:#}")));
+    if let Err(e) = patched {
         cleanup(store);
-        bail!("the patch does not apply to the snapshot: {e:#}");
+        return Err(e);
     }
 
     let result = (|| -> Result<Evidence> {

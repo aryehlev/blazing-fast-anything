@@ -482,11 +482,31 @@ fn capture(cx: &Ctx, cfg: &Config, s: &mut Session, targets: &mut [Target], rep:
     Ok(())
 }
 
+/// The session's copy of the project for measuring, built. It is made again when a later scan removed it.
+pub fn lab(cx: &Ctx, cfg: &Config, session: &str) -> Result<PathBuf> {
+    let dir = cx.store.lab(session);
+    if !dir.exists() {
+        cx.say("making the session's copy of the project again…");
+        cx.store.checkout(session, &dir)?;
+        cx.store.furnish(session, &dir, &cfg.project.needs)?;
+        verify::build_kernels(cfg, &dir)?;
+        if let Some(o) = verify::build_project(cfg, &dir)?.filter(|o| !o.ok()) {
+            cx.store.remove_checkout(session, &dir)?;
+            bail!("[checks] build {} on the unmodified snapshot:\n{}", o.describe(), o.tail(10));
+        }
+    }
+    Ok(dir)
+}
+
+/// The search for kernels in that copy.
+pub fn open_lab(cx: &Ctx, cfg: &Config, session: &str, targets: &[Target]) -> Result<Lab> {
+    Lab::open(&lab(cx, cfg, session)?, cfg.typed(targets), &cx.store.session_dir(session).join("lab-state"), None)
+}
+
 /// Which of the targets can get a native kernel, and which have one.
 fn eligibility(cx: &Ctx, cfg: &Config, session: &str, targets: &mut [Target]) -> Result<()> {
     if cfg.native.enabled && !targets.is_empty() {
-        let dir = cx.store.session_dir(session);
-        let mut lab = Lab::open(&dir.join("lab"), cfg.typed(targets.iter()), &dir.join("lab-state"), None)?;
+        let mut lab = open_lab(cx, cfg, session, targets)?;
         lab.verbose = false;
         for t in targets {
             lab.eligibility(t);
@@ -502,7 +522,7 @@ pub fn add_targets(cx: &Ctx, cfg: &Config, s: &mut Session, focus: &mut [String]
     if focus.iter().all(|f| s.targets.iter().any(|t| &t.function == f)) {
         return Ok(());
     }
-    let mut rep = Replayer::start(&cx.store, cfg, &cx.store.session_dir(&s.id).join("lab"), false)?;
+    let mut rep = Replayer::start(&cx.store, cfg, &lab(cx, cfg, &s.id)?, false)?;
     let mut targets: Vec<Target> = vec![];
     for f in focus.iter_mut() {
         let known = |id: &str, new: &[Target]| s.targets.iter().chain(new).any(|t| t.function == id);
@@ -576,6 +596,9 @@ pub fn recipe_texts(found: &J) -> Vec<String> {
 }
 
 // ====================================================================== scan
+/// How many sessions keep their copies of the project, the new one included.
+const KEEP_COPIES: usize = 3;
+
 #[derive(Default)]
 pub struct ScanOpts {
     pub quick: bool,
@@ -609,8 +632,10 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
         notes: vec![],
         attempts: vec![],
     };
-    let lab_dir = cx.store.session_dir(&id).join("lab");
+    cx.store.tidy(KEEP_COPIES);
+    let lab_dir = cx.store.lab(&id);
     cx.store.checkout(&id, &lab_dir)?;
+    cx.store.furnish(&id, &lab_dir, &cfg.project.needs)?;
     // The project as it is runs the kernels it already has.
     if port::read_manifest(&lab_dir).is_some() {
         cx.say(&format!("building the kernels in {}/…", port::DIR));
@@ -839,7 +864,7 @@ pub fn context(cx: &Ctx, session: Option<&str>, focus: Option<&str>, attempt: Op
     }
     if let Some(f) = &focus {
         if details {
-            let mut rep = Replayer::start(&cx.store, &cfg, &cx.store.session_dir(&s.id).join("lab"), false)?;
+            let mut rep = Replayer::start(&cx.store, &cfg, &lab(cx, &cfg, &s.id)?, false)?;
             if let Ok(src) = rep.call("function_source", s.place(f), 60) {
                 let _ = writeln!(text, "\n```{}\n{}```", crate::adapter::fence(&cfg.project.language), src["source"].as_str().unwrap_or(""));
             }
@@ -965,7 +990,12 @@ pub fn new_attempt(cx: &Ctx, s: &mut Session, strategy: Strategy, focus: Vec<Str
         verifications: vec![],
         applied: None,
     };
-    cx.store.checkout(&s.id, &cx.store.workspace(&s.id, &id))?;
+    let workspace = cx.store.workspace(&s.id, &id);
+    cx.store.checkout(&s.id, &workspace)?;
+    if !port && matches!(a.strategy, Strategy::Manual | Strategy::SameAgent) {
+        // Someone works in it.
+        cx.store.furnish(&s.id, &workspace, &cx.cfg()?.project.needs)?;
+    }
     cx.store.save_attempt(&s.id, &a)?;
     s.attempts.push(id);
     cx.store.save_session(s)?;
@@ -1004,7 +1034,7 @@ pub fn brief(cx: &Ctx, cfg: &Config, s: &Session, a: &Attempt, feedback: Option<
         pct(cfg.proof.min_gain.0),
         pct(cfg.proof.max_memory_growth.0)
     );
-    let mut rep = Replayer::start(&cx.store, cfg, &cx.store.session_dir(&s.id).join("lab"), false)?;
+    let mut rep = Replayer::start(&cx.store, cfg, &lab(cx, cfg, &s.id)?, false)?;
     for f in &a.focus {
         let _ = writeln!(t, "\n## {f}\n");
         if let Some(x) = s.targets.iter().find(|x| &x.function == f) {
@@ -1040,8 +1070,7 @@ pub fn prepare(cx: &Ctx, session: Option<&str>, focus: &[String], port_mode: boo
     let mut a = new_attempt(cx, &mut s, Strategy::Manual, focus.clone(), port_mode)?;
     let ws = cx.store.workspace(&s.id, &a.id);
     if port_mode {
-        let dir = cx.store.session_dir(&s.id);
-        let mut lab = Lab::open(&dir.join("lab"), cfg.typed(&s.targets), &dir.join("lab-state"), None)?;
+        let mut lab = open_lab(cx, &cfg, &s.id, &s.targets)?;
         lab.verbose = false;
         let mut kernels = vec![];
         for f in &focus {
@@ -1372,8 +1401,7 @@ pub fn contract(cx: &Ctx, session: Option<&str>, function: &str) -> Result<Respo
     let cfg = cx.cfg()?;
     let s = cx.session(session)?;
     let f = resolve_focus(&s, function)?;
-    let dir = cx.store.session_dir(&s.id);
-    let mut lab = Lab::open(&dir.join("lab"), cfg.typed(&s.targets), &dir.join("lab-state"), None)?;
+    let mut lab = open_lab(cx, &cfg, &s.id, &s.targets)?;
     lab.verbose = false;
     let c = lab.contract(&f)?;
     let mut t = format!("{}\n\n", c.summary());

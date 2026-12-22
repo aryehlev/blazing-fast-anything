@@ -18,7 +18,7 @@ use crate::codegen::Candidate;
 use crate::config::Config;
 use crate::lab::Lab;
 use crate::model::{Attempt, Evidence, Session, Strategy, Target};
-use crate::ops::{add_targets, brief, est_max, new_attempt, port_possible, resolve_focus, verify_attempt, Ctx, Response};
+use crate::ops::{add_targets, brief, est_max, lab, new_attempt, open_lab, port_possible, resolve_focus, verify_attempt, Ctx, Response};
 use crate::port;
 use crate::proc;
 use crate::verify::{decode_cases, Replayer};
@@ -112,9 +112,7 @@ impl Run<'_> {
     // ---------------------------------------------------------------- port
     fn port(&mut self, targets: &[String]) -> Result<Vec<String>> {
         let sid = self.s.id.clone();
-        let lab_dir = self.cx.store.session_dir(&sid).join("lab");
-        let cfg = self.cfg.typed(&self.s.targets);
-        let mut lab = Lab::open(&lab_dir, cfg, &self.cx.store.session_dir(&sid).join("lab-state"), None)?;
+        let mut lab = open_lab(self.cx, &self.cfg, &sid, &self.s.targets)?;
         lab.logger = Some(self.cx.log.clone());
         let mut winners: Vec<(Contract, Candidate, bool)> = vec![];
         for f in targets {
@@ -173,8 +171,7 @@ impl Run<'_> {
     /// The same-language recipes, in one attempt with every function they
     /// apply to; if that does not verify, in one for each function.
     fn recipes(&mut self, targets: &[String]) -> Result<Vec<String>> {
-        let lab_dir = self.cx.store.session_dir(&self.s.id).join("lab");
-        let mut rep = Replayer::start(&self.cx.store, &self.cfg, &lab_dir, false)?;
+        let mut rep = Replayer::start(&self.cx.store, &self.cfg, &lab(self.cx, &self.cfg, &self.s.id)?, false)?;
         let mut done = vec![];
         if targets.len() > 1 && !self.separate {
             done = self.recipe_attempt(&mut rep, targets)?;
@@ -240,7 +237,7 @@ impl Run<'_> {
         // 1. the configured model
         if self.cfg.ai.provider != "none" {
             if let Some(provider) = ai::provider(&self.cfg.ai, &self.cx.store.session_dir(&sid).join("ai"))? {
-                let mut rep = Replayer::start(&self.cx.store, &self.cfg, &self.cx.store.session_dir(&sid).join("lab"), false)?;
+                let mut rep = Replayer::start(&self.cx.store, &self.cfg, &lab(self.cx, &self.cfg, &sid)?, false)?;
                 let a = new_attempt(self.cx, &mut self.s, Strategy::SameEditor, focus.clone(), false)?;
                 let mut feedback: Option<String> = None;
                 for round in 0..rounds.min(self.cfg.ai.calls_per_function.max(1)) {
