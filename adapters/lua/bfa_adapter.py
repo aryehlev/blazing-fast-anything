@@ -11,12 +11,14 @@ that is also assembly (bfa_lua_glue): a Lua C module with no C.
 Function ids: `kernels.dot` for a field of the table a module returns
 (`function M.dot` in kernels.lua, `lib/util.lua` -> `lib.util.dot`), `dot`
 for a global function, `Vec.dot` for a field of a global table. Local
-functions and methods (`function M:dot`) are not listed. The port replaces
-the field (or global) when the module loads; code that saved the function in
-a local before that keeps calling the original.
+functions and methods (`function M:dot`) appear in a profile and can be
+edited, not ported: the port replaces the field (or global) when the module
+loads; code that saved the function in a local before that keeps calling the
+original.
 """
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -311,7 +313,7 @@ class LuaAdapter(bfa_host.HostAdapter):
                 native = None
         return {"outcomes": [bfa_host.outcome_from_runner(o) for o in items], "native": native}
 
-    # -- workloads: the runner maps a Lua function (file, line) to its id
+    # -- workloads
     def _all(self):
         """({file:line: id} of every function, {id: file:line}): also of those that a port cannot replace."""
         ids, where = {}, {}
@@ -337,28 +339,44 @@ class LuaAdapter(bfa_host.HostAdapter):
                 ids.setdefault(at, fid)
         return ids, where
 
-    def _ids(self, only=None):
-        ids, targets = {}, {}
-        for f in self.functions():
-            rel, d = self.index[f["function"]]
-            ids[f"{rel}:{d.func.line}"] = f["function"]
-            if only is None or f["function"] in only:
-                targets[f["function"]] = self._target_of(self._info(rel), d)
-        return ids, targets
+    def _probed(self, run, what, **plan):
+        """Run the workload with probe.lua in every Lua process."""
+        own = os.environ.get("LUA_INIT_5_4", os.environ.get("LUA_INIT"))
+        return bfa_host.run_probed(self.root, run, what, json.dumps({**plan, "what": what, "root": self.root}), lambda d: {
+            "LUA_INIT_5_4": "@" + os.path.join(HERE, "probe.lua"), "BFA_LUA_PROBE": d,
+            **({} if own is None else {"BFA_LUA_INIT": own})})
 
     def profile(self, run=None, **_):
-        _, targets = self._ids()
         ids, where = self._all()
-        return self.runner.call("profile", {"run": run or [], "ids": ids, "where": where, "targets": targets}, timeout=3600)
+        entry = next((os.path.normpath(a) for a in (run or [])[1:] if os.path.isfile(os.path.join(self.root, a))), None)
+        texts, wall = self._probed(run, "profile", functions={os.path.join(self.root, at): fid for at, fid in ids.items()})
+        rows, seconds = {}, 0.0
+        for one in map(json.loads, texts):
+            seconds += one["seconds"]
+            step = one["seconds"] / max(one["samples"], 1)
+            for fid, r in dict(one["functions"]).items():
+                f = rows.setdefault(fid, {"self": 0.0, "total": 0.0, "callers": set()})
+                f["self"] += r["self"] * step
+                f["total"] += r["total"] * step
+                f["callers"] |= set(r["callers"])
+        whole = max(seconds, wall) or 1e-9
+        ports = {f["function"] for f in self.functions()}
+        out = []
+        for fid, f in rows.items():
+            file, _, line = where[fid].rpartition(":")
+            test = re.search(r"(^|/)test_[^/]*$|_(test|spec)\.lua$|^(tests?|spec)/", file)
+            out.append({"function": fid, "file": file, "line": int(line), "calls": 0, "self": f["self"], "total": f["total"],
+                        "self_frac": f["self"] / whole, "cum_frac": min(1.0, f["total"] / whole),
+                        "portable": fid in ports and file != entry and not test, "callers": sorted(f["callers"])[:8]})
+        out.sort(key=lambda f: -f["self"])
+        return {"wall_s": wall, "profiled_s": seconds, "functions": out}
 
     def capture(self, functions, run=None, limit=160, max_elems=1 << 16, seed=0, **_):
-        ids, targets = self._ids(set(functions))
-        r = self.runner.call("capture", {"run": run or [], "functions": sorted(targets), "limit": limit,
-                                         "max_elems": max_elems, "seed": seed, "ids": ids, "targets": targets},
-                             timeout=3600) if targets else {}
-        r["samples"] = {f: [[bfa_host.from_runner(a) for a in case] for case in (r.get("samples") or {}).get(f) or []]
-                        for f in functions}
-        return r
+        self.functions()
+        found = {f"{os.path.join(self.root, rel)}:{d.func.line}": f
+                 for f, (rel, d) in ((f, self.index[f]) for f in functions if f in self.index)}
+        texts, _wall = self._probed(run, "capture", functions=found, limit=limit, max_elems=max_elems, seed=seed)
+        return bfa_host.merge_captured(texts, functions, limit)
 
     # -- replay
     def plant(self, function, count=3, seed=0, **_):

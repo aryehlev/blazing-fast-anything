@@ -11,8 +11,9 @@
   "tests": ["lua", "test/kernels_test.lua"],
   "markers": [".luarc.json", ".busted", "init.lua"],
   "about": [
-    "Lua 5.4 (PUC-Rio) functions typed with LuaLS annotations (`---@param xs number[]`, `---@return integer`)",
+    "ports: functions in modules' tables and globals, typed with LuaLS annotations (`---@param xs number[]`, `---@return integer`); Lua 5.4 (PUC-Rio)",
+    "profiles, and edits by a model, an agent or hand: any function",
     "boundary glue is a Lua C module written in assembly; library functions it relies on are re-checked on every call",
-    "profiling and argument capture run the workload in process (`lua script.lua ...`)"
+    "profiling and argument capture (debug hooks) run the workload command as written, through LUA_INIT_5_4"
   ]
 }

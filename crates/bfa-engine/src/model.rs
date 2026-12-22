@@ -38,9 +38,25 @@ pub struct Baseline {
     /// can be ranked but not replayed) or `workload` (timing and output only).
     pub observability: String,
     pub seconds: f64,
+    /// The seconds of these in which the program itself runs, if they are the smaller part: `dotnet run`, say, takes
+    /// longer to start a program than many a program runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_s: Option<f64>,
     pub peak_kb: Option<u64>,
     pub stdout_sha: String,
     pub exit: String,
+}
+
+impl Baseline {
+    /// What a person can do about a command that takes most of its time before the program runs.
+    pub fn slow_start(&self) -> Option<String> {
+        let own = self.own_s?;
+        Some(format!(
+            "workload {}: the program itself runs for {own:.2} s of the command's {:.2} s. The rest is starting or building it, which no edit makes faster: \
+             let `run` start the built program, and name what builds it in `[checks] build`",
+            self.workload, self.seconds
+        ))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +71,9 @@ pub struct Profiled {
     pub share: f64,
     /// Share including callees.
     pub total_share: f64,
+    /// The part of the command's time in which the program does not run (`Baseline::own_s`).
+    #[serde(default)]
+    pub outside: f64,
     pub portable: bool,
     pub workload: String,
 }
@@ -66,6 +85,9 @@ pub struct Target {
     pub line: u64,
     pub share: f64,
     pub total_share: f64,
+    /// The part of the command's time in which the program does not run: the shares are of the rest.
+    #[serde(default)]
+    pub outside: f64,
     pub calls: u64,
     /// Captured calls (visible to briefs and the lab).
     pub captured: usize,

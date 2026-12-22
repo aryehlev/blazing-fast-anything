@@ -5,7 +5,7 @@
 
 Each program spins on the clock: for 480 ms in `slow`, a function of its entry file that does its work in a function
 literal where the language has them; for 240 ms in `medium`, a function of a library; and for 120 ms in `add`, a
-method. The profile must name the three with the file and the line they are written in, and with about these shares of
+method. Some work only when they are started as the workload says: with an argument, as the main program. The profile must name the three with the file and the line they are written in, and with about these shares of
 the program, in one of three tries: a profile counts the time a program has the processor, and on a busy machine others
 take some of it. Then the pack is asked for the arguments of all three and of a function that does not exist: what it
 cannot capture has no samples, and a function of the library has those it was called with.
@@ -67,14 +67,14 @@ def medium(ms: int, x: float) -> float:  # @medium
     return x
 '''}
 
-RUBY = {"main.rb": '''
+RUBY = {"Gemfile": "", "main.rb": '''
 require_relative "lib"
 
 class Box
   def add(ms) # @add
-    stop = Process.clock_gettime(Process::CLOCK_MONOTONIC) + ms / 1000.0
-    nil while Process.clock_gettime(Process::CLOCK_MONOTONIC) < stop
+    spin(ms)
   end
+  eval "def spin(ms) = (t = Time.now + ms / 1000.0; nil while Time.now < t)"
 end
 
 def slow(ms) # @slow
@@ -84,9 +84,17 @@ def slow(ms) # @slow
   end
 end
 
-slow(120)
-4.times { Lib.medium(60, 2.5) }
-Box.new.add(120)
+# As test frameworks do: the work is done when the program ends.
+at_exit { Box.new.add(DATA.read.to_i) }
+
+if $PROGRAM_NAME == __FILE__
+  slow(Integer(ARGV.fetch(0)))
+  Fiber.new { 2.times { Lib.medium(60, 2.5) } }.resume
+  Thread.new { 2.times { Lib.medium(60, 2.5) } }.join
+  exit
+end
+__END__
+120
 ''', "lib.rb": '''
 module Lib
   # @param ms [Integer]
@@ -121,9 +129,21 @@ local function slow(ms) -- @slow
   end)
 end
 
-slow(120)
-for _ = 1, 4 do lib.medium(60, 2.5) end
-setmetatable({}, Box):add(120)
+-- As modules do that are also programs: nothing is above the main chunk of a program.
+if not pcall(debug.getlocal, 4, 1) then
+  assert(arg[0] == "main.lua")
+  slow(tonumber(...))
+  local two = coroutine.wrap(function()
+    for _ = 1, 2 do lib.medium(60, 2.5) end
+    coroutine.yield()
+    lib.medium(60, 2.5)
+  end)
+  two()
+  two()
+  coroutine.resume(coroutine.create(lib.medium), 60, 2.5)
+  setmetatable({}, Box):add(120)
+  os.exit(true)
+end
 ''', "lib.lua": '''
 local M = {}
 
@@ -139,7 +159,20 @@ end
 return M
 '''}
 
+R_LIB = '''
+medium <- function(ms, x) { # @medium
+  stopifnot(is.double(ms), length(ms) == 1L, is.double(x), length(x) == 1L)
+  stop <- proc.time()[["elapsed"]] + ms / 1000
+  while (proc.time()[["elapsed"]] < stop) ms <- ms + 1
+  x
+}
+
+LIMIT <- 3
+some <- function(a, b, n = LIMIT) if (missing(b)) a else b + n
+'''
+
 R = {"main.R": '''
+rm(list = ls())
 source("lib.R")
 
 slow <- function(ms) { # @slow
@@ -155,17 +188,18 @@ add <- function(box, ms) { # @add
   box
 }
 
-slow(120)
-for (i in 1:4) medium(60, 2.5)
-add(list(n = 0), 120)$n
-''', "lib.R": '''
-medium <- function(ms, x) { # @medium
-  stopifnot(is.double(ms), length(ms) == 1L, is.double(x), length(x) == 1L)
-  stop <- proc.time()[["elapsed"]] + ms / 1000
-  while (proc.time()[["elapsed"]] < stop) ms <- ms + 1
-  x
+if (sys.nframe() == 0) {
+  ms <- as.numeric(commandArgs(trailingOnly = TRUE)[1])
+  stopifnot(some(1) == 1, some(1, 2) == 5)
+  invisible(lapply(ms, slow))
+  invisible(vapply(rep(ms / 2, 4), medium, 0, x = 2.5))
+  add(list(n = 0), ms)$n
+  quit(save = "no")
 }
-'''}
+''', "lib.R": R_LIB}
+
+# Asks what there is before it loads the library.
+R_ASKS = {"main.R": R["main.R"].replace("rm(list = ls())\nsource", 'if (!exists("medium")) source'), "lib.R": R_LIB}
 
 JS_MAIN = '''
 class Box {
@@ -567,9 +601,11 @@ def cases():
     lua = next((x for x in ("lua", "lua5.4") if shutil.which(x)), "lua")
     out = [
         ("python", "python", PYTHON, ["python3", "main.py"], [], "python3", "medium"),
-        ("ruby", "ruby", RUBY, ["ruby", "main.rb"], [], "ruby", "medium"),
-        ("lua", "lua", LUA, [lua, "main.lua"], [], lua, "medium"),
-        ("r", "r", R, ["Rscript", "main.R"], [], "Rscript", "medium"),
+        ("ruby", "ruby", RUBY, ["ruby", "main.rb", "120"], [], "ruby", "medium"),
+        ("ruby, bundle exec", "ruby", RUBY, ["bundle", "exec", "ruby", "main.rb", "120"], [], "bundle", "medium"),
+        ("lua", "lua", LUA, [lua, "main.lua", "120"], [], lua, "medium"),
+        ("r", "r", R, ["Rscript", "main.R", "120"], [], "Rscript", "medium"),
+        ("r, vanilla", "r", R_ASKS, ["Rscript", "--vanilla", "main.R", "120"], [], "Rscript", "medium"),
         ("javascript", "javascript", JAVASCRIPT, ["node", "main.js"], [], "node", "lib.half"),
         ("javascript, modules", "javascript", MODULES, ["node", "main.mjs"], [], "node", None),
         ("javascript, compiled", "javascript", MAPPED, ["node", "dist/main.js"], [], "node", None),

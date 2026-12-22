@@ -119,11 +119,11 @@ fn a_program_with_packages_and_ignored_data_is_edited() {
 }
 
 #[test]
-fn a_c_program_with_its_own_build_command_is_edited() {
+fn a_cpp_program_with_its_own_build_command_is_edited() {
     if !prerequisites() {
         return;
     }
-    if !have("cc", "--version") {
+    if !have("c++", "--version") {
         return skip("a C++ compiler is required");
     }
     let _serial = timing();
@@ -147,4 +147,34 @@ fn a_c_program_with_its_own_build_command_is_edited() {
     // The profile comes from a copy built with that command.
     let scan = p.expect(&["scan"], "measured");
     assert!(scan["data"]["targets"][0]["share"].as_f64().unwrap() > 0.5, "{}", text(&scan));
+}
+
+/// What an edit can gain is part of what the command takes, and a command can take longer to start a program than the
+/// program runs.
+#[test]
+fn a_slow_start_limits_the_estimate() {
+    if !prerequisites() {
+        return;
+    }
+    let _serial = timing();
+    let p = Project::empty("slow-start");
+    p.write(
+        "ids.py",
+        "def distinct(values):\n    kept = []\n    for value in values:\n        if value not in kept:\n            kept.append(value)\n    return kept\n",
+    );
+    p.write("main.py", "from ids import distinct\n\nprint(len(distinct([(i * 193) % 6007 for i in range(20000)])))\n");
+    p.write("python3", "#!/bin/sh\nsleep 3\nexec python3 \"$@\"\n");
+    std::fs::set_permissions(p.dir.join("python3"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let config =
+        |run: &str| format!("[project]\nname = \"ids\"\nlanguage = \"python\"\n\n[[workload]]\nname = \"ids\"\nrun = [\"{run}\", \"main.py\"]\n{PROOF}");
+    let scan = |run: &str| {
+        p.write("bfa.toml", &config(run));
+        let scan = p.expect(&["scan"], "measured");
+        let most = p.expect(&["plan"], "planned")["data"]["items"][0]["est_max"].as_f64().unwrap();
+        (scan["data"]["baselines"][0]["own_s"].as_f64(), most, text(&scan))
+    };
+    let (own, most, t) = scan("python3");
+    assert!(own.is_none() && most > 2.0 && !t.contains("starting or building"), "{most} {t}");
+    let (own, most, t) = scan("./python3");
+    assert!(own.is_some() && most < 2.0 && t.contains("starting or building it, which no edit makes faster"), "{most} {t}");
 }

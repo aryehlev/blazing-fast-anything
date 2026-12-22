@@ -66,6 +66,7 @@ to `bfa`'s stderr. A session keeps its state under `BFA_HOME` (default
 | `name` | `[project] language` in bfa.toml, and the directory name |
 | `display`, `fence` | "Lua"; the Markdown code-fence tag for prompts |
 | `exts` | source extensions; the scope gate uses them to recognise source files |
+| `edit_exts` | more extensions whose functions can be profiled and edited, but not ported (`.ts`, `.h`) |
 | `script` | the adapter program, relative to the pack (run with `python3`) |
 | `runtime` | command printing the runtime's version (`bfa doctor`) |
 | `port_build` | run in the project root after a port is written: builds `bfa_native/` (empty if the project's own build does it) |
@@ -73,6 +74,7 @@ to `bfa`'s stderr. A session keeps its state under `BFA_HOME` (default
 | `tests`, `markers` | `bfa init`: the usual test command; files that mark a project in this language |
 | `about` | `bfa languages`: one line per topic |
 | `comment` | line comment prefix for generated lines (`#`, `//`, `--`) |
+| `memory_slack_kb` | how much a change may add to the peak memory before it counts as growth (default 2048): more where a garbage collector decides the size of the heap |
 
 ## The adapter
 
@@ -141,14 +143,14 @@ not shipped code), or for C, in Python calling a shared library with ctypes.
 large arrays thousands of times. Encode only the calls that take a
 reservoir slot, and count distinct calls by a hash (or, where hashing every
 element is too slow, a sketch), never by keeping each call's encoding: the
-Lua and JavaScript runners first did that and needed minutes and gigabytes
+Lua and JavaScript packs first did that and needed minutes and gigabytes
 for a workload that ran in a second.
 
 ## The profile
 
 `profile` answers one question: in which of the project's functions does the
 program spend its time? It decides what BFA works on, so a function that it
-leaves out is never made faster. Three rules came out of comparing BFA with
+leaves out is never made faster. Four rules came out of comparing BFA with
 other tools on their own example programs, most of which are one script with
 everything in it:
 
@@ -159,15 +161,24 @@ everything in it:
 * **A function without a name counts for the one around it.** The time of a
   callback, a block or a lambda belongs to the function whose text has it.
 * **Run the program as it is**: the workload's own command and environment,
-  and the build that `[checks] build` names. Prefer sampling. A profiler that
-  stops at every call makes small functions look expensive.
+  and the build that `[checks] build` names. A script knows whether it was
+  started as a program (`if (sys.nframe() == 0)` in R, `$0 == __FILE__` in
+  Ruby, `DATA`, its arguments), and one that is loaded by a runner can do
+  nothing at all. Most languages load a file before the program when an
+  environment variable names it: put the profiler and the recorder of calls
+  there. `bfa_host.run_probed` starts the command that way and collects what
+  each of its processes wrote; `bfa_host.merge_captured` makes one result of
+  their calls. Load no library there that the program may want in another
+  version.
+* **Prefer sampling.** A profiler that stops at every call makes small
+  functions look expensive.
 
 | Pack | Measures with | Kind |
 |---|---|---|
 | python | `cProfile`, in the adapter's process | every call |
-| ruby | `TracePoint`, in the runner | every call |
-| lua | a hook every so many VM instructions, in the runner | samples |
-| r | `Rprof`, in the runner | samples |
+| ruby | `TracePoint`, in every Ruby process the command starts, through `RUBYOPT` | every call |
+| lua | a hook every so many VM instructions, in every Lua process the command starts, through `LUA_INIT_5_4` | samples |
+| r | `Rprof`, in every R process the command starts, through `R_PROFILE_USER` | samples |
 | javascript | Node's own profiler (`--cpu-prof`), in every process the command starts; reads source maps | samples |
 | php | a timer in each function, added while PHP loads the file | every call |
 | go | `runtime/pprof`, added to package `main` with `go build -overlay` | samples |

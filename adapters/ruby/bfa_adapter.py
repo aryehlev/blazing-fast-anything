@@ -14,6 +14,7 @@ defined at the top level).
 """
 
 import hashlib
+import json
 import os
 import re
 import sys
@@ -167,6 +168,48 @@ class RubyAdapter(bfa_host.HostAdapter):
             if d["function"] == function:
                 return rel, sexp, d, lines
         raise ValueError(f"{function} is no longer defined in {rel}")
+
+    # -- workloads
+    def _probed(self, run, what, *plan):
+        """Run the workload with probe/bfa_probe.rb in every Ruby process."""
+        own = os.environ.get
+        return bfa_host.run_probed(self.root, run, what, "\n".join([what, self.root, *plan]) + "\n", lambda d: {
+            "RUBYOPT": " ".join(filter(None, ["-rbfa_probe", own("RUBYOPT")])),
+            "RUBYLIB": os.pathsep.join(filter(None, [os.path.join(HERE, "probe"), own("RUBYLIB")])),
+            "BFA_RUBY_PROBE": d})
+
+    def profile(self, run=None, **_):
+        self.functions()
+        at = {(rel, d["line"]): fid for fid, (rel, d) in self.index.items()}
+        entry = next((os.path.normpath(a) for a in (run or [])[1:] if os.path.isfile(os.path.join(self.root, a))), None)
+        texts, wall = self._probed(run, "profile")
+        rows = {}
+        for r in (r for text in texts for r in json.loads(text)):
+            rel = os.path.relpath(r["file"], self.root)
+            fid = at.get((rel, r["line"])) or r["function"]
+            if not fid or set(rel.split(os.sep)[:-1]) & {".bfa", "bfa_native", "vendor", ".bundle"}:
+                continue
+            f = rows.setdefault(fid, {"function": fid, "file": rel, "line": r["line"], "calls": 0, "self": 0.0, "total": 0.0,
+                                      "callers": set()})
+            f["calls"] += r["calls"]
+            f["self"] += r["self"] / 1e9
+            f["total"] += r["total"] / 1e9
+            f["callers"] |= set(r["callers"]) - {None, fid}
+        measured = sum(f["self"] for f in rows.values())
+        whole = max(measured, wall) or 1e-9         # with what the program does outside of the project's methods
+        for f in rows.values():
+            base = os.path.basename(f["file"])
+            f.update(self_frac=f["self"] / whole, cum_frac=min(1.0, f["total"] / whole), callers=sorted(f["callers"])[:8],
+                     portable=f["file"] != entry and not base.startswith("test_") and not base.endswith(("_test.rb", "_spec.rb")))
+        return {"wall_s": wall, "profiled_s": measured, "functions": sorted(rows.values(), key=lambda f: -f["self"])}
+
+    def capture(self, functions, run=None, limit=160, max_elems=1 << 16, seed=0, **_):
+        if any(f not in self.index for f in functions):
+            self.functions()
+        found = [(f, *self.index[f]) for f in functions if f in self.index]
+        texts, _wall = self._probed(run, "capture", f"{limit}\t{max_elems}\t{seed}", *(
+            f"{f}\t{d['name']}\t{d['line']}\t{os.path.join(self.root, rel)}" for f, rel, d in found))
+        return bfa_host.merge_captured(texts, functions, limit)
 
     # -- contracts
     def analyze(self, function):

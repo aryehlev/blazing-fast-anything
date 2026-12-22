@@ -13,7 +13,8 @@
   "markers": ["global.json", "Directory.Build.props"],
   "comment": "//",
   "about": [
-    ".NET 8+ SDK-style projects (one .csproj at the root): static methods with int, long, double, bool and double[]/long[]/int[]/byte[] parameters, read with the SDK's C# compiler (Roslyn)",
+    "ports: static methods with int, long, double, bool and double[]/long[]/int[]/byte[] parameters, read with the SDK's C# compiler (Roslyn); .NET 8+ SDK-style projects (one .csproj at the root)",
+    "edits and profiles: any method",
     "the port is a P/Invoke declaration per method into a library assembled from the verified kernel and assembly glue (sh bfa_native/build.sh); the runtime is plain C#",
     "profiling and argument capture run the workload's entry point in process (`dotnet run`, `dotnet <app>.dll`)"
   ]

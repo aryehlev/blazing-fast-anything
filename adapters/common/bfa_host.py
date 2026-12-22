@@ -43,8 +43,6 @@ Runner methods (params -> result):
     drop          {id}                          -> {}
     execute       {id, function, file, impl, start}    -> items: outcomes
     bench         {id, function, file, impl, inner}    -> {ns}
-    profile       {run}                         -> {wall_s, profiled_s, functions}
-    capture       {run, functions, limit, seed, max_elems} -> {samples, calls, skipped, distinct}
     load_cases    {id, cases}                   -> {cases}
     run_cases     {id, function, file, impl, start, end} -> items: outcomes; {native}
     native_status {}                            -> {present, imported, kernels}
@@ -54,15 +52,28 @@ protocol. `impl` is {"kind": "reference"} or {"kind": "native", "lib", "ext"}
 for execute/bench, and {"kind": "current"} or {"kind": "source", "source",
 "label"} for run_cases. Language adapters may add methods of their own
 (e.g. `parse`).
+
+Workloads
+---------
+A workload is measured in its own processes, started as its user starts it:
+`run_probed` runs the command with a probe that the language loads before the
+program (RUBYOPT, LUA_INIT, R's start-up file, ...). A pack that can only run
+it inside of its runner gives the runner two more methods, which `profile` and
+`capture` call:
+
+    profile       {run}                         -> {wall_s, profiled_s, functions}
+    capture       {run, functions, limit, seed, max_elems} -> {samples, calls, skipped, distinct}
 """
 
 import json
 import os
 import queue
 import re
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -384,6 +395,56 @@ def machine_target(target=None):
 
 def link_flags():
     return {"ldflags": ["-undefined", "dynamic_lookup"] if sys.platform == "darwin" else []}
+
+
+def run_probed(root, run, what, plan, env, argv=None):
+    """Run a workload as its user starts it, with a probe in every process of its language: at the top level of its own
+    process, with its own arguments.
+
+    `env(folder)` are the variables that make the language load the probe. `plan` is the text of the file `plan` in that
+    folder, and each process leaves a file `<what>-...` there. `argv` is the command where it has to differ from `run`.
+    Returns the texts of those files, and the seconds the command took.
+    """
+    if not run:
+        raise ValueError("no workload command")
+    d = tempfile.mkdtemp(prefix="bfa-probe-")
+    try:
+        with open(os.path.join(d, "plan"), "w", encoding="utf-8") as fh:
+            fh.write(plan)
+        t0 = time.monotonic()
+        r = subprocess.run(argv or run, cwd=root, env={**os.environ, **env(d)}, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=3600)
+        wall = time.monotonic() - t0
+        if r.returncode != 0:
+            tail = "\n".join(r.stderr.decode("utf-8", "replace").splitlines()[-12:])
+            raise RuntimeError(f"workload {' '.join(run)} exited with {r.returncode}:\n{tail}")
+        texts = []
+        for name in sorted(os.listdir(d)):
+            if name.startswith(what + "-"):
+                with open(os.path.join(d, name), encoding="utf-8", errors="replace") as fh:
+                    texts.append(fh.read())
+        if not texts:
+            raise RuntimeError(f"nothing was measured in the workload {' '.join(run)}: none of its processes loaded what "
+                               f"{' and '.join(k for k in env(d) if not k.startswith('BFA_'))} asks for, or ran to its end")
+        return texts, wall
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def merge_captured(texts, functions, limit, name=lambda f: f):
+    """What the processes of a workload captured, as one: `name(function)` is what they call a function."""
+    out = {"samples": {f: [] for f in functions}}
+    for key in ("calls", "skipped", "distinct"):
+        out[key] = {f: 0 for f in functions}
+    for text in texts:
+        r = json.loads(text)
+        for f in functions:
+            out["samples"][f] += [[from_runner(a) for a in case] for case in (r["samples"] or {}).get(name(f)) or []]
+            for key in ("calls", "skipped", "distinct"):
+                out[key][f] += int((r[key] or {}).get(name(f)) or 0)
+    for f in functions:
+        del out["samples"][f][limit:]
+    return out
 
 
 class HostAdapter(bfa_edits.Edits):

@@ -12,7 +12,8 @@
   "tests": ["php", "tests/kernels_test.php"],
   "markers": ["composer.json", "composer.lock", "phpunit.xml", "phpunit.xml.dist"],
   "about": [
-    "PHP 8.2+ (CLI, non-thread-safe) functions and static methods typed by declarations and docblocks (`array $xs` with `@param float[] $xs`)",
+    "ports: functions and static methods typed by declarations and docblocks (`array $xs` with `@param float[] $xs`); PHP 8.2+ (CLI, non-thread-safe)",
+    "edits and profiles: any function or method",
     "boundary glue is a PHP extension written in assembly: lists are read in place, by-reference arrays written back on success; loaded through FFI from inside the process, or with `-d extension=`",
     "profiling and argument capture run the workload in a child `php` that serves the project's files with a call at the top of each function"
   ]

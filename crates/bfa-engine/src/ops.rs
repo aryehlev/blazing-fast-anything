@@ -146,10 +146,12 @@ fn pct(x: f64) -> String {
     format!("{:.1}%", x * 100.0)
 }
 
-/// Amdahl limit if the function's inclusive time went to zero. It is a rough
-/// estimate: deterministic profiling inflates per-call overhead, so a fast
-/// rewrite can beat it, and native call overhead can fall short of it.
-pub fn est_max(share: f64) -> f64 {
+/// Amdahl limit of the workload's command if the function's inclusive time
+/// went to zero. It is a rough estimate: deterministic profiling inflates
+/// per-call overhead, so a fast rewrite can beat it, and native call overhead
+/// can fall short of it.
+pub fn est_max(t: &Target) -> f64 {
+    let share = t.total_share * (1.0 - t.outside);
     if share >= 1.0 {
         f64::INFINITY
     } else {
@@ -416,6 +418,7 @@ fn target_of(p: &Profiled) -> Target {
         line: p.line,
         share: p.share,
         total_share: p.total_share,
+        outside: p.outside,
         calls: p.calls,
         ..Default::default()
     }
@@ -607,6 +610,26 @@ pub struct ScanOpts {
     pub limit: usize,
 }
 
+/// The part of a workload's command that is not the program: what starts it, and builds it first (`dotnet run`). `own` is
+/// how long the program ran while it was profiled. Below half a second, or half of the command, it does not matter.
+fn outside_of_program(cfg: &Config, w: &crate::config::Workload, lab: &Path, b: &mut Baseline, own: Option<f64>) -> Result<f64> {
+    let Some(own) = own.filter(|s| *s > 0.0) else { return Ok(0.0) };
+    let most = |seconds: f64| seconds - own > 0.5 && own < seconds / 2.0;
+    if most(b.seconds) {
+        // The first run in a fresh copy may have built the program, and the next ones only start it.
+        let out = verify::run_argv(cfg, &w.run, lab, &w.env, w.timeout.0)?;
+        if out.ok() {
+            b.seconds = b.seconds.min(out.elapsed.as_secs_f64());
+        }
+    }
+    Ok(if most(b.seconds) {
+        b.own_s = Some(own);
+        1.0 - own / b.seconds
+    } else {
+        0.0
+    })
+}
+
 pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
     let cfg = cx.cfg()?;
     if cfg.workloads.is_empty() {
@@ -667,6 +690,7 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
             workload: w.name.clone(),
             observability: observability.into(),
             seconds: out.elapsed.as_secs_f64(),
+            own_s: None,
             peak_kb: out.peak_kb,
             stdout_sha: sha256_hex(&verify::filtered(&out.bytes, &ignore)),
             exit: "exit 0".into(),
@@ -674,7 +698,8 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
     }
     // 2. profile
     let mut rep = Replayer::start(&cx.store, &cfg, &lab_dir, true)?;
-    for w in &cfg.workloads {
+    for (w, baseline) in cfg.workloads.iter().zip(&mut s.baselines) {
+        let mut outside = 0.0;
         let funcs: Vec<J> = if let Some(pc) = &o.profile_command {
             let req = json!({"version": 1, "workload": {"name": w.name, "run": w.run, "cwd": lab_dir}});
             let out = proc::run_measured(pc, &lab_dir, &BTreeMap::new(), Some(serde_json::to_vec(&req)?), Duration::from_secs(3600))?;
@@ -687,7 +712,10 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
             cx.say(&format!("profiling workload {}…", w.name));
             rep.adapter.use_env(&w.env)?;
             match rep.call("profile", entry, 3600) {
-                Ok(r) => r["functions"].as_array().cloned().unwrap_or_default(),
+                Ok(r) => {
+                    outside = outside_of_program(&cfg, w, &lab_dir, baseline, r["wall_s"].as_f64())?;
+                    r["functions"].as_array().cloned().unwrap_or_default()
+                }
                 Err(e) => {
                     s.notes.push(format!("workload {}: profiling failed ({e:#}); name functions with --focus, or rank them with --profile-command", w.name));
                     vec![]
@@ -723,6 +751,7 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
                 calls: f["calls"].as_u64().unwrap_or(0),
                 share: f["self_frac"].as_f64().or_else(|| f["share"].as_f64()).unwrap_or(0.0),
                 total_share: f["cum_frac"].as_f64().or_else(|| f["share"].as_f64()).unwrap_or(0.0),
+                outside,
                 portable: f["portable"].as_bool().unwrap_or(true),
                 workload: w.name.clone(),
             });
@@ -785,6 +814,9 @@ fn context_text(s: &Session, focus: Option<&str>, cfg: &Config, store: &Store) -
     for b in &s.baselines {
         let _ = writeln!(t, "  workload {:<10} {:.3}s, peak {} KiB, observability: {}", b.workload, b.seconds, b.peak_kb.unwrap_or(0), b.observability);
     }
+    for n in s.baselines.iter().filter_map(Baseline::slow_start) {
+        let _ = writeln!(t, "  note: {n}");
+    }
     for n in &s.notes {
         let _ = writeln!(t, "  note: {n}");
     }
@@ -803,7 +835,7 @@ fn context_text(s: &Session, focus: Option<&str>, cfg: &Config, store: &Store) -
                 (false, false) => "same-language only".to_string(),
             };
             let [own, total, most] =
-                if x.unprofiled { ["?", "?", "?"].map(String::from) } else { [pct(x.share), pct(x.total_share), format!("{:.2}x", est_max(x.total_share))] };
+                if x.unprofiled { ["?", "?", "?"].map(String::from) } else { [pct(x.share), pct(x.total_share), format!("{:.2}x", est_max(x))] };
             let _ = writeln!(t, "  {:<38} {own:>7} {total:>7} {most:>8} {:>4}+{:<4}  {options}", x.function, x.captured, x.held_out);
         }
     }
@@ -883,7 +915,7 @@ fn time_share(t: &Target) -> String {
         return "no profile says how much time it takes".into();
     }
     let calls = if t.calls > 0 { format!(", {} calls", t.calls) } else { String::new() };
-    format!("self {}, total {}{calls}; whole-program limit ≈{:.2}x (profiler estimate)", pct(t.share), pct(t.total_share), est_max(t.total_share))
+    format!("self {}, total {}{calls}; whole-program limit ≈{:.2}x (profiler estimate)", pct(t.share), pct(t.total_share), est_max(t))
 }
 
 // ====================================================================== plan
@@ -911,7 +943,7 @@ pub fn plan_items(cfg: &Config, s: &Session, focus: &[String], mode: &str) -> Ve
             items.push(PlanItem {
                 function: t.function.clone(),
                 strategy: strategy.into(),
-                est_max: est_max(t.total_share),
+                est_max: est_max(t),
                 share: t.total_share,
                 why,
                 command: ["bfa"].iter().chain(args).chain(&["--focus", t.function.as_str()]).map(|a| a.to_string()).collect(),

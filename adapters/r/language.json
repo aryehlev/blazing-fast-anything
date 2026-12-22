@@ -11,8 +11,9 @@
   "tests": ["Rscript", "test/test_kernels.R"],
   "markers": ["DESCRIPTION", ".Rprofile", "renv.lock"],
   "about": [
-    "R 4.1+ functions typed by a leading stopifnot() (`stopifnot(is.double(xs), is.double(floor), length(floor) == 1L)`)",
+    "ports: functions typed by a leading stopifnot() (`stopifnot(is.double(xs), is.double(floor), length(floor) == 1L)`); R 4.1+",
+    "profiles, and edits by a model, an agent or hand: any function",
     "boundary glue is a set of .Call routines written in assembly against R's C API; base functions are re-checked on every call",
-    "profiling (Rprof) and argument capture run the workload in process (`Rscript script.R ...`)"
+    "profiling (Rprof) and argument capture run the workload command as written, through R's start-up file (R_PROFILE_USER)"
   ]
 }

@@ -13,7 +13,8 @@
   "markers": ["pom.xml", "build.gradle", "build.gradle.kts", ".java-version"],
   "comment": "//",
   "about": [
-    "Java 17+ (JDK with javac): static methods on int, long, double, boolean and their arrays (byte[] too), parsed and typed by javac's own tree API",
+    "ports: static methods on int, long, double, boolean and their arrays (byte[] too), parsed and typed by javac's own tree API; Java 17+ (JDK with javac)",
+    "edits and profiles: any method",
     "boundary glue is JNI written in assembly; the port adds a nested BfaKernels class and a call at the top of each ported method",
     "profiling (JDK Flight Recorder) and argument capture (a Java agent) run the workload command as written, through JAVA_TOOL_OPTIONS"
   ]

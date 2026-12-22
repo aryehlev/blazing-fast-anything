@@ -12,7 +12,8 @@
   "markers": ["Cargo.toml"],
   "comment": "//",
   "about": [
-    "Rust 2015-2024 crates with a library target, or a workspace of them: free functions over f64, i64, i32, usize, bool and slices",
+    "ports: free functions over f64, i64, i32, usize, bool and slices, in crates with a library target or a workspace of them; Rust 2015-2024 (rustc 1.85+)",
+    "edits and profiles: any function or method, programs too",
     "the runner is a crate BFA generates and builds with cargo; it calls the library's pub functions",
     "a port adds a block to each ported function that assembles kernel and glue with global_asm! (no C, no build.rs)"
   ]

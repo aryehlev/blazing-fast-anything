@@ -19,6 +19,7 @@ function.
 """
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -37,6 +38,7 @@ import bfa_r_lower  # noqa: E402
 
 SKIP_DIRS = {".git", ".bfa", "bfa_native", "renv", "packrat", "node_modules", "test", "tests", "testthat", "tmp",
              "build", "vendor"}
+RPROF_FRAME = re.compile(r'(?:(\d+)#(\d+) )?"((?:[^"\\]|\\.)*)"')      # the line a function is at, and its name
 NOT_PORTABLE = re.compile(r"(^|/)(test[-_][^/]*|[^/]*[-_]test|workload|bench(mark)?|main)\.[Rr]$")
 
 HOOK = (
@@ -326,32 +328,116 @@ class RAdapter(bfa_host.HostAdapter):
         return {"outcomes": [bfa_host.outcome_from_runner(o) for o in items], "native": native}
 
     # -- workloads
-    def profile(self, run=None, **_):
-        where = {f["function"]: f for f in self.functions()}
-        r = self.runner.call("profile", {"run": run or [], "names": sorted(self.names)}, timeout=3600)
-        out = []
-        for f in r.get("functions") or []:
-            w = where.get(self.names.get(f.get("name")))
-            if w is None:
+    @staticmethod
+    def _started(run):
+        """The workload's command with R's start-up file left to BFA, whether R would have read the user's, and the script
+        that the command names, if it names one."""
+        name = re.sub(r"\.exe$", "", os.path.basename(run[0]))
+        if name not in ("R", "Rscript"):
+            return list(run), True, None
+        argv, own, script, k = [run[0]], True, None, 1
+        while k < len(run) and run[k] != "--args" and not (name == "Rscript" and script):
+            a = run[k]
+            k += 1
+            if a in ("--vanilla", "--no-init-file"):
+                own = False
+                argv += ["--no-save", "--no-restore", "--no-site-file", "--no-environ"] if a == "--vanilla" else []
                 continue
-            out.append(dict(f, function=w["function"], file=w["file"], line=w["line"],
-                            portable=not NOT_PORTABLE.search(w["file"])))
-        r["functions"] = out
-        return r
+            argv.append(a)
+            if a in ("-e", "-f", "-g") and k < len(run):
+                argv.append(run[k])
+                script = run[k] if a == "-f" else script
+                k += 1
+            elif a.startswith("--file="):
+                script = a[len("--file="):]
+            elif not a.startswith("-") and (name == "Rscript" or a.endswith((".R", ".r"))):
+                script = a
+        return argv + list(run[k:]), own, script
+
+    def _probed(self, run, what, **plan):
+        """Run the workload with probe.R as the start-up file of every R process."""
+        argv, own, _script = self._started(run) if run else (None, True, None)
+        plan.update(what=what, read_user_profile=own, user_profile=os.environ.get("R_PROFILE_USER"))
+        return bfa_host.run_probed(self.root, run, what, json.dumps(plan), lambda d: {
+            "R_PROFILE_USER": os.path.join(HERE, "probe.R"), "BFA_R_PROBE": d}, argv)
+
+    def profile(self, run=None, **_):
+        functions = self.functions()
+        script = self._started(run)[2] if run else None
+        main = os.path.relpath(os.path.join(self.root, script), self.root) if script else None
+        ranges, mains = {}, {}
+        for fid, (rel, d) in self.index.items():
+            ranges.setdefault(rel, []).append((d.line, d.end_line, fid))
+            if rel == main:
+                mains[d.name] = fid
+        texts, wall = self._probed(run, "profile", main=sorted(mains))
+        found = {}
+
+        def file_of(name):
+            """The project's file that a program calls `name`."""
+            if name not in found:
+                rel = os.path.relpath(os.path.join(self.root, name), self.root)
+                if rel not in ranges:       # named from another folder: source(file, chdir = TRUE)
+                    ends = [r for r in ranges if ("/" + r).endswith("/" + os.path.basename(name))]
+                    rel = ends[0] if len(ends) == 1 and not os.path.isabs(name) else None
+                found[name] = rel
+            return found[name]
+
+        def function_of(name, file, line):
+            if file is not None:
+                if file.startswith("bfa-main:"):
+                    return mains.get(file[len("bfa-main:"):])
+                for first, last, fid in ranges.get(file_of(file)) or ():
+                    if first <= line <= last:
+                        return fid
+            return self.names.get(name)
+
+        stats, seconds = {}, 0.0
+        for text in texts:
+            files, step = {}, 0.01
+            for line in text.splitlines():
+                head = re.search(r"sample\.interval=(\d+)", line)
+                if head:
+                    step = int(head[1]) / 1e6
+                    continue
+                named = re.match(r"#File (\d+): (.*)", line)
+                if named:
+                    files[named[1]] = named[2]
+                    continue
+                # Innermost first. What R does for a function is part of it, and so are the arguments that it wrote for a
+                # call: they are evaluated inside of the called function.
+                stack = [fid for f, at, name in RPROF_FRAME.findall(line)
+                         for fid in [function_of(name, files.get(f), int(at or 0))] if fid]
+                seconds += step
+                outer = None
+                for fid in dict.fromkeys(reversed(stack)):
+                    s = stats.setdefault(fid, {"self": 0.0, "total": 0.0, "callers": set()})
+                    s["self"] += step if fid == stack[0] else 0
+                    s["total"] += step
+                    s["callers"] |= {outer} - {None}
+                    outer = fid
+        whole = max(seconds, wall) or 1e-9
+        out = []
+        for f in functions:
+            s = stats.get(f["function"])
+            if s:
+                out.append({**f, "calls": 0, "self": s["self"], "total": s["total"], "self_frac": s["self"] / whole,
+                            "cum_frac": s["total"] / whole, "portable": not NOT_PORTABLE.search(f["file"]),
+                            "callers": sorted(s["callers"])[:8]})
+        out.sort(key=lambda f: -f["self"])
+        return {"wall_s": wall, "profiled_s": seconds, "functions": out}
 
     def capture(self, functions, run=None, limit=160, max_elems=1 << 16, seed=0, **_):
         if any(f not in self.index for f in functions):
             self.functions()
         names = {self._name(f): f for f in functions if f in self.index}
-        r = self.runner.call("capture", {"run": run or [], "functions": sorted(names), "limit": limit,
-                                         "max_elems": max_elems, "seed": seed}, timeout=3600)
-        out = {}
-        for key in ("calls", "skipped", "distinct"):
-            out[key] = {names[n]: v for n, v in (r.get(key) or {}).items() if n in names}
-        out["samples"] = {f: [] for f in functions}
-        out["samples"].update({names[n]: [[bfa_host.from_runner(a) for a in case] for case in cases]
-                               for n, cases in (r.get("samples") or {}).items() if n in names})
-        return out
+        plan = dict(functions=sorted(names), limit=limit, max_elems=max_elems, seed=seed)
+        try:
+            texts, _wall = self._probed(run, "capture", early=True, **plan)
+        except RuntimeError:        # a script that asks `exists("f")` before it defines f
+            texts, _wall = self._probed(run, "capture", early=False, **plan)
+        called = {f: n for n, f in names.items()}
+        return bfa_host.merge_captured(texts, functions, limit, called.get)
 
     # -- replay
     def plant(self, function, count=3, seed=0, **_):

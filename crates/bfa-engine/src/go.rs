@@ -17,12 +17,12 @@ use crate::ai;
 use crate::codegen::Candidate;
 use crate::config::Config;
 use crate::lab::Lab;
-use crate::model::{Attempt, Evidence, Session, Strategy, Target};
+use crate::model::{Attempt, Baseline, Evidence, Session, Strategy, Target};
 use crate::ops::{add_targets, brief, est_max, lab, new_attempt, open_lab, port_possible, resolve_focus, verify_attempt, Ctx, Response};
 use crate::port;
 use crate::proc;
 use crate::verify::{decode_cases, Replayer};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use bfa_core::{Contract, Decision};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -224,7 +224,7 @@ impl Run<'_> {
     fn near_limit(&self, f: &str) -> bool {
         let verified = self.results.iter().filter(|(a, e)| e.conclusion.decision == Decision::Verified && a.focus.iter().any(|x| x == f));
         let gain = verified.flat_map(|(_, e)| &e.timings).map(|t| t.gain).fold(0.0, f64::max);
-        self.s.targets.iter().any(|t| t.function == f && !t.unprofiled && 2.0 * gain >= est_max(t.total_share))
+        self.s.targets.iter().any(|t| t.function == f && !t.unprofiled && 2.0 * gain >= est_max(t))
     }
 
     // ---------------------------------------------------------------- same
@@ -338,10 +338,16 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
         opts.focus.iter().map(|f| resolve_focus(&s, f)).collect::<Result<_>>()?
     };
     if focus.is_empty() {
-        if s.targets.is_empty() {
-            bail!("no targets: the scan found no hot function that can be ported or has a built-in edit (see `bfa context`, or pass --focus)");
-        }
-        bail!("every hot function the scan found is ported already (see `bfa context`, or pass --focus)");
+        let (outcome, why) = if s.targets.is_empty() {
+            ("needs-input", "no targets: the scan found no hot function that can be ported or has a built-in edit")
+        } else {
+            ("ready", "every hot function the scan found is ported already")
+        };
+        let mut r = Response::new("go", outcome, format!("{why} (see `bfa context`, or pass --focus)"));
+        r.act("See what the scan found", "read", "bfa_context", json!({"session": sid}));
+        r.session = Some(sid);
+        r.data = json!({"attempts": [], "notes": []});
+        return Ok(r);
     }
     let mut also: Vec<String> = opts.also.iter().map(|f| resolve_focus(&s, f)).collect::<Result<_>>()?;
     add_targets(cx, &cfg, &mut s, &mut focus)?;
@@ -391,6 +397,9 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
         for r in e.conclusion.reasons.iter().take(2) {
             let _ = writeln!(t, "       {r}");
         }
+    }
+    if best.is_none() && !run.results.is_empty() {
+        run.notes.extend(run.s.baselines.iter().filter_map(Baseline::slow_start));
     }
     for n in &run.notes {
         let _ = writeln!(t, "note: {n}");
