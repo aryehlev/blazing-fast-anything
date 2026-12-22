@@ -86,31 +86,48 @@ The rest of this page shows Python. The commands, the verification and the
 layout of `bfa_native/` are the same everywhere; the runtime, the build
 script and the glue are the language's own.
 
-| Language | The kernel enters the program through | Example, workload verified at V4 |
-|---|---|---|
-| Python 3.11+ | a CPython extension written in assembly | `examples/python-kernels`, 2.2x |
-| Ruby 3.2+ | a Ruby extension written in assembly | `examples/ruby-kernels`, 2.4x |
-| JavaScript (Node.js 18+) | a Node-API addon written in assembly | `examples/javascript-kernels`, 3.3x |
-| PHP 8.2+ | a PHP extension written in assembly, registered through FFI (or loaded in `php.ini`) | `examples/php-kernels`, 8.1x |
-| Lua 5.4 | a Lua module written in assembly | `examples/lua-kernels`, 15x |
-| R 4.1+ | `.Call` routines written in assembly | `examples/r-kernels`, 4.8x |
-| Go 1.19+ | images mapped at start-up and called by Go assembly (no cgo) | `examples/go-kernels`, 4.9x |
-| Java 17+ | JNI written in assembly, loaded by a generated runtime class | `examples/java-kernels`, 2.4x |
-| C# (.NET 8+) | P/Invoke to a library written in assembly, bound by a generated runtime class | `examples/csharp-kernels`, 1.4x |
-| C | a generated header holding the assembly, included by the source (no build-file change) | `examples/c-kernels`, 5.2x |
-| C++ | the same header, with `std::vector` and `std::span` parameters | `examples/cpp-kernels`, 5.0x |
-| Rust 1.85+ | `global_asm!` in the crate itself (no build script) | `examples/rust-kernels`, 1.8x |
+| Language | The kernel enters the program through |
+|---|---|
+| Python 3.11+ | a CPython extension written in assembly |
+| Ruby 3.2+ | a Ruby extension written in assembly |
+| JavaScript (Node.js 18+) | a Node-API addon written in assembly |
+| PHP 8.2+ | a PHP extension written in assembly, registered through FFI (or loaded in `php.ini`) |
+| Lua 5.4 | a Lua module written in assembly |
+| R 4.1+ | `.Call` routines written in assembly |
+| Go 1.19+ | images mapped at start-up and called by Go assembly (no cgo) |
+| Java 17+ | JNI written in assembly, loaded by a generated runtime class |
+| C# (.NET 8+) | P/Invoke to a library written in assembly, bound by a generated runtime class |
+| C | a generated header holding the assembly, included by the source (no build-file change) |
+| C++ | the same header, with `std::vector` and `std::span` parameters |
+| Rust 1.85+ | `global_asm!` in the crate itself (no build script) |
 
 Python functions need no type hints: BFA takes the types that every call of
 the workload passed, and the glue runs the original for any other.
 
-Figures are the whole program's time, one run each on GitHub's Linux x86-64
-machines. CI ports every example there, on
-Linux AArch64 and on macOS (Apple Silicon and Intel). AArch64's vectors hold
-two floats, not four, so there the compiled languages gain less: 1.3x (Java)
-to 2.4x (Go) on Linux. For Rust, whose compiler vectorizes that loop as well
-as the kernel does, BFA finds nothing faster and installs nothing. What each
-pack can lower, and what it declines, is listed in its adapter's docstring.
+Every language has an example in `examples/<language>-kernels`. This is how
+much faster the whole program gets with the port that BFA makes and verifies
+(at V4) by itself, one run each on GitHub's machines:
+
+| Example | Linux x86-64 | Linux AArch64 | macOS, Apple Silicon | macOS, Intel |
+|---|---|---|---|---|
+| Python | 2.4x | 2.5x | 2.3x | 2.1x |
+| Ruby | 2.5x | 2.9x | 3.0x | 3.9x |
+| JavaScript | 3.2x | 2.2x | 3.0x | 3.2x |
+| PHP | 8.4x | 8.7x | 5.1x | 6.5x |
+| Lua | 16x | 15x | 16x | 17x |
+| R | 6.1x | 7.5x | 5.7x | 8.3x |
+| Go | 6.6x | 2.4x | 2.9x | 4.3x |
+| Java | 2.8x | 1.3x | 2.1x | 2.9x |
+| C# | 3.2x | 2.7x | 3.2x | 4.9x |
+| C | 5.3x | 1.6x | 2.2x | 4.6x |
+| C++ | 5.2x | 1.6x | 2.1x | 3.6x |
+| Rust | 1.8x | none | none | 2.4x |
+
+AArch64's vectors hold two floats, not four, so the compiled languages gain
+less there. The Rust compiler vectorizes that example's loop for AArch64 as
+well as the kernel does: BFA finds nothing faster and installs nothing. What
+each pack can lower, and what it declines, is listed in its adapter's
+docstring.
 
 ### Where to run BFA
 
@@ -788,6 +805,7 @@ adapters/<lang>     the other language packs (ruby, javascript, php, lua, r, go,
 adapters/tests      every pack by itself: ports, edits and profiles of small projects
 examples/           python-kernels (port), python-dedupe (same-language), c-tune (build flags), <lang>-kernels
 docs/               PLAN.md, ADAPTER_PROTOCOL.md, CONTRACTS.md, LANGUAGES.md, COMPARISON.md
+tools/              compare_fast_anything.py: runs BFA and fast-anything on the same programs (COMPARISON.md)
 .claude-plugin/     Claude Code plugin manifest and marketplace
 skills/             the plugin's skills: profile, optimize, port, verify
 .mcp.json           starts `bfa mcp` for the plugin (and for Claude Code opened in this repo)
@@ -855,9 +873,13 @@ with its own `BFA_HOME`:
   header). The runtime refuses a kernel whose extensions the CPU lacks or
   that was built for another architecture. `undo` restores the project byte
   for byte;
-* the built-in edit of a Python function is verified, as are edits in the
-  entry scripts and methods of other languages; one of a function that the
-  program's output does not depend on is not;
+* the built-in edit of a Python function is verified, as are those of a
+  JavaScript module and of a C++ program with its own build command. One of
+  a function that the program's output does not depend on is not. A program
+  that needs its installed packages and ignored data finds both in every
+  copy;
+* where a command takes longer to start its program than the program runs,
+  the estimate of what an edit can gain says so;
 * a mock agent's first edit (`dict.fromkeys`, which breaks unhashable items)
   is rejected, and its second edit, made after the feedback, is verified;
 * a hand-written x86-64 kernel (AVX instructions, and a loop that reads

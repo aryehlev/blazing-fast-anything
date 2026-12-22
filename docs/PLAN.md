@@ -267,6 +267,11 @@ replace. So:
 
 * the profiles show every function of a program: scripts, methods, closures,
   generics, ES modules and TypeScript;
+* a workload is measured in the process that its command starts, not in BFA's:
+  scripts ask whether they are the program (`sys.nframe()`, `__FILE__`), and
+  do nothing when something else loads them;
+* what an edit can gain is estimated for the whole command, with the time it
+  takes to start or build the program;
 * three built-in edits take repeated work out of a loop. They go by the
   structure of a function, and are written once for all languages but Python;
 * a function whose calls cannot be replayed is judged by the whole program,
