@@ -42,6 +42,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PACKS = os.environ.get("BFA_ADAPTERS_DIR") or os.path.dirname(HERE)
@@ -280,7 +281,7 @@ def run(cmd, cwd, what, env=None):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", **QUIET, **(env or {}))
     env.pop("BFA_DISABLE", None)
     env.pop("CARGO_TARGET_DIR", None)
-    r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=600)
+    r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, errors="backslashreplace", timeout=600)
     if r.returncode:
         raise Failure(f"{what}: {' '.join(cmd)[:300]}: exit {r.returncode}\n{r.stdout[-1500:]}\n{r.stderr[-3000:]}")
     return r.stdout
@@ -511,6 +512,8 @@ def test(lang, keep=False):
         p.test()
     except (Failure, subprocess.TimeoutExpired) as e:
         p.errors.append(str(e))
+    except Exception:  # a mistake of this test or a pack: the other languages still have their say
+        p.errors.append(traceback.format_exc())
     said = [f"{lang}: {len(p.native)} kernels, {len(p.case['edits'])} edits, {time.time() - t0:.0f} s: "
             + ("ok" if not p.errors else f"{len(p.errors)} FAILED")]
     said += ["  " + e.replace("\n", "\n    ") for e in p.errors[:SHOWN]]

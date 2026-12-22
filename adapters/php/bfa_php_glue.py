@@ -26,9 +26,10 @@ that runs the analysis (`phpinfo()`), and the layouts below were checked
 against the headers of PHP 8.2 to 8.6 (zval, zend_array, zend_string,
 zend_reference, zend_execute_data, zend_internal_arg_info and
 zend_module_entry are the same; zend_function_entry grows from 32 to 48
-bytes in 8.4). Any other API, a thread-safe (ZTS) or a debug build is
-declined. `<ext>_register` refuses another PHP minor version, PHP itself
-refuses a module with another API number or build id, and the probe checks
+bytes in 8.4, by two pointers, and to 56 in 8.6, whose flags are 64 bits
+wide). Any other API, a thread-safe (ZTS) or a debug build is declined.
+`<ext>_register` refuses another PHP minor version, PHP itself refuses a
+module with another API number or build id, and the probe checks
 the layouts on live values before the kernel is enabled.
 
 Each call:
@@ -72,6 +73,7 @@ RTLD_LAZY = 1
 MODULE_ENTRY_SIZE = 168
 API_MIN, API_LAST = 20220829, 20261112   # PHP 8.2 .. 8.6
 API_FE48 = 20240924                      # 8.4: zend_function_entry gained two pointers
+API_FE56 = 20261112                      # 8.6: its flags became 64 bits wide
 
 ARRAYS = ("slice<i64>", "slice<f64>", "mut_slice<i64>", "mut_slice<f64>")
 SCALARS = ("i64", "f64", "bool", "slice<u8>")
@@ -105,7 +107,7 @@ class Glue:
         self.ext = ext_name
         self.t = target
         self.api, self.build, self.minor = profile_of(contract)
-        self.fe_size = 48 if self.api >= API_FE48 else 32
+        self.fe_size = 56 if self.api >= API_FE56 else 48 if self.api >= API_FE48 else 32
         a = contract.get("adapter") or {}
         self.guards = a.get("guards") or []
         self.domain = contract.get("domain") or {}
@@ -444,10 +446,9 @@ class Glue:
         for fname, handler, ai, n in ((self.ext, "bfa_glue_call", "ai_call", len(params)),
                                       (self.ext + "_stats", "bfa_glue_stats", "ai_stats", 0),
                                       (self.ext + "_probe", "bfa_glue_probe", "ai_probe", 6)):
+            # name, handler, argument info, their number; then only zeros: flags, and since 8.4 two pointers
             fe += [("addr", ("data", m.cstring(fname))), ("addr", ("func", handler)), ("addr", ("data", ai)),
-                   ("long", n), ("long", 0)]
-            if self.fe_size == 48:
-                fe += [("quad", 0), ("quad", 0)]
+                   ("quad", n), ("space", self.fe_size - 32)]
         fe.append(("space", self.fe_size))
         m.table("functions", fe)
         m.table("module", [
