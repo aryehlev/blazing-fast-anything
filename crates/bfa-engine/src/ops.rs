@@ -1185,25 +1185,26 @@ pub fn apply(cx: &Ctx, session: Option<&str>, attempt: Option<&str>, build: bool
     cx.store.remove_checkout(&s.id, &scratch)?;
     let mut built = false;
     let mut note = String::new();
-    if build && paths.iter().any(|p| p.starts_with(&format!("{}/", port::DIR))) {
+    let mut data = json!({"files": paths});
+    if paths.iter().any(|p| p.starts_with(&format!("{}/", port::DIR))) {
         let argv = crate::adapter::port_build(&cfg.project.language, &cfg.project.python);
+        let command = argv.join(" ");
+        let language = crate::adapter::display_name(&cfg.project.language);
         if argv.is_empty() {
             built = true;
             note = "; the project's own build assembles the kernels".into();
+        } else if !build {
+            note = format!("; the original {language} runs until `{command}` has built the kernels");
         } else {
             let o = proc::run_measured(&argv, &cx.root, &BTreeMap::new(), None, Duration::from_secs(900))?;
             built = o.ok();
             note = if built {
-                format!("; {}", o.stdout.trim())
+                format!("; the kernels are built here, and `{command}` builds them on any other machine")
             } else {
-                format!(
-                    "; native build FAILED ({}) — the original {} runs until `{}` succeeds",
-                    o.tail(3),
-                    crate::adapter::display_name(&cfg.project.language),
-                    argv.join(" ")
-                )
+                format!("; native build FAILED ({}) — the original {language} runs until `{command}` succeeds", o.tail(3))
             };
         }
+        data["build"] = json!(command);
     }
     a.applied = Some(Applied { at: now(), patch_sha: sha256_hex(&patch), installed, created, built });
     a.state = "applied".into();
@@ -1211,7 +1212,7 @@ pub fn apply(cx: &Ctx, session: Option<&str>, attempt: Option<&str>, build: bool
     let mut r = Response::new("apply", "applied", format!("installed attempt {} ({} file(s)){note}", a.id, paths.len()));
     r.session = Some(s.id.clone());
     r.attempt = Some(a.id.clone());
-    r.data = json!({"files": paths});
+    r.data = data;
     r.act("Undo", "project", "bfa_undo", json!({"session": s.id, "attempt": a.id}));
     Ok(r.with_text(paths.join("\n")))
 }

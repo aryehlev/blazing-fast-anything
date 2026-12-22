@@ -2,7 +2,7 @@
 
 BFA's engine knows nothing about any one language. A language is a
 directory, `adapters/<name>/`, with a `language.json`. `build.rs` embeds every
-file under `adapters/`, so the `bfa` binary stays self-contained, and adding
+file under `adapters/` but the tests, so `bfa` stays self-contained, and adding
 a language changes no Rust. This page explains how to write one. The Ruby
 pack (`adapters/ruby/`) is the reference: every section below points at the
 file in it that does the job.
@@ -23,14 +23,18 @@ adapters/
     runner.rb                runs Ruby code for the adapter (JSON lines)
     port/bfa_native.rb       port runtime, shipped in bfa_native/
     port/build.rb            port build: assembles kernel.s + glue.s, links
+  tests/
+    test_packs.py            every pack by itself: ports, edits, ports again
+    pack_cases.py            the small project it does that with, per language
 examples/ruby-kernels/       an example project with bfa.toml, workload, tests
 crates/bfa-cli/tests/lang_ruby.rs   the end-to-end test of the pack
 ```
 
-The other packs follow the same layout: `go`, `javascript` (Node.js), `lua`
-(5.4), `rust`, `c` and `cpp` (sharing `common/cfamily/`), and `java`. Each
-adapter's docstring says how it runs code, what its front-end accepts, and
-how its port reaches the kernel; the README's Languages table sums them up.
+The other packs follow the same layout: `javascript` (Node.js), `php`, `lua`
+(5.4), `r`, `go`, `java`, `csharp`, `rust`, and `c` and `cpp` (sharing
+`common/cfamily/`). Each adapter's docstring says how it runs code, what its
+front-end accepts, and how its port reaches the kernel; the README's Languages
+table sums them up.
 
 ## Working on a pack
 
@@ -80,7 +84,9 @@ provides:
   `--focus` takes;
 * `analyze(function)`: the contract (see below);
 * `make_glue(contract, ext_name, target)`: the glue's assembly text;
-* `port_files()` and, with the `port_hook` capability, `port_hook()`;
+* `port_files()` and, with the `port_hook` capability, `port_hook()`, built on
+  `bfa_host.put_hook(text, block, place)`, which replaces the block of an
+  earlier port;
 * optionally `glue_flags()` (link flags for kernel + glue) and `plant()`.
 
 Capabilities decide what the engine does:
@@ -192,14 +198,15 @@ domain, then calls the kernel.
 
 `go --port` writes a patch with `bfa_native/` (the runtime files from
 `port_files()`, then `kernels.json` and `kernels/<symbol>/{kernel.s,
-glue.s, contract.json}`) and a hook in each ported source file, from
-`port_hook()`. After `bfa apply`, the developer runs `port_build`; the
+glue.s, contract.json, function.txt}`) and a hook in each ported source file,
+from `port_hook()`. After `bfa apply`, the developer runs `port_build`; the
 engine runs it too before tests and the workload. What a runtime must do:
 
-* load nothing, and change nothing, when the build is missing, the CPU
-  lacks the kernel's target features (`/proc/cpuinfo` flags on Linux,
-  `sysctl` on macOS: see `ruby/port/bfa_native.rb`), or `BFA_DISABLE=1` is
-  set;
+* load nothing, and change nothing, when the build is missing or older than
+  the assembly next to it, the CPU lacks the kernel's target features
+  (`/proc/cpuinfo` flags on Linux, `sysctl` on macOS: see
+  `ruby/port/bfa_native.rb`), or `BFA_DISABLE=1` is set;
+* use a kernel only for the function it was verified for (next section);
 * bind the original for fallback, then route calls through the glue;
 * report state, calls and fallbacks per kernel (`BfaNative.status`).
 
@@ -210,6 +217,44 @@ each ported function that tries the kernel first and falls through to the
 original body, plus at most one block where declarations go (imports, an
 `extern` block). The build may generate code into `bfa_native/_build/`, but
 the source must still build and run correctly when `_build/` does not exist.
+
+### A kernel stands for one text of its function
+
+People edit ported functions. The next run must do what the new code says,
+without any BFA command: a kernel is used only while the function *that is
+really running* is the one it was verified for, and so are the constants,
+macros and types the kernel has built in. Compare what runs, not what a file
+says, wherever the language allows it:
+
+| Pack | Compares |
+|---|---|
+| python | the function's code object with the one `function.txt` compiles to |
+| ruby, php, lua | the lines of the running definition in its source file |
+| javascript | `Function.prototype.toString()` of the export |
+| r | the function's parse tree |
+| go | the source file the program embeds (`go:embed`), at start-up |
+| rust | the source file (`include_str!`), in a constant the compiler evaluates |
+| java, csharp | hashes of the method's bytecode or IL, constants included, with those in `code.txt` |
+| c, cpp | the source file's time (`__TIMESTAMP__`) with the one `build.py` saw; `build.py` compares the text |
+
+Constants that the text only names are guarded by value: by the glue on every
+call (Python, Ruby, PHP, Lua, R), by the hook, which compares them or hands
+them over (JavaScript, Go, Rust), or by checks of macros and types in it (C and
+C++). Where neither works (C and C++ `enum`, `constexpr` and `const`
+globals; a C# `static readonly` field), the front-end declines the function.
+
+Traps the packs fell into, all covered by `adapters/tests`: a line added above
+the function (line numbers move, the text does not), a form feed or a byte
+outside ASCII before it, a constant that is gone rather than changed, a
+library built before the last port, a second function whose name starts with
+the first one's, and code that can be replaced while the program runs (the
+Java and C# runtimes use no kernel under a debugger).
+
+Porting again must work on a ported project, and change nothing when nothing
+changed. The engine runs the project's own code for every reference (it starts
+adapters with `BFA_DISABLE=1` for that), so an adapter must read a function
+as if its hook were not there: `bfa_host.strip_hooks` removes the blocks, and
+`bfa_host.blank_hooks` keeps lines and columns for a parser.
 
 ## macOS
 
@@ -231,6 +276,11 @@ The macOS runners caught what Linux could not:
 * Apple clang vectorizes loops that GCC at -O2 leaves scalar, so C and C++
   examples show their gain with Homebrew GCC there.
 
+CI also runs newer versions than the ones a pack was written with. The C#
+pack stopped working with the .NET 11 SDK, because an enum of the compiler's
+has two names for one value and `ToString()` had begun to give the other one:
+send names a pack chose, not ones a runtime prints.
+
 ## Tests and examples
 
 Each pack ships `examples/<name>-kernels/` (a bfa.toml, a workload printing
@@ -241,6 +291,18 @@ integer hash, an in-place scale, a nested-loop pair count) and
 it, runs the workload (same output) and tests, shows that the native kernel
 ran and that a fallback leads to the original, and undoes it exactly. CI
 installs the runtime and runs the same flow on Linux and macOS.
+
+`adapters/tests/test_packs.py` tests a pack without the engine: it ports the
+small project of `pack_cases.py`, then compares its output with an unported
+copy's after the port, after each edit of a function or constant (before and
+after the port's build step), with the edits undone, and ported again. Add a
+case for every bug: a project in a few files, the functions that must run
+their kernels, the ones that must be declined and why.
+
+```sh
+python3 adapters/tests/test_packs.py lua           # seconds, no Rust build
+python3 adapters/tests/test_packs.py --keep lua    # leaves the project for a look
+```
 
 A pack is done when `go --port` verifies the example at V4 with every gate
 the pack's capabilities allow passing, the applied port is faster on the

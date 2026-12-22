@@ -65,7 +65,7 @@ pub fn tools() -> Vec<(&'static str, &'static str, bool, J)> {
         ("bfa_diff", "Show an attempt's patch (draftChanged when the workspace has unverified edits).", true, json!({"session": session, "attempt": attempt})),
         ("bfa_report", "Write Markdown, JSON and HTML reports for an attempt's latest verification.", true, json!({"session": session, "attempt": attempt})),
         ("bfa_apply", "Install a verified attempt into the project (checks the files still match the snapshot; keeps backups; builds native kernels).", false,
-            json!({"session": session, "attempt": attempt, "no_build": b("Do not run bfa_native/build.py"), "force": b("Install even if not verified")})),
+            json!({"session": session, "attempt": attempt, "no_build": b("Do not build the kernels of a port"), "force": b("Install even if not verified")})),
         ("bfa_undo", "Restore the files an applied attempt changed (refuses if they were edited since, unless force).", false,
             json!({"session": session, "attempt": attempt, "force": b("Overwrite later edits")})),
         ("bfa_contract", "Show the behavioural contract a native kernel for a function must satisfy.", true,

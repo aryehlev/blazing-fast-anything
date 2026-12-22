@@ -16,15 +16,18 @@ BFA follows the working model of
 Your files change only when you `apply` a verified attempt, and `undo` puts
 them back. On top of that model BFA adds its own strategy, the **native
 port**: it moves a hot function into a native kernel, and the kernel is
-**assembly**, written straight from the Python function: no C, no Rust and
+**assembly**, written straight from the function's source: no C, no Rust and
 no compiler in between. `kernel.s` is what gets searched (edits of the
 assembly itself, and assembly a model writes), checked against a behavioural
 contract, shipped in `bfa_native/` and verified like any other patch. The
-CPython glue around it is generated assembly too. The instructions that were
-measured are the instructions that run. Each kernel
-records its architecture and the instruction-set extensions its instructions
-use, read from the assembly itself, so a CPU without them keeps the original
-code.
+glue that joins it to the language (a CPython extension, JNI, a Node-API
+addon, ...) is generated assembly too. The instructions that were measured
+are the instructions that run. Each kernel records its architecture and the
+instruction-set extensions its instructions use, read from the assembly
+itself, so a CPU without them keeps the original code.
+
+Ports work for Python, Ruby, JavaScript, PHP, Lua, R, Go, Java, C#, C, C++
+and Rust (see [Languages](#languages)).
 
 Like fast-anything, BFA is meant to be driven from **Claude Code**: it ships
 as a plugin with an MCP server and skills (see
@@ -73,20 +76,31 @@ the same kernel assembly, and its boundary glue is generated assembly too.
 No port ships a kernel or glue in C, C++ or Rust: the host language only
 declares and calls them.
 
+The rest of this page shows Python. The commands, the verification and the
+layout of `bfa_native/` are the same everywhere; the runtime, the build
+script and the glue are the language's own.
+
 | Language | The kernel enters the program through | Example, workload verified at V4 |
 |---|---|---|
-| Python | a CPython extension written in assembly | `examples/python-kernels`, 1.96x |
-| Ruby | a Ruby extension written in assembly | `examples/ruby-kernels`, 2.3x |
-| Go | images mapped at start-up and called by Go assembly (no cgo) | `examples/go-kernels`, about 4.5x |
-| JavaScript (Node.js) | a Node-API addon written in assembly | `examples/javascript-kernels`, 3.4x |
+| Python | a CPython extension written in assembly | `examples/python-kernels`, 2.2x |
+| Ruby | a Ruby extension written in assembly | `examples/ruby-kernels`, 2.4x |
+| JavaScript (Node.js) | a Node-API addon written in assembly | `examples/javascript-kernels`, 3.3x |
+| PHP 8.2+ | a PHP extension written in assembly, registered through FFI (or loaded in `php.ini`) | `examples/php-kernels`, 8.1x |
 | Lua 5.4 | a Lua module written in assembly | `examples/lua-kernels`, 15x |
-| Rust | `global_asm!` in the crate itself (no build script) | `examples/rust-kernels`, 1.55x |
-| C | a generated header holding the assembly, included by the source (no build-file change) | `examples/c-kernels`, 4.9x |
-| C++ | the same header, with `std::vector` and `std::span` parameters | `examples/cpp-kernels`, 4.7x |
-| Java | JNI written in assembly, loaded by a generated runtime class | `examples/java-kernels`, 2.2x |
+| R | `.Call` routines written in assembly | `examples/r-kernels`, 4.8x |
+| Go | images mapped at start-up and called by Go assembly (no cgo) | `examples/go-kernels`, 4.9x |
+| Java | JNI written in assembly, loaded by a generated runtime class | `examples/java-kernels`, 2.4x |
+| C# | P/Invoke to a library written in assembly, bound by a generated runtime class | `examples/csharp-kernels`, @CS@ |
+| C | a generated header holding the assembly, included by the source (no build-file change) | `examples/c-kernels`, 5.2x |
+| C++ | the same header, with `std::vector` and `std::span` parameters | `examples/cpp-kernels`, 5.0x |
+| Rust | `global_asm!` in the crate itself (no build script) | `examples/rust-kernels`, 1.8x |
 
-Figures are one run each on a shared 4-core VM; CI ports every example on
-Linux (x86-64 and AArch64) and macOS (Apple Silicon and Intel). What each
+Figures are the whole program's time, one run each on GitHub's Linux x86-64
+machines (C#: on a similar 4-core VM). CI ports every example there, on
+Linux AArch64 and on macOS (Apple Silicon and Intel). AArch64's vectors hold
+two floats, not four, so there the compiled languages gain less: 1.3x (Java)
+to 2.4x (Go) on Linux. For Rust, whose compiler vectorizes that loop as well
+as the kernel does, BFA finds nothing faster and installs nothing. What each
 pack can lower, and what it declines, is listed in its adapter's docstring.
 
 ## Use it in Claude Code
@@ -94,7 +108,7 @@ pack can lower, and what it declines, is listed in its adapter's docstring.
 Install the binary, then the plugin:
 
 ```sh
-cargo install --path crates/bfa-cli      # puts `bfa` on PATH (the Python adapter is built in)
+cargo install --path crates/bfa-cli      # puts `bfa` on PATH (the language packs are built in)
 ```
 
 ```
@@ -140,7 +154,7 @@ Without the plugin:
 cargo build --release && export PATH="$PWD/target/release:$PATH"
 cd your-project
 bfa init                 # writes bfa.toml: workloads, tests, proof settings
-bfa doctor               # python, the assembler, git
+bfa doctor               # the language's runtime, the assembler, git
 bfa scan                 # snapshot + baselines + profile + captured calls
 bfa plan                 # strategies per hot function, ranked
 bfa go                   # try them; every attempt is verified
@@ -194,7 +208,7 @@ writer lock serialises commands that change state; reads never wait.
 
 | Strategy | Where the change comes from |
 |---|---|
-| `port:lowering` | exact, deterministic lowering of the Python function straight to assembly (checked int64 arithmetic, Python floor/modulo semantics, CPython float algorithms; anything else returns `BFA_FALLBACK`), then a search over edits of that assembly |
+| `port:lowering` | exact, deterministic lowering of the function straight to assembly, with its language's semantics (for Python: checked int64 arithmetic, floor/modulo, CPython float algorithms; anything else returns `BFA_FALLBACK`), then a search over edits of that assembly |
 | `port:search` | the native lab: a beam search over the lowering, your hand-written kernels (`[[kernel]] candidates`: `.s`), assembly-level edits of the best kernel, and kernels a model writes in assembly (it sees the parent's assembly), repaired with the counterexamples of rejected ones |
 | `same:recipe` | built-in, behaviour-preserving rewrites (today: ordered de-duplication through a set, with a list fallback once an unhashable item appears) |
 | `same:editor` | the configured model rewrites the function, with verification feedback between rounds |
@@ -281,8 +295,13 @@ bfa_native/kernels.json                     manifest: function, symbol, provenan
 bfa_native/kernels/<symbol>/kernel.s        the kernel: the assembly that was verified, byte for byte
 bfa_native/kernels/<symbol>/glue.s          generated CPython boundary glue, also assembly (see below)
 bfa_native/kernels/<symbol>/contract.json   the contract the kernel was verified against
+bfa_native/kernels/<symbol>/function.txt    the function it was verified for, as the ported file has it
 kernels.py                                  + `# --- bfa:native` hook block (delete it to turn ports off)
 ```
+
+After `bfa apply`, build the kernels on every machine that runs the code
+(`python3 bfa_native/build.py` here; `apply` names the command for your
+language). Until then, the original code runs.
 
 `kernel.s` starts with a comment saying what it needs and where it came
 from, for example `Written by BFA's lowering of the Python function,
@@ -350,6 +369,41 @@ that would overflow or raise) goes to the original Python function, so the
 envelope where native code runs is explicit. Set `BFA_DISABLE=1` to turn
 every port off at run time, and call `bfa_native.status()` to see the calls
 and fallbacks of each kernel.
+
+### Editing a ported function
+
+A kernel stands for one text of its function, and for the constants, macros
+and types it was verified with. Edit any of them, and the function runs its
+own code from then on: there is nothing to remove or rebuild first, and no
+moment at which the old kernel answers for the new code.
+`bfa_native.status()` then says `edited since its kernel was verified`. Take
+the edit back, and the kernel is used again.
+
+To get a kernel for the new code, scan and port again:
+
+```sh
+bfa scan && bfa go --port        # measures your own code, not the kernels in use
+bfa apply
+```
+
+Porting again replaces the hook and the kernel of the functions in focus and
+leaves the other kernels as they are. If a function already has the best
+kernel BFA finds for it, nothing changes, and `go` says `ported already`.
+
+How a language notices the edit decides what else turns a kernel off:
+
+| Language | The kernel is used while | So these run the original too |
+|---|---|---|
+| Python | the function compiles to the verified code | |
+| Ruby, PHP, Lua, R | its definition reads as verified (R: parses to the same function) | |
+| JavaScript | the exported function's source text is the verified one | bundled or minified code; calls inside the module by the function's own name |
+| Go | its text is the verified one; the ported file embeds itself in the binary (`go:embed`) for this | |
+| Rust | its text is the verified one, compared at compile time | |
+| Java | its bytecode is what `javac` makes of the verified text | classes from another compiler or rewritten (ProGuard, offline coverage), GraalVM native images, a JVM started for a debugger |
+| C# | its IL is what your SDK's compiler makes of the verified text, in Release or Debug | another compiler version, coverage tools, Native AOT, hot reload |
+| C, C++ | the source file is the one `python3 bfa_native/build.py` last saw (`__TIMESTAMP__`), and the function's text is the verified one | every kernel in an edited file until `build.py` runs again; builds that redefine `__TIMESTAMP__` |
+
+Constants the function reads are compared as values in every language.
 
 ## Verification
 
@@ -575,7 +629,9 @@ Briefs and prompts never contain the held-out calls.
   safe but narrows where it runs; AVX-512 and SVE are not told apart by
   sub-extension.
 * A port carries assembly for the architecture and OS it was verified on.
-  Other platforms run the original code. One port has no per-ISA variants
+  Other platforms run the original code, and porting the same function there
+  replaces the kernel: `bfa_native/` holds one platform per function. One
+  port has no per-ISA variants
   yet, so a kernel that uses an extension (the AVX2 lowering, or one written
   by a model or by hand) runs only on CPUs that have it; other CPUs run the
   original Python, not the baseline kernel. `[native] cpu = "baseline"` (or
@@ -598,7 +654,8 @@ crates/bfa-engine   sessions/store, scan, verify, go, port packaging, native lab
 crates/bfa-cli      the `bfa` binary and end-to-end tests
 adapters/common     shared by every pack: the assembly writer, the lowering, the adapter host, glue helpers, planted bugs
 adapters/python     Python adapter: profiling, capture, replay, planted bugs, recipes, lowering, glue, port runtime
-adapters/<lang>     the other language packs (ruby, go, javascript, lua, rust, c, cpp, java; C and C++ share common/cfamily)
+adapters/<lang>     the other language packs (ruby, javascript, php, lua, r, go, java, csharp, c, cpp, rust; C and C++ share common/cfamily)
+adapters/tests      every pack by itself: a small project ported, edited and ported again
 examples/           python-kernels (port), python-dedupe (same-language), c-tune (build flags), <lang>-kernels
 docs/               PLAN.md, ADAPTER_PROTOCOL.md, CONTRACTS.md, LANGUAGES.md
 .claude-plugin/     Claude Code plugin manifest and marketplace
@@ -609,9 +666,13 @@ skills/             the plugin's skills: profile, optimize, port, verify
 ## Testing
 
 ```sh
-cargo test --workspace     # unit tests + end-to-end (needs python3 and clang or cc, used as assembler)
+cargo test --release --workspace                 # unit tests + end-to-end (needs python3 and clang or cc, used as assembler)
 python3 adapters/python/tests/test_lowering.py   # differential tests of the lowering and the glue
+python3 adapters/tests/test_packs.py             # every language pack (or name some: ... test_packs.py lua go)
 ```
+
+A language whose tools are not installed is skipped; with
+`BFA_REQUIRE_TOOLS=1`, as in CI, its tests fail instead.
 
 `test_lowering.py` lowers every function in `adapters/python/tests/samples.py`
 to assembly, then compares the kernel (through ctypes) and the glue (through
@@ -626,14 +687,20 @@ through a freestanding assembly runner. It also checks the glue's guards:
 changed constants, shadowed builtins, domains, aliasing and reference
 counts.
 
-CI (`.github/workflows/ci.yml`) runs all of this, with 500 cases a function,
-on Linux x86-64, Linux AArch64, macOS on Apple Silicon and macOS on Intel.
-Then it ports the example project on that machine, builds and imports the
-port, checks that the kernel loaded natively and that the workload's output
-is identical, and times it. On each machine the lab measures its own
-kernels: on the Intel Mac, which has AVX2, the AVX2 lowering wins; on Apple
-Silicon, the Advanced SIMD one. On macOS the Python tests also read the CPU
-through the glue's `sysctl()` and compare it with the `sysctl` command.
+CI (`.github/workflows/ci.yml`) runs all of this on Linux x86-64, Linux
+AArch64, macOS on Apple Silicon and macOS on Intel, in three jobs a machine:
+
+* `engine`: the unit tests, Python end to end, `test_lowering.py` with 500
+  cases a function, and `test_packs.py`;
+* `languages`: every other language end to end;
+* `examples`: every language's example is ported on that machine and built;
+  the job checks that its kernels run and that the workload's output is
+  identical, and times it.
+
+On each machine the lab measures its own kernels: on the Intel Mac, which
+has AVX2, the AVX2 lowering wins; on Apple Silicon, the Advanced SIMD one.
+On macOS the Python tests also read the CPU through the glue's `sysctl()`
+and compare it with the `sysctl` command.
 
 The end-to-end tests run the binary on private copies of the examples, each
 with its own `BFA_HOME`:
@@ -660,4 +727,8 @@ with its own `BFA_HOME`:
   answers calls, sends increasing progress notifications on a long call,
   honours `compact`, and prints a client configuration;
 * the plugin manifest, marketplace and `.mcp.json` agree, and every tool a
-  skill names exists.
+  skill names exists;
+* in every other language (`crates/bfa-cli/tests/lang_*.rs`) the example's
+  port is verified at V4, applied and built; the workload's output is
+  unchanged with the kernels running, and with `BFA_DISABLE=1`, which stops
+  them; an edited function runs its own code; `undo` restores the project.

@@ -13,6 +13,11 @@ code of its own checkout, so a replay compares two real installations, not
 two functions in one process. Candidate kernels first run in a separate
 guard-page harness process, and only then inside an adapter.
 
+A project may already be ported. The reference is always its own code, so an
+adapter that profiles, captures or runs the original is started with
+`BFA_DISABLE=1` in its environment, and `discover`, `inspect` and `lower` must
+read a function as if its hook were not there.
+
 The built-in adapters are language packs, one directory per language under
 `adapters/` (`python/`, `ruby/`, ...), embedded in the `bfa` binary;
 [LANGUAGES.md](LANGUAGES.md) explains how to write one. Packs whose code runs
@@ -124,7 +129,7 @@ bugs).
 | `execute` | `function`, `impl`, `corpus`, `timeout_ms` | `{outcomes}` |
 | `bench` | `function`, `impl`, `corpus`, `inner` | `{ns}` |
 | `port_files` | — | `{files: {name: text}, hook, build}`: the runtime and build script a port patch ships in `bfa_native/` (Python: `__init__.py`, `build.py`), the hook text, and which file is the build script |
-| `port_hook` | `text`, `hook`, `contract`, `file` | `{text}`: the source file with the hook for this kernel placed (adapters with the `port_hook` capability; called once per ported function, so it must be idempotent). Without the `scope` capability, removing every `bfa:native` block and the blank line before each must give back the original file |
+| `port_hook` | `text`, `hook`, `contract`, `file` | `{text, function?, files?}`: the source file with the hook for this kernel placed (adapters with the `port_hook` capability; called once per ported function, and again when the function is ported again, so it must replace its own earlier block). `function` is the function as the hooked file reads, when the hook is inside it; it becomes `function.txt` (default: the contract's source). `files` are more files for the kernel's directory, `{name: text}` (Java and C#: `code.txt`, hashes of the compiled function). Without the `scope` capability, removing every `bfa:native` block and the blank line before each must give back the original file |
 
 For `execute` and `bench`, `impl` is `{"kind": "reference"}` or
 `{"kind": "native", "lib": "/path/ext.so", "ext": "ext_name"}`.
@@ -154,6 +159,10 @@ generates must:
 5. count calls and fallbacks, so replay can require that a port actually
    ran natively and production code can monitor fallback rates.
 
+The glue serves the function it was verified for and no other text of it: the
+port's runtime or hook makes sure of that before the first call
+([LANGUAGES.md](LANGUAGES.md#a-kernel-stands-for-one-text-of-its-function)).
+
 ## Port runtime (Python)
 
 A port patch ships `bfa_native/` and adds a hook to each ported module. When
@@ -163,12 +172,14 @@ the module is imported, the hook calls
 1. matches the module's file against `kernels.json`;
 2. checks the kernel's `target` (arch, OS, and the instruction-set
    extensions BFA read from the kernel's instructions) against this machine;
-3. loads `_build/<ext>`, built by `bfa_native/build.py`, which assembles
+3. compares the function's compiled code with that of `function.txt`, the
+   text the kernel was verified for;
+4. loads `_build/<ext>`, built by `bfa_native/build.py`, which assembles
    `kernel.s` and `glue.s` and links them;
-4. binds the original function for fallback;
-5. replaces the global name with the native entry point.
+5. binds the original function for fallback;
+6. replaces the global name with the native entry point.
 
-The original stays in place on a CPU without the target's extensions (state
-`unsupported-cpu`), with a missing build, with `BFA_DISABLE=1`, or for a
-second copy of the module. `bfa_native.status()` reports the state, calls and
-fallbacks of each kernel.
+The original stays in place when the function was edited, on a CPU without the
+target's extensions (state `unsupported-cpu`), with a missing or outdated
+build, with `BFA_DISABLE=1`, or for a second copy of the module.
+`bfa_native.status()` reports the state, calls and fallbacks of each kernel.

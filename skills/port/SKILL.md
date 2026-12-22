@@ -5,11 +5,17 @@ description: Move a measured numeric or byte-processing hot function into a veri
 
 # Port a hot function to a native kernel
 
+Ports work for Python, Ruby, JavaScript, PHP, Lua, R, Go, Java, C#, C, C++ and
+Rust. The steps are the same; what is named for Python below has its
+counterpart in the other languages.
+
 1. Start from a scan (`bfa:profile`). A target shows `native: true` when its
-   types fit the kernel ABI: lists of int or float, bytes, bytearray, and int,
-   float or bool scalars. `lowerable: true` means BFA can lower it exactly,
-   straight to assembly (no C and no compiler in between). If the time is in
-   I/O or in callees, say so: a port will not help.
+   types fit the kernel ABI: arrays of integers or floats, byte strings, and
+   integer, float or bool scalars. `lowerable: true` means BFA can lower it
+   exactly, straight to assembly (no C and no compiler in between). If the
+   time is in I/O or in callees, say so: a port will not help. In a language
+   without type annotations, the reason a function is not lowerable may be a
+   missing type comment: offer to add it.
 2. Call `bfa_contract` with the function to see what a kernel must preserve:
    its types, facts with their provenance, and any developer domain.
 3. Call `bfa_go` with `port: true` and the `focus`. It runs the lab search
@@ -44,12 +50,12 @@ description: Move a measured numeric or byte-processing hot function into a veri
      any missing extension, so copy the list it prints. Do not put
      instructions in `.byte`/`.inst` data: they count as needing every
      extension of the CPU.
-   * `glue.s` (the CPython glue, also assembly) is regenerated during
-     verification and must match: do not edit it.
+   * `glue.s` (the glue to the language's runtime, also assembly) is
+     regenerated during verification and must match: do not edit it.
    * The only calls a kernel may make are to libm.
 
    Return `BFA_FALLBACK` (1) for any input you do not handle exactly. The
-   original Python then runs, so overflow, bigints and exceptions stay
+   original function then runs, so overflow, bigints and exceptions stay
    correct. If the kernel relies on a contract fact, declare it in a
    `bfa:assumes <fact id>` comment (`#` or `//`). Then call `bfa_verify`.
    The guard-page harness names any register the kernel failed to
@@ -63,14 +69,22 @@ description: Move a measured numeric or byte-processing hot function into a veri
    Compare with a same-language attempt (`bfa:optimize`) when a simpler fix
    might do as well.
 6. Call `bfa_apply` only when asked. It assembles and links the kernels
-   and their glue with `python3 bfa_native/build.py` (an assembler driver
-   such as `cc` is all it needs). Tell the user to run that command on each
+   and their glue (an assembler driver such as `cc` is all that needs), and
+   its result names the build command, `data.build` (Python:
+   `python3 bfa_native/build.py`). Tell the user to run that command on each
    machine that runs the code.
    * A kernel runs only on the architecture and OS it was verified on, and
      only on CPUs that have its `target.features`. Everywhere else the
-     Python stays, and `bfa_native.status()` says `unsupported-cpu`.
-     Mention this when the kernel uses extensions beyond the baseline (an
-     AVX2 kernel runs the original Python on CPUs without AVX2; `[native]
-     cpu = "baseline"` keeps ports on every CPU of the architecture).
+     original function runs, and `bfa_native.status()` says
+     `unsupported-cpu`. Mention this when the kernel uses extensions beyond
+     the baseline (an AVX2 kernel leaves CPUs without AVX2 to the original;
+     `[native] cpu = "baseline"` keeps ports on every CPU of the
+     architecture).
    * `BFA_DISABLE=1` turns every port off.
    * `bfa_native.status()` shows the calls and fallbacks of each kernel.
+7. When you or the user edit a ported function, or a constant it reads, it
+   runs its own code from then on (`edited since its kernel was verified`).
+   That is correct, only slower: scan and `bfa_go` with `port: true` again to
+   give the new code a kernel. In C and C++, run the build command after any
+   edit of a file with ported functions, so that the other kernels in it are
+   used again.
