@@ -5,6 +5,7 @@
   "exts": ["js", "cjs"],
   "comment": "//",
   "script": "bfa_adapter.py",
+  "memory_slack_kb": 65536,
   "runtime": ["node", "--version"],
   "port_build": ["node", "bfa_native/build.js"],
   "workloads": ["workload.js", "bench.js", "benchmark.js", "main.js", "index.js"],

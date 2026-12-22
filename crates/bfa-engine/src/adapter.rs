@@ -54,6 +54,10 @@ pub struct Language {
     /// `bfa languages`: what the adapter does, one line per topic.
     #[serde(default)]
     pub about: Vec<String>,
+    /// What peak memory may always grow by, for runtimes that choose the size
+    /// of their heap themselves.
+    #[serde(default)]
+    pub memory_slack_kb: Option<u64>,
     /// Comment prefix for generated lines in source files (`#`, `//`, `--`).
     #[serde(default = "hash_comment")]
     pub comment: String,

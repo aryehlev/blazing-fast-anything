@@ -506,7 +506,10 @@ in order:
 1. **rejected**: any check failed, or a required check did not run;
 2. **rejected**: the change is not measurably faster than the bar, a
    workload got slower, or peak memory grew more than `max_memory_growth`
-   (and by more than 2 MiB, about what loading a native library costs);
+   with 95% confidence (and by more than 2 MiB, about what loading a native
+   library costs; 64 MiB in Java, C# and JavaScript, 8 MiB in Go, whose
+   collectors take a larger heap when a program runs, and so allocates,
+   faster);
 3. **inconclusive**: the evidence is thin (an unclear check, an uncaught
    planted bug, or no passing correctness check);
 4. **verified**: otherwise.

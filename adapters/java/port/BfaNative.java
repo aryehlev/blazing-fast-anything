@@ -1,14 +1,16 @@
 package bfa_native;
 
 import java.io.BufferedReader;
+import java.io.FileInputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -53,6 +55,11 @@ import java.util.Set;
  * kernels.json is byte for byte what it was built from) and parses no JSON. CPU
  * extensions come from /proc/cpuinfo on Linux and, on macOS, from sysctl through
  * the kernel's own glue once it is loaded.
+ *
+ * Every program that uses a kernel pays for what this class does before the first
+ * call. So it stays away from what a JVM takes long to set up: MessageDigest (all
+ * security providers), String.format, file channels, and `+` on strings where no
+ * message is made (javac makes it an invokedynamic call).
  */
 public final class BfaNative {
     // macOS reports CPU features through sysctl, under other names: {cpuinfo name, macOS name}. x86-64
@@ -108,19 +115,19 @@ public final class BfaNative {
                 STATE.put(function, builtProblem);
                 return null;
             }
-            String k = "kernel." + function + ".";
-            String lib = p.getProperty(k + "lib");
+            String k = join("kernel.", function, ".");
+            String lib = p.getProperty(k.concat("lib"));
             if (lib == null) {
                 STATE.put(function, "not built (" + function + " is not in _build/kernels.properties)");
                 return null;
             }
-            String arch = p.getProperty(k + "arch"), os = p.getProperty(k + "os");
+            String arch = p.getProperty(k.concat("arch")), os = p.getProperty(k.concat("os"));
             if (!arch.equals(machineArch()) || !os.equals(machineOs())) {
                 STATE.put(function, "unsupported-platform (built for " + arch + "/" + os + ")");
                 return null;
             }
             if (!os.equals("macos")) {
-                List<String> missing = missing(p.getProperty(k + "features", ""));
+                List<String> missing = missing(p.getProperty(k.concat("features"), ""));
                 if (!missing.isEmpty()) {
                     STATE.put(function, "unsupported-cpu (missing " + String.join(" ", missing) + ")");
                     return null;
@@ -136,8 +143,8 @@ public final class BfaNative {
                 top = top.getDeclaringClass();
             }
             List<String> codes = new ArrayList<>();
-            codes(top, holder.getName().replace('.', '/') + "." + key + ".Z", codes);
-            if (codes.isEmpty() || !Arrays.asList(p.getProperty(k + "code", "").split(" ")).containsAll(codes)) {
+            codes(top, join(holder.getName().replace('.', '/'), ".", key, ".Z"), codes);
+            if (codes.isEmpty() || !Arrays.asList(p.getProperty(k.concat("code"), "").split(" ")).containsAll(codes)) {
                 STATE.put(function, "edited since its kernel was verified (or not compiled by javac): runs as Java");
                 return null;
             }
@@ -156,11 +163,11 @@ public final class BfaNative {
      */
     public static synchronized boolean linked(String function, Class<?> holder, String key) {
         try {
-            Method stats = holder.getDeclaredMethod(key + "$stats", int.class);
+            Method stats = holder.getDeclaredMethod(key.concat("$stats"), int.class);
             stats.setAccessible(true);
             stats.invoke(null, 0);
             if (machineOs().equals("macos")) {
-                List<String> missing = missing(built().getProperty("kernel." + function + ".features", ""));
+                List<String> missing = missing(built().getProperty(join("kernel.", function, ".features"), ""));
                 if (!missing.isEmpty()) {
                     STATE.put(function, "unsupported-cpu (missing " + String.join(" ", missing) + ")");
                     return false;
@@ -197,6 +204,20 @@ public final class BfaNative {
         return sb.append('}').toString();
     }
 
+    private static String join(String... parts) {
+        StringBuilder sb = new StringBuilder();
+        for (String p : parts) {
+            sb.append(p);
+        }
+        return sb.toString();
+    }
+
+    private static byte[] read(Path path) throws IOException {
+        try (InputStream in = new FileInputStream(path.toFile())) {
+            return in.readAllBytes();
+        }
+    }
+
     private static String quote(String s) {
         StringBuilder sb = new StringBuilder("\"");
         for (char c : s.toCharArray()) {
@@ -214,7 +235,7 @@ public final class BfaNative {
     /** Whether the debugger's agent (-agentlib:jdwp) is loaded in this JVM. */
     private static boolean editable() throws Exception {
         if (machineOs().equals("linux")) {
-            byte[] maps = Files.readAllBytes(Paths.get("/proc/self/maps"));
+            byte[] maps = read(Paths.get("/proc/self/maps"));
             return new String(maps, StandardCharsets.ISO_8859_1).contains("/libjdwp.");
         }
         Object options;
@@ -233,7 +254,7 @@ public final class BfaNative {
      *  and any copy of it. */
     private static void codes(Class<?> c, String gate, List<String> out) throws Exception {
         String name = c.getName();
-        try (InputStream in = c.getResourceAsStream(name.substring(name.lastIndexOf('.') + 1) + ".class")) {
+        try (InputStream in = c.getResourceAsStream(name.substring(name.lastIndexOf('.') + 1).concat(".class"))) {
             if (in == null) {
                 throw new IllegalStateException("no class file for " + name + " to compare its code with");
             }
@@ -277,14 +298,13 @@ public final class BfaNative {
             p += 2;
             for (; members > 0; members--) {
                 boolean named = kind == 1 && (method == null
-                        || method.equals(constant(b, pool, u2(b, p + 2)) + constant(b, pool, u2(b, p + 4))));
+                        || method.equals(constant(b, pool, u2(b, p + 2)).concat(constant(b, pool, u2(b, p + 4)))));
                 int attributes = u2(b, p + 6);
                 p += 8;
                 for (; attributes > 0; attributes--) {
                     if (named && constant(b, pool, u2(b, p)).equals("Code")
                             && (method != null || reads(b, p + 14, b.getInt(p + 10), field))) {
-                        byte[] text = code(b, pool, p + 10, field).getBytes(StandardCharsets.UTF_8);
-                        out.add(hex(Arrays.copyOf(MessageDigest.getInstance("SHA-256").digest(text), 16)));
+                        out.add(sha256(code(b, pool, p + 10, field).getBytes(StandardCharsets.UTF_8)).substring(0, 32));
                     }
                     p += 6 + b.getInt(p + 2);
                 }
@@ -363,24 +383,24 @@ public final class BfaNative {
                 return new String(b.array(), p + 3, u2(b, p + 1), StandardCharsets.UTF_8);
             case 3:
             case 4:
-                return tag + ":" + b.getInt(p + 1);
+                return join(Integer.toString(tag), ":", Integer.toString(b.getInt(p + 1)));
             case 5:
             case 6:
-                return tag + ":" + b.getLong(p + 1);
+                return join(Integer.toString(tag), ":", Long.toString(b.getLong(p + 1)));
             case 7:
                 return constant(b, pool, u2(b, p + 1));
             case 8:
             case 16:
             case 19:
             case 20:
-                return tag + ":" + constant(b, pool, u2(b, p + 1));
+                return join(Integer.toString(tag), ":", constant(b, pool, u2(b, p + 1)));
             case 15:
-                return tag + ":" + b.get(p + 1) + constant(b, pool, u2(b, p + 2));
+                return join(Integer.toString(tag), ":", Integer.toString(b.get(p + 1)), constant(b, pool, u2(b, p + 2)));
             case 17:
             case 18:
-                return tag + ":" + u2(b, p + 1) + constant(b, pool, u2(b, p + 3));
+                return join(Integer.toString(tag), ":", Integer.toString(u2(b, p + 1)), constant(b, pool, u2(b, p + 3)));
             default:    // a field, a method, a name and its type
-                return constant(b, pool, u2(b, p + 1)) + "." + constant(b, pool, u2(b, p + 3));
+                return join(constant(b, pool, u2(b, p + 1)), ".", constant(b, pool, u2(b, p + 3)));
         }
     }
 
@@ -430,11 +450,10 @@ public final class BfaNative {
             return null;
         }
         Properties p = new Properties();
-        try (InputStream in = Files.newInputStream(props)) {
+        try (InputStream in = new FileInputStream(props.toFile())) {
             p.load(in);
         }
-        String sha = hex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(dir.resolve("kernels.json"))));
-        if (!sha.equals(p.getProperty("sha"))) {
+        if (!sha256(read(dir.resolve("kernels.json"))).equals(p.getProperty("sha"))) {
             builtProblem = "stale build (kernels.json changed since; run: java bfa_native/Build.java)";
             return null;
         }
@@ -477,12 +496,53 @@ public final class BfaNative {
         }
     }
 
-    private static String hex(byte[] b) {
+    private static final int[] ROUND = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    };
+
+    /** The SHA-256 of data in hexadecimal digits. */
+    static String sha256(byte[] data) {
+        int[] h = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+        ByteBuffer m = ByteBuffer.allocate((data.length + 72) / 64 * 64);
+        m.put(data).put((byte) 0x80).putLong(m.capacity() - 8, data.length * 8L);
+        int[] w = new int[64], s = new int[8];
+        for (int at = 0; at < m.capacity(); at += 64) {
+            System.arraycopy(h, 0, s, 0, 8);
+            for (int i = 0; i < 64; i++) {
+                if (i < 16) {
+                    w[i] = m.getInt(at + 4 * i);
+                } else {
+                    int x = w[i - 15], y = w[i - 2];
+                    w[i] = w[i - 16] + w[i - 7] + (turn(x, 7) ^ turn(x, 18) ^ x >>> 3) + (turn(y, 17) ^ turn(y, 19) ^ y >>> 10);
+                }
+                int a = s[0], e = s[4];
+                int t = s[7] + (turn(e, 6) ^ turn(e, 11) ^ turn(e, 25)) + (e & s[5] ^ ~e & s[6]) + ROUND[i] + w[i];
+                System.arraycopy(s, 0, s, 1, 7);
+                s[4] += t;
+                s[0] = t + (turn(a, 2) ^ turn(a, 13) ^ turn(a, 22)) + (a & s[2] ^ a & s[3] ^ s[2] & s[3]);
+            }
+            for (int i = 0; i < 8; i++) {
+                h[i] += s[i];
+            }
+        }
         StringBuilder sb = new StringBuilder();
-        for (byte x : b) {
-            sb.append(String.format("%02x", x & 0xFF));
+        for (int x : h) {
+            for (int bit = 28; bit >= 0; bit -= 4) {
+                sb.append("0123456789abcdef".charAt(x >>> bit & 15));
+            }
         }
         return sb.toString();
+    }
+
+    private static int turn(int x, int by) {
+        return x >>> by | x << 32 - by;
     }
 
     // ---------------------------------------------------------------- machine
@@ -528,7 +588,8 @@ public final class BfaNative {
         if (machineOs().equals("macos")) {
             darwinFeatures(out);
         } else {
-            try (BufferedReader r = Files.newBufferedReader(Paths.get("/proc/cpuinfo"), StandardCharsets.UTF_8)) {
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream("/proc/cpuinfo"),
+                                                                             StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = r.readLine()) != null) {
                     int c = line.indexOf(':');
@@ -579,7 +640,7 @@ public final class BfaNative {
                 }
             } else {
                 for (String[] f : DARWIN_ARM) {
-                    byte[] v = sysctl("hw.optional." + f[1]);
+                    byte[] v = sysctl("hw.optional.".concat(f[1]));
                     long x = 0;
                     for (int i = 0; v != null && i < v.length && i < 8; i++) {
                         x |= (long) (v[i] & 0xFF) << (8 * i);

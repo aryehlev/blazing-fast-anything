@@ -242,6 +242,22 @@ JAVA_STATUS = '''var runtime = Class.forName("demo.Kernels$BfaKernels").getDecla
         System.out.println("BFA " + (found == null ? "{}" : found.getMethod("status").invoke(null)));'''
 
 
+JAVA_SHA = """package bfa_native;
+import java.math.BigInteger;
+import java.security.MessageDigest;
+class Sha {
+    public static void main(String[] args) throws Exception {
+        for (int n = 0; n < 300; n++) {
+            byte[] data = new byte[n];
+            new java.util.Random(n).nextBytes(data);
+            String sha = String.format("%064x", new BigInteger(1, MessageDigest.getInstance("SHA-256").digest(data)));
+            if (!sha.equals(BfaNative.sha256(data))) {
+                throw new AssertionError("BfaNative.sha256 of " + n + " bytes");
+            }
+        }
+    }
+}
+"""
 QUIET = {"DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1", "MSBUILDDISABLENODEREUSE": "1"}
 # lang: (what it needs, how the project runs, what prints the state of its kernels[, code outside of main])
 RECIPES = {
@@ -479,6 +495,10 @@ class Pack:
                 said, states = self.program(what, of, {"lib": ""})
                 self.check(said == of["want"], f"{what}: {said}, but should be {of['want']}")
                 self.check([s[2] for _, s in states] == ["native"], f"{what}: the kernel does not run: {states}")
+        if self.lang == "java":     # which has a SHA-256 of its own: MessageDigest takes 40 ms to set up
+            write(os.path.join(self.work, "sha", "Sha.java"), JAVA_SHA)
+            shutil.copy(os.path.join(self.ported, "bfa_native", "BfaNative.java"), os.path.join(self.work, "sha"))
+            run(["sh", "-ec", "javac -d . *.java && java -cp . bfa_native.Sha"], os.path.join(self.work, "sha"), "SHA-256")
 
     def program(self, what, of, libraries):
         """What the program `of["app"]` prints, beside the folders `libraries` ({name: K}) with `of["library"]`, ported."""

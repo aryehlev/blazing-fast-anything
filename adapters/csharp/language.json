@@ -4,6 +4,7 @@
   "fence": "csharp",
   "exts": ["cs"],
   "script": "bfa_adapter.py",
+  "memory_slack_kb": 65536,
   "runtime": ["dotnet", "--version"],
   "port_build": ["sh", "bfa_native/build.sh"],
   "workloads": ["Program.cs"],

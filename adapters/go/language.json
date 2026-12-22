@@ -4,6 +4,7 @@
   "fence": "go",
   "exts": ["go"],
   "script": "bfa_adapter.py",
+  "memory_slack_kb": 8192,
   "runtime": ["go", "version"],
   "port_build": ["go", "run", "bfa_native/build.go"],
   "workloads": ["main.go"],

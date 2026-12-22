@@ -658,8 +658,12 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
         }
 
         // ------------------------------------------------------------ verdict
+        let memory = bfa_core::verdict::MemoryLimit {
+            growth: cfg.proof.max_memory_growth.0,
+            slack_kb: crate::adapter::language(&cfg.project.language).and_then(|l| l.memory_slack_kb).unwrap_or(bfa_core::verdict::MEMORY_SLACK_KB),
+        };
         let planted_ref = planted_ran.then_some(&planted);
-        let mut conclusion = conclude(&checks, planted_ref, &timings, cfg.proof.max_memory_growth.0);
+        let mut conclusion = conclude(&checks, planted_ref, &timings, memory);
         // Levels: same-language edits are memory-safe by construction;
         // ports take the weakest kernel's level with patch-level evidence.
         let integration: Vec<GateResult> = checks
@@ -819,7 +823,8 @@ fn time_workload(cfg: &Config, w: &Workload, dirs: [&PathBuf; 3], runs: usize, l
     log(&format!("  workload {}: timing {runs} interleaved rounds", w.name));
     round(runs, &mut secs, &mut mem)?;
     let summarize = |secs: &[Vec<f64>; 3], mem: &[Vec<u64>; 3]| {
-        Timing::summarize(&w.name, &secs[0], &secs[1], &secs[2], &mem[0], &mem[2], cfg.proof.min_gain.0, cfg.proof.confidence, cfg.proof.seed)
+        let original = [mem[0].as_slice(), &mem[1]].concat();
+        Timing::summarize(&w.name, &secs[0], &secs[1], &secs[2], &original, &mem[2], cfg.proof.min_gain.0, cfg.proof.confidence, cfg.proof.seed)
     };
     let mut t = summarize(&secs, &mem);
     if t.speed == bfa_core::Speed::Unclear && runs < cfg.proof.max_runs {

@@ -133,6 +133,9 @@ pub struct Timing {
     pub threshold: f64,
     pub memory_original_kb: Option<u64>,
     pub memory_trial_kb: Option<u64>,
+    /// Lower end of the confidence interval of trial / original peak memory.
+    #[serde(default)]
+    pub memory_low: Option<f64>,
     pub speed: Speed,
 }
 
@@ -226,6 +229,10 @@ impl Timing {
             threshold,
             memory_original_kb: med_u(mem_original),
             memory_trial_kb: med_u(mem_trial),
+            memory_low: (!mem_original.is_empty() && !mem_trial.is_empty()).then(|| {
+                let f = |xs: &[u64]| xs.iter().map(|&x| x as f64).collect::<Vec<f64>>();
+                boot_ratio(&f(mem_trial), &f(mem_original), confidence, &mut rng).0
+            }),
             speed,
         }
     }
@@ -304,13 +311,23 @@ pub fn level_from_checks(checks: &[Check]) -> Option<Level> {
     level_of(&gates)
 }
 
-/// The verdict. Pure: the same evidence always gives the same decision.
 /// Memory growth below this many KiB never rejects a change, whatever its
 /// share: loading a native library costs a fixed few hundred KiB, which is
-/// more than `max_memory_growth` of a small interpreter's peak.
+/// more than the allowed growth of a small interpreter's peak. Runtimes that
+/// choose the size of their heap themselves need more: a program that runs
+/// faster allocates faster, and the collector answers with a larger heap.
 pub const MEMORY_SLACK_KB: u64 = 2048;
 
-pub fn conclude(checks: &[Check], planted: Option<&Planted>, timings: &[Timing], max_memory_growth: f64) -> Conclusion {
+/// What peak memory may grow by.
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryLimit {
+    /// Part of the original's.
+    pub growth: f64,
+    pub slack_kb: u64,
+}
+
+/// The verdict. Pure: the same evidence always gives the same decision.
+pub fn conclude(checks: &[Check], planted: Option<&Planted>, timings: &[Timing], memory: MemoryLimit) -> Conclusion {
     let level = level_from_checks(checks);
     let mut reasons = vec![];
     // Rule 1: failures and missing required evidence.
@@ -329,13 +346,18 @@ pub fn conclude(checks: &[Check], planted: Option<&Planted>, timings: &[Timing],
         return Conclusion { decision: Decision::Inconclusive, reasons: vec!["no workload was timed".into()], level };
     }
     let mut unclear = vec![];
+    let mut notes = vec![];
     for t in timings {
         if t.speed == Speed::Slower {
             reasons.push(format!("workload {} is slower: {}", t.workload, t.describe()));
         }
-        if let Some(g) = t.memory_growth() {
-            if g > max_memory_growth && t.memory_growth_kb() > MEMORY_SLACK_KB {
-                reasons.push(format!("workload {} peak memory grew {:.0}% (limit {:.0}%)", t.workload, g * 100.0, max_memory_growth * 100.0));
+        if let Some(g) = t.memory_growth().filter(|g| *g > memory.growth) {
+            let kb = t.memory_growth_kb();
+            let grew = format!("workload {} peak memory grew {:.0}%, by {kb} KiB (limit {:.0}%)", t.workload, g * 100.0, memory.growth * 100.0);
+            if kb > memory.slack_kb && t.memory_low.is_none_or(|low| low - 1.0 > memory.growth) {
+                reasons.push(grew);
+            } else {
+                notes.push(format!("{grew}: no more than the memory of such a program varies by"));
             }
         }
         if t.speed == Speed::Unclear {
@@ -377,6 +399,7 @@ pub fn conclude(checks: &[Check], planted: Option<&Planted>, timings: &[Timing],
     }
     let mut why: Vec<String> = timings.iter().filter(|t| t.speed == Speed::Better).map(|t| format!("{}: {}", t.workload, t.describe())).collect();
     why.extend(unclear);
+    why.extend(notes);
     Conclusion { decision: Decision::Verified, reasons: why, level }
 }
 
@@ -387,6 +410,8 @@ fn first_line(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LIMIT: MemoryLimit = MemoryLimit { growth: 0.15, slack_kb: MEMORY_SLACK_KB };
 
     fn timing(gain: f64, noise_sd: f64) -> Timing {
         let mut r = Rng::new(7);
@@ -405,7 +430,7 @@ mod tests {
     fn clear_gain_is_verified() {
         let t = timing(1.5, 0.02);
         assert_eq!(t.speed, Speed::Better);
-        let c = conclude(&ok_checks(), Some(&Planted { planted: 3, caught: 3, ..Default::default() }), &[t], 0.15);
+        let c = conclude(&ok_checks(), Some(&Planted { planted: 3, caught: 3, ..Default::default() }), &[t], LIMIT);
         assert_eq!(c.decision, Decision::Verified, "{:?}", c.reasons);
     }
 
@@ -413,48 +438,55 @@ mod tests {
     fn failure_rejects_even_when_fast() {
         let mut checks = ok_checks();
         checks.push(Check::fail("workload output", "line 3 differs"));
-        let c = conclude(&checks, None, &[timing(3.0, 0.02)], 0.15);
+        let c = conclude(&checks, None, &[timing(3.0, 0.02)], LIMIT);
         assert_eq!(c.decision, Decision::Rejected);
     }
 
     #[test]
     fn required_not_run_rejects() {
         let checks = vec![Check::not_run("tests", "no runner").required()];
-        assert_eq!(conclude(&checks, None, &[timing(3.0, 0.02)], 0.15).decision, Decision::Rejected);
+        assert_eq!(conclude(&checks, None, &[timing(3.0, 0.02)], LIMIT).decision, Decision::Rejected);
     }
 
     #[test]
     fn no_gain_is_rejected_and_noise_is_inconclusive() {
-        let c = conclude(&ok_checks(), None, &[timing(1.0, 0.01)], 0.15);
+        let c = conclude(&ok_checks(), None, &[timing(1.0, 0.01)], LIMIT);
         assert_eq!(c.decision, Decision::Rejected, "{:?}", c.reasons);
         let noisy = timing(1.06, 0.6);
-        let c = conclude(&ok_checks(), None, &[noisy], 0.15);
+        let c = conclude(&ok_checks(), None, &[noisy], LIMIT);
         assert_ne!(c.decision, Decision::Verified, "{:?}", c.reasons);
     }
 
     #[test]
     fn slower_workload_rejects() {
-        let c = conclude(&ok_checks(), None, &[timing(1.5, 0.02), Timing { workload: "b".into(), ..timing(0.5, 0.02) }], 0.15);
+        let c = conclude(&ok_checks(), None, &[timing(1.5, 0.02), Timing { workload: "b".into(), ..timing(0.5, 0.02) }], LIMIT);
         assert_eq!(c.decision, Decision::Rejected);
     }
 
     #[test]
     fn uncaught_planted_bugs_are_thin_evidence() {
         let p = Planted { planted: 3, caught: 2, uncaught: vec!["boundary".into()], ..Default::default() };
-        let c = conclude(&ok_checks(), Some(&p), &[timing(1.5, 0.02)], 0.15);
+        let c = conclude(&ok_checks(), Some(&p), &[timing(1.5, 0.02)], LIMIT);
         assert_eq!(c.decision, Decision::Inconclusive);
     }
 
     #[test]
     fn memory_budget() {
-        let mut t = timing(1.5, 0.02);
-        t.memory_original_kb = Some(20_000);
-        t.memory_trial_kb = Some(40_000);
-        assert_eq!(conclude(&ok_checks(), None, &[t.clone()], 0.15).decision, Decision::Rejected);
+        let with = |original: &[u64], trial: &[u64]| Timing::summarize("w", &[1.0; 9], &[1.0; 9], &[0.5; 9], original, trial, 0.03, 0.95, 1);
+        let decide = |t: Timing, limit| conclude(&ok_checks(), None, &[t], limit);
+        assert_eq!(decide(with(&[20_000; 9], &[40_000; 9]), LIMIT).decision, Decision::Rejected);
         // A small process: growth over the share but under the slack is allowed.
-        t.memory_original_kb = Some(3_500);
-        t.memory_trial_kb = Some(4_100);
-        assert_eq!(conclude(&ok_checks(), None, &[t], 0.15).decision, Decision::Verified);
+        let c = decide(with(&[3_500; 9], &[4_100; 9]), LIMIT);
+        assert_eq!(c.decision, Decision::Verified);
+        assert!(c.reasons.iter().any(|r| r.contains("grew 17%, by 600 KiB")), "{:?}", c.reasons);
+        // A runtime that sizes its own heap: more slack.
+        let jvm = with(&[60_000; 9], &[80_000; 9]);
+        assert_eq!(decide(jvm.clone(), LIMIT).decision, Decision::Rejected);
+        assert_eq!(decide(jvm, MemoryLimit { slack_kb: 32 << 10, ..LIMIT }).decision, Decision::Verified);
+        // Peaks that vary by more than the growth do not show that it grew.
+        let spread = with(&[70_000, 95_000, 80_000, 72_000, 99_000, 76_000, 90_000], &[70_000, 96_000, 99_000, 93_000, 72_000, 98_000, 75_000]);
+        assert!(spread.memory_growth().unwrap() > 0.15);
+        assert_eq!(decide(spread, LIMIT).decision, Decision::Verified);
     }
 
     #[test]

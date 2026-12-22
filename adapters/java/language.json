@@ -4,6 +4,7 @@
   "fence": "java",
   "exts": ["java"],
   "script": "bfa_adapter.py",
+  "memory_slack_kb": 65536,
   "runtime": ["java", "--version"],
   "port_build": ["java", "bfa_native/Build.java"],
   "workloads": ["Workload.java", "Bench.java", "Benchmark.java", "Main.java"],
