@@ -35,8 +35,7 @@ fn java_port_is_verified_applied_and_undone() {
         return;
     }
     if !have("java", "--version") || !have("javac", "--version") {
-        eprintln!("skipping: a JDK (java and javac, 17 or later) is required");
-        return;
+        return skip("a JDK (java and javac, 17 or later) is required");
     }
     let _serial = timing();
     let p = Project::new("java-kernels", "java");
@@ -100,26 +99,25 @@ fn java_port_is_verified_applied_and_undone() {
     let st = Command::new("javac").arg("-cp").arg(&classes).arg("-d").arg(&probe_dir).arg(probe_dir.join("Probe.java")).status().unwrap();
     assert!(st.success(), "compiling the probe");
     let cp = format!("{}:{}", classes.display(), probe_dir.display());
-    let probe = |disable: bool| {
+    let probe = |env: &[(&str, &str)]| {
         let mut c = Command::new("java");
-        c.args(["-cp", cp.as_str(), "Probe"]).current_dir(&p.dir);
-        if disable {
-            c.env("BFA_DISABLE", "1");
-        } else {
-            c.env_remove("BFA_DISABLE");
-        }
+        c.args(["-cp", cp.as_str(), "Probe"]).current_dir(&p.dir).env_remove("BFA_DISABLE").envs(env.iter().copied());
         let out = c.output().unwrap();
         assert!(out.status.success(), "probe: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).to_string()
     };
-    let native = probe(false);
+    let native = probe(&[]);
     assert_eq!(
         native.trim(),
         "pairs 3\nnull: NullPointerException\n{\"demo.Kernels.closePairs\": {\"state\": \"native\", \"calls\": 2, \"fallbacks\": 1}}",
         "{native}"
     );
-    let disabled = probe(true);
+    let disabled = probe(&[("BFA_DISABLE", "1")]);
     assert_eq!(disabled.trim(), "pairs 3\nnull: NullPointerException\n{\"demo.Kernels.closePairs\": {\"state\": \"disabled\"}}", "{disabled}");
+    // A debugger can replace a method while the program runs (HotSwap): in such a JVM no kernel is used.
+    let debug = "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,quiet=y";
+    let debugged = probe(&[("JAVA_TOOL_OPTIONS", debug)]);
+    assert!(debugged.contains("pairs 3\nnull: NullPointerException\n") && debugged.contains("a debugger"), "{debugged}");
     let tests = "mkdir -p target/test && javac -nowarn -encoding UTF-8 -d target/test $(find src test bfa_native -name '*.java') \
                  && exec java -cp target/test demo.KernelsTest";
     assert_eq!(p.run("sh", &["-c", tests]).trim(), "ok");

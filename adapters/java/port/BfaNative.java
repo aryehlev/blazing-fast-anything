@@ -40,7 +40,9 @@ import java.util.Set;
  * A kernel stands for one text of its method. Before the first call, the method's
  * bytecode (read from its class file; constants are part of it) is compared with
  * what javac made of the verified text: an edited method runs its own code until
- * it is ported again, and so does one that another compiler built.
+ * it is ported again, and so does one that another compiler built. In a JVM
+ * started for a debugger, which can replace a method while it runs (HotSwap),
+ * every method stays Java.
  *
  * This class must be compiled with the project (bfa_native/ as a source root, or
  * this file copied into the source tree); without it every method stays Java.
@@ -92,6 +94,10 @@ public final class BfaNative {
         try {
             if ("1".equals(System.getenv("BFA_DISABLE"))) {
                 STATE.put(function, "disabled");
+                return null;
+            }
+            if (editable()) {
+                STATE.put(function, "code can change while it runs (a debugger): runs as Java");
                 return null;
             }
             Properties p = built();
@@ -200,6 +206,23 @@ public final class BfaNative {
             }
         }
         return sb.append('"').toString();
+    }
+
+    /** Whether the debugger's agent (-agentlib:jdwp) is loaded in this JVM. */
+    private static boolean editable() throws Exception {
+        if (machineOs().equals("linux")) {
+            byte[] maps = Files.readAllBytes(Paths.get("/proc/self/maps"));
+            return new String(maps, StandardCharsets.ISO_8859_1).contains("/libjdwp.");
+        }
+        Object options;
+        try {   // by reflection: a project's module need not read java.management, nor an image have it
+            Object bean = Class.forName("java.lang.management.ManagementFactory").getMethod("getRuntimeMXBean")
+                    .invoke(null);
+            options = Class.forName("java.lang.management.RuntimeMXBean").getMethod("getInputArguments").invoke(bean);
+        } catch (ClassNotFoundException e) {
+            options = Arrays.toString(ProcessHandle.current().info().arguments().orElse(new String[0]));
+        }
+        return options.toString().contains("jdwp");
     }
 
     // ------------------------------------------------------------- bytecode
