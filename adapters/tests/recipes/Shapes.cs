@@ -122,6 +122,73 @@ static class Shapes {
         return seen;
     }
 
+    // Once: one insertion into the set answers the search and keeps the value; Twice: it would keep values that never get
+    // into the list, or miss some that do.
+    static List<int> OkOnceGuarded(int[] ids) {
+        var seen = new List<int>();
+        foreach (var id in ids) {
+            if (id != 3 && id < 900 && !seen.Contains(id)) {
+                seen.Add(id);
+            }
+        }
+        return seen;
+    }
+
+    static List<int> OkOnceEither(int[] ids) {
+        var seen = new List<int>();
+        foreach (var id in ids) {
+            if (id == 2 || seen.Contains(id)) continue;
+            seen.Add(id);
+        }
+        return seen;
+    }
+
+    static string OkOnceElse(int[] ids) {
+        var seen = new List<int>();
+        var again = 0;
+        foreach (var id in ids) {
+            if (again > 1 || seen.Contains(id)) again++;
+            else seen.Add(id);
+        }
+        return Show(seen) + " " + again;
+    }
+
+    static string OkTwiceNotFirst(int[] ids) {
+        var seen = new List<int>();
+        var asked = 0;
+        foreach (var id in ids) {
+            if (!seen.Contains(id)) {
+                asked++;
+                if (id == 3 || id == 1000) continue;
+                seen.Add(id);
+            }
+        }
+        return Show(seen) + " " + asked;
+    }
+
+    static string OkTwiceEither(int[] ids) {
+        var seen = new List<int>();
+        var again = 0;
+        for (var i = 0; i < ids.Length; i++) {
+            int id = ids[i];
+            if (i == 0 || seen.Contains(id)) {
+                again++;
+            }
+            seen.Add(id);
+        }
+        return Show(seen) + " " + again;
+    }
+
+    static List<int> OkTwiceBoth(int[] ids) {
+        var seen = new List<int>();
+        for (var i = 0; i < ids.Length; i++) {
+            int id = ids[i];
+            if (i > 1 && seen.Contains(id)) continue;
+            seen.Add(id);
+        }
+        return seen;
+    }
+
     static List<int> NoLazy(int[] ids) {
         var seen = new List<int>();
         var fresh = ids.Where(id => !seen.Contains(id));
@@ -154,7 +221,8 @@ static class Shapes {
 
     static void Main() {
         foreach (var v in new[] { new[] { 3, 1, 2, 3, 1 }, Array.Empty<int>(), new[] { 1, 1, 1 }, new[] { 1000, 1000, 5, -5, 4, 5 } })
-            Console.WriteLine($"{Show(OkContains(v))} {OkLoop(v)} {OkIndex(v)} {OkAny(v)} {Show(OkEach(v.ToList()))} {Show(NoRemove(v))} {Show(NoLazy(v))} {NoText(v)} {NoOut(v)}");
+            Console.WriteLine($"{Show(OkContains(v))} {OkLoop(v)} {OkIndex(v)} {OkAny(v)} {Show(OkEach(v.ToList()))} {Show(NoRemove(v))} {Show(NoLazy(v))} {NoText(v)} {NoOut(v)} "
+                + $"{Show(OkOnceGuarded(v))} {Show(OkOnceEither(v))} {OkOnceElse(v)} {OkTwiceNotFirst(v)} {OkTwiceEither(v)} {Show(OkTwiceBoth(v))}");
         Console.WriteLine(Show(OkIndexOf(new[] { "b", "a", "b", null, "c", null })) + Show(OkComputed(new[] { "a", " b ", "cc", "" })) + OkPattern(new[] { "abc", "xyz", "Kilim" }));
         var doubles = new[] { 1, double.NaN, 0.0, -0.0, double.NaN, 1 };
         Console.WriteLine(Show(OkDouble(doubles)) + " " + NoNan(doubles) + " " + Show(OkNullable(new Color?[] { Color.Red, null, Color.Green, null, Color.Red })));

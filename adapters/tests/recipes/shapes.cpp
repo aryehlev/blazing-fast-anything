@@ -126,6 +126,79 @@ static int no_argument(const std::vector<int>& ids) {
     return static_cast<int>(seen.size());
 }
 
+// once: one insertion into the set answers the search and keeps the value; twice: it would keep values that never get
+// into the list, or miss some that do.
+static std::vector<int> ok_once_guarded(const std::vector<int>& ids) {
+    std::vector<int> seen;
+    for (int id : ids) {
+        if (id != 3 && id < 900 && std::find(seen.begin(), seen.end(), id) == seen.end()) {
+            seen.push_back(id);
+        }
+    }
+    return seen;
+}
+
+static std::vector<int> ok_once_either(const std::vector<int>& ids) {
+    std::vector<int> seen;
+    for (int id : ids) {
+        if (id == 2 || std::find(seen.begin(), seen.end(), id) != seen.end()) continue;
+        seen.push_back(id);
+    }
+    return seen;
+}
+
+static std::vector<int> ok_once_else(const std::vector<int>& ids) {
+    std::vector<int> seen;
+    int again = 0;
+    for (int id : ids) {
+        if (again > 1 || std::find(seen.begin(), seen.end(), id) != seen.end()) {
+            again++;
+        } else {
+            seen.push_back(id);
+        }
+    }
+    seen.push_back(again);
+    return seen;
+}
+
+static std::vector<int> ok_twice_not_first(const std::vector<int>& ids) {
+    std::vector<int> seen;
+    int asked = 0;
+    for (int id : ids) {
+        if (std::find(seen.begin(), seen.end(), id) == seen.end()) {
+            asked++;
+            if (id == 3 || id == 1000) continue;
+            seen.push_back(id);
+        }
+    }
+    seen.push_back(asked);
+    return seen;
+}
+
+static std::vector<int> ok_twice_either(const std::vector<int>& ids) {
+    std::vector<int> seen;
+    int again = 0;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const int id = ids[i];
+        if (i == 0 || std::find(seen.begin(), seen.end(), id) != seen.end()) {
+            again++;
+        }
+        seen.push_back(id);
+    }
+    seen.push_back(again);
+    return seen;
+}
+
+static std::vector<int> ok_twice_both(const std::vector<int>& ids) {
+    std::vector<int> seen;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const int id = ids[i];
+        if (i > 1 && std::find(seen.begin(), seen.end(), id) != seen.end()) continue;
+        seen.push_back(id);
+    }
+    return seen;
+}
+
 static int no_erase(const std::vector<int>& ids) {
     std::vector<int> seen;
     for (int id : ids) {
@@ -148,6 +221,11 @@ static int no_lambda(const std::vector<int>& ids) {
 int main() {
     for (const std::vector<int>& v : std::vector<std::vector<int>>{{3, 1, 2, 3, 1}, {}, {1, 1, 1}, {1000, 1000, 5, -5, 4, 5}}) {
         std::cout << ok_flag(v) << ' ' << no_iterator(v) << ' ' << no_reference(v) << ' ' << no_argument(v) << ' ' << no_erase(v) << ' ' << no_lambda(v) << '\n';
+        for (const auto& list : {ok_once_guarded(v), ok_once_either(v), ok_once_else(v), ok_twice_not_first(v), ok_twice_either(v), ok_twice_both(v)}) {
+            for (int x : list) std::cout << x << ' ';
+            std::cout << "| ";
+        }
+        std::cout << '\n';
     }
     for (const auto& w : ok_find({"b", "a", "b", "", "c", ""})) std::cout << '[' << w << ']';
     std::cout << ok_moved({"b", "a", "b", "", "c", ""}) << '\n';

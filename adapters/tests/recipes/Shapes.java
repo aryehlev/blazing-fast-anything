@@ -139,6 +139,73 @@ class Shapes {
         return seen;
     }
 
+    // once: one insertion into the set answers the search and keeps the value; twice: it would keep values that never get
+    // into the list, or miss some that do.
+    static List<Integer> okOnceGuarded(int[] input) {
+        List<Integer> seen = new ArrayList<>();
+        for (int value : input) {
+            if (value != 3 && value < 900 && !seen.contains(value)) {
+                seen.add(value);
+            }
+        }
+        return seen;
+    }
+
+    static List<Integer> okOnceEither(int[] input) {
+        List<Integer> seen = new ArrayList<>();
+        for (int value : input) {
+            if (value == 2 || seen.contains(value)) continue;
+            seen.add(value);
+        }
+        return seen;
+    }
+
+    static String okOnceElse(int[] input) {
+        List<Integer> seen = new ArrayList<>();
+        int again = 0;
+        for (int value : input) {
+            if (again > 1 || seen.contains(value)) again++;
+            else seen.add(value);
+        }
+        return seen + " " + again;
+    }
+
+    static String okTwiceNotFirst(int[] input) {
+        List<Integer> seen = new ArrayList<>();
+        int asked = 0;
+        for (int value : input) {
+            if (!seen.contains(value)) {
+                asked++;
+                if (value == 3 || value == 1000) continue;
+                seen.add(value);
+            }
+        }
+        return seen + " " + asked;
+    }
+
+    static String okTwiceEither(int[] input) {
+        List<Integer> seen = new ArrayList<>();
+        int again = 0;
+        for (int i = 0; i < input.length; i++) {
+            int value = input[i];
+            if (i == 0 || seen.contains(value)) {
+                again++;
+            }
+            seen.add(value);
+        }
+        return seen + " " + again;
+    }
+
+    static List<Integer> okTwiceBoth(int[] input) {
+        List<Integer> seen = new ArrayList<>();
+        for (int i = 0; i < input.length; i++) {
+            int value = input[i];
+            if (i > 1 && seen.contains(value)) continue;
+            seen.add(value);
+        }
+        return seen;
+    }
+
     static List<Integer> noParallel(List<Integer> input) {
         List<Integer> seen = new ArrayList<>();
         input.parallelStream().sequential().forEach(v -> { if (!seen.contains(v)) seen.add(v); });
@@ -168,6 +235,8 @@ class Shapes {
             System.out.println(okContains(v) + " " + okLoop(v) + " " + okGet(v) + " " + okComputed(v) + " " + noRemove(v) + " " + noAlias(v) + " "
                 + noIdentity(Arrays.stream(v).boxed().toArray(Integer[]::new)) + " " + noParallel(Arrays.stream(v).boxed().toList()) + " "
                 + noOther(List.of(1, 2), v) + " " + noInsert(v));
+            System.out.println(okOnceGuarded(v) + " " + okOnceEither(v) + " " + okOnceElse(v) + " " + okTwiceNotFirst(v) + " " + okTwiceEither(v) + " "
+                + okTwiceBoth(v));
         }
         List<String> words = Arrays.asList("b", "a", "b", null, "c", null, "Abc", "xyz", new String("a"));
         System.out.println(okIndexOf(words) + " " + okPattern(words) + " " + okEquals(List.of("b", "a", "b", "c", "a")));

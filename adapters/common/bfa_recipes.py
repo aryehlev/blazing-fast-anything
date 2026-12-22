@@ -276,6 +276,15 @@ class Dialect:
     def add(self, name, lst, value, type_, tests):
         raise NotImplementedError
 
+    def added(self, name, lst, value, type_, tests):
+        """`add` as an expression that is true if the value was not in the set, or None if that takes more than the
+        search did."""
+        return None
+
+    def bare_value(self, value):
+        """The variable that a search or an append gets, without what it does to it."""
+        return value
+
     def words(self):
         """The words of the function."""
         return {x.text for x in self.toks[self.tree.root.first:self.tree.root.end] if x.kind == "word"}
@@ -1004,6 +1013,9 @@ class Java(Dialect):
     def add(self, name, lst, value, type_, tests):
         return f"{name}.add({value});"
 
+    def added(self, name, lst, value, type_, tests):
+        return self.add(name, lst, value, type_, tests).rstrip(";")
+
 
 class CSharp(Java):
     sync = {"ForEach"}
@@ -1290,6 +1302,11 @@ class Cpp(Java):
     def add(self, name, lst, value, type_, tests):
         return f"{name}.insert({value});"
 
+    def added(self, name, lst, value, type_, tests):
+        return f"{name}.insert({value}).second"
+
+    bare_value = unmoved
+
     def whole(self, src):
         """The file with the header that the edit needs."""
         if re.search(r"^[ \t]*#[ \t]*include[ \t]*<unordered_set>", src, re.M):
@@ -1403,6 +1420,16 @@ class Rust(Dialect):
     def add(self, name, lst, value, type_, tests):
         return f"{name}.insert({self.owned(value, type_)});"
 
+    def added(self, name, lst, value, type_, tests):
+        # A clone for every value would cost more than a second look at the new ones.
+        return f"{name}.insert({value})" if self.owned(value, type_) == value else None
+
+    def bare_value(self, value):
+        a, b = value
+        while a < b and self.text(a) in ("&", "*") and self.toks[a].kind == "op":
+            a += 1
+        return a, b
+
     constant_word = "let"
 
     def constant(self, i):
@@ -1422,8 +1449,9 @@ class Rust(Dialect):
         t, f = self.t, self.tree.root
         for k in range(f.first, f.end) if "." not in value else ():
             if t.text(k) == value and t.is_word(k):
-                if t.text(k + 1) == "in" and t.text(k - 1) == "&" and t.text(k - 2) == "for":
-                    return value                        # for &x in list
+                head = next((s.head for s in f.walk() if s.kind == "loop" and s.word == "for" and s.head[0] <= k < s.head[1]), None)
+                if head and t.text(k - 1) == "&" and k < self.tree.find(*head, "in"):
+                    return value                        # for &x in list, for (i, &x) in list.iter().enumerate()
                 if t.text(k + 1) == "in" and t.text(k - 1) == "for" and self.element_copies(k + 2):
                     return value
                 break
@@ -1887,10 +1915,11 @@ class Work:
         w.after(s, d.index(set_, kind))
         if first:
             w.before(shared, first)
-        for x in tests:
-            self.answer(w, x, self.has(w, x, set_, name))
-        for x in appends:
-            self.mirror(w, x, set_, name, kind, tests)
+        if not self.at_once(w, tests, appends, set_, name, kind):
+            for x in tests:
+                self.answer(w, x, self.has(w, x, set_, name))
+            for x in appends:
+                self.mirror(w, x, set_, name, kind, tests)
         lines = sorted({self.toks[x.first].line for x in tests})
         return Found("growing-list", f"a set beside {name} answers the search{'es' if len(tests) > 1 else ''} in line "
                      + ", ".join(map(str, lines)), w)
@@ -1911,6 +1940,55 @@ class Work:
         value = d.temporary()
         w.before(s, d.named(value, d.code(a, b)))
         return d.has(set_, name, value, x.found, x)
+
+    def at_once(self, w, tests, appends, set_, name, kind):
+        """Let one insertion into the set answer the only search and keep the value of the only append, where a value
+        that is new is appended before anything else happens: `if (set.add(x)) list.add(x);`"""
+        d, t = self.d, self.t
+        if len(tests) != 1 or len(appends) != 1:
+            return False
+        x, y = tests[0], appends[0]
+        (a, b), (p, q) = d.bare_value(x.value), d.bare_value(y.value)
+        if t.join(a, b) != t.join(p, q) or not d.plain(a, b):
+            return False
+        code = d.added(set_, name, d.code(p, q) if t.lang == "cpp" else d.code(*y.value), kind, tests)
+        if not code:
+            return False
+        s, first, known, only = x.loop, x.first, True, True
+        if not s:
+            s, known = self.tree.around(x.first)[-1], x.found
+            if s.kind != "if" or not s.head or s.head[1] != x.end:
+                return False
+            if t.text(first - 1) == "!" and first > s.head[0]:
+                first, known = first - 1, not known
+            # `A && new` and `A || known` ask only where the value would be appended.
+            only = first == s.head[0]
+            level = {t.text(k) for k in t._level(s.head[0], first) if self.toks[k].kind == "op"} & {"&&", "||", "?", ":", "=", "->", "=>"}
+            if not only and (t.text(first - 1) not in ("&&", "||") or level != {"||" if known else "&&"}):
+                return False
+        branch = s.body[1:2] if known else s.body[:1]
+        if known and not branch:
+            up = s.up
+            if not (up.kind == "block" or up.kind == "fn" and up.braces) or not only and not self.leaves(s.body[0]):
+                return False
+            at = up.body.index(s) + 1
+            branch = up.body[at:at + 1]
+        while branch and branch[0].kind == "block":
+            branch = branch[0].body[:1]
+        if not branch or branch[0].kind != "simple" or branch[0].first != y.first or branch[0].end - (t.text(branch[0].end - 1) == ";") != y.end:
+            return False
+        code = "!" * known + code
+        if x.loop:
+            self.answer(w, x, code)
+        else:
+            w.put(self.toks[first].start, self.toks[x.end - 1].end, code)
+        return True
+
+    def leaves(self, s):
+        """Whether the statement ends with a jump."""
+        while s.kind == "block" and s.body:
+            s = s.body[-1]
+        return s.kind == "simple" and self.t.text(s.first) in self.d.jumps
 
     # -- where something can be made once
     def outermost(self, i, fits):

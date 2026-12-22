@@ -5,7 +5,8 @@ and must leave alone.
 
 Every program in recipes/ has functions whose names begin with ok (an edit is offered) or no (none is), and prints
 what they return for values that sets and lists compare differently: NaN, -0, 1 and "1", 1 and 1.0, nil. It is run as
-it is and with every edit made, and must print the same. Each function is also taken out of its file and put back,
+it is and with every edit made, and must print the same. Where a set can answer and keep a value in one step, names with
+once and twice say whether the edit must do so. Each function is also taken out of its file and put back,
 which must change nothing, and gets bugs planted, which must change this function only. A language whose compiler or
 interpreter is missing gets its edits checked, but not run; with BFA_REQUIRE_TOOLS set, as in CI, that is a failure.
 """
@@ -95,6 +96,10 @@ FILES = {"javascript": "shapes.js", "typescript": "shapes.ts", "php": "shapes.ph
          "csharp": "Shapes.cs", "cpp": "shapes.cpp", "rust": "shapes.rs", "ruby": "shapes.rb", "python": "shapes.py"}
 
 
+# A condition that adds to the set.
+AT_ONCE = {"java": r"if \(.*Set\.add\(", "csharp": r"if \(.*Set\.Add\(", "cpp": r"if \(.*_set\.insert\(", "rust": r"if .*_set\.insert\("}
+
+
 def source(src, lang):
     return bfa_pyedits.PySource(src) if lang == "python" else bfa_edits.Source(src, lang)
 
@@ -118,8 +123,12 @@ class Recipes(unittest.TestCase):
             if found:
                 offered += 1
                 edited = text.applied(found)
-                self.only(text, g, source(edited, lang), "the recipe")
+                after = source(edited, lang)
+                self.only(text, g, after, "the recipe")
                 new = edited
+                steps = re.match(r"ok_?(once|twice)", f.qual.replace("::", ".").rsplit(".", 1)[-1], re.I)
+                if steps:
+                    self.assertEqual(bool(re.search(AT_ONCE[lang], after.source_of(one(after, g)))), steps[1].lower() == "once", f.qual)
             if want and bool(found) != (want[1].lower() == "ok"):
                 wrong.append(f"{f.qual}: {found or 'nothing'}")
             try:
