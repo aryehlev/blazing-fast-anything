@@ -90,7 +90,7 @@ script and the glue are the language's own.
 | R 4.1+ | `.Call` routines written in assembly | `examples/r-kernels`, 4.8x |
 | Go 1.19+ | images mapped at start-up and called by Go assembly (no cgo) | `examples/go-kernels`, 4.9x |
 | Java 17+ | JNI written in assembly, loaded by a generated runtime class | `examples/java-kernels`, 2.4x |
-| C# (.NET 8+) | P/Invoke to a library written in assembly, bound by a generated runtime class | `examples/csharp-kernels` |
+| C# (.NET 8+) | P/Invoke to a library written in assembly, bound by a generated runtime class | `examples/csharp-kernels`, 1.4x |
 | C | a generated header holding the assembly, included by the source (no build-file change) | `examples/c-kernels`, 5.2x |
 | C++ | the same header, with `std::vector` and `std::span` parameters | `examples/cpp-kernels`, 5.0x |
 | Rust 1.85+ | `global_asm!` in the crate itself (no build script) | `examples/rust-kernels`, 1.8x |
@@ -114,7 +114,7 @@ holds everything the workload needs:
 | Go | one module's folder, the one with `go.mod` |
 | Rust | the workspace's root, or a crate that stands alone. In a workspace, function ids start with the name of the crate's library: `fast.kernels.dot` |
 | Java | the root of all modules. Maven and Gradle builds stay as they are: a ported class finds `bfa_native/` above its class files or jar. Where you deploy only the jar, copy `bfa_native/` next to it, or point `-Dbfa.native.dir` at it |
-| C# | the folder of one project (`.csproj`), whose program is the workload |
+| C# | the folder of one project (`.csproj`), whose program is the workload. A program that runs elsewhere finds `bfa_native/` above its own folder, or where `BfaNative.Directory` in its `runtimeconfig.json` says |
 | C, C++ | the folder that holds all sources |
 | Ruby, JavaScript, PHP, Lua, R | the package's root |
 

@@ -19,6 +19,7 @@ const PROBE_PROJECT: &str = r#"<Project Sdk="Microsoft.NET.Sdk">
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../project/csharp-kernels.csproj" />
+    <RuntimeHostConfigurationOption Include="BfaNative.Directory" Value="$(MSBuildProjectDirectory)/../project/bfa_native" />
   </ItemGroup>
 </Project>
 "#;

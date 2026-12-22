@@ -1042,6 +1042,7 @@ namespace BfaRunner
             var input = new StreamReader(new FileStream(new SafeFileHandle((IntPtr)int.Parse(fds[0]), true), FileAccess.Read), new UTF8Encoding(false));
             output = new FileStream(new SafeFileHandle((IntPtr)int.Parse(fds[1]), true), FileAccess.Write);
             root = Directory.GetCurrentDirectory();
+            AppContext.SetData("BfaNative.Directory", Path.Combine(root, "bfa_native"));
             var pj = Environment.GetEnvironmentVariable("BFA_CS_PROJECT");
             if (!string.IsNullOrEmpty(pj)) Compiler.Project = ProjectInfo.Load(pj);
             // User code writes to the adapter's stderr, never to the protocol.

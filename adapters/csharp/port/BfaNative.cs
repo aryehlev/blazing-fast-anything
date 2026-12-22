@@ -33,9 +33,12 @@
 // overflow C# would wrap or throw on, ...). Nothing here throws.
 //
 // The project's SDK-style .csproj compiles this file by default (every .cs
-// file under the project directory); bfa_native/ is found next to this file
-// (its path when it was compiled, unless that is below a folder open to
-// everyone, like /tmp), else above the application's directory.
+// file under the project directory). bfa_native/ is where the application says
+// ("BfaNative.Directory" in its runtimeconfig.json; in its .csproj:
+// <RuntimeHostConfigurationOption Include="BfaNative.Directory" Value="..." />),
+// else next to this file (its path when it was compiled, unless that is below
+// a folder open to everyone, like /tmp), else above the application's
+// directory.
 
 #nullable disable
 
@@ -454,7 +457,7 @@ namespace BfaNative
             dir = FindDir();
             if (dir == null)
             {
-                manifestError = "no bfa_native/kernels.json, or only below a folder open to everyone, like /tmp";
+                manifestError = "no bfa_native/kernels.json, or only in a folder open to everyone, like /tmp (set BfaNative.Directory)";
                 return;
             }
             var found = new Dictionary<string, Kernel>();
@@ -487,6 +490,9 @@ namespace BfaNative
 
         static string FindDir()
         {
+            var set = AppContext.GetData("BfaNative.Directory") as string;
+            if (!string.IsNullOrEmpty(set))
+                return File.Exists(Path.Combine(set, "kernels.json")) ? Path.GetFullPath(set) : null;
             // The folder this file was compiled in; that may be long gone, and in /tmp anybody can make it again.
             var here = Path.GetDirectoryName(Here());
             if (!string.IsNullOrEmpty(here) && File.Exists(Path.Combine(here, "kernels.json")))
