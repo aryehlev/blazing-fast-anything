@@ -96,6 +96,7 @@ Capabilities decide what the engine does:
 | `discover` `inspect` `lower` `glue` `execute` `bench` | the lab: differential tests, edge cases, lanes, guard-page harness, timing |
 | `domain_guards` | the glue enforces `[kernel.domain]` and equal-length groups |
 | `port`, `port_hook` | `go --port`: a port patch; the adapter places its own hook |
+| `static_kernel` | for a port assembled into the project's own program (Rust): its kernels do not export their symbols |
 | `profile` | `scan` ranks functions by time in the workload (without it, `--focus` names them) |
 | `capture`, `replay` | the workload's real arguments are captured and replayed against the trial |
 | `plant` | planted-bug gate: mutants of the function must be caught by the evidence |
@@ -158,9 +159,9 @@ The contract (`docs/CONTRACTS.md`) has the parameter and result types
 (`provenance: "language"`: what the kernel must reproduce) and inferred
 facts (`provenance: "inferred"`: what the analysis found, with `guarded`
 for what the glue re-checks on every call). `contract.adapter` holds what
-the pack needs later: at least `file`, `module`, `qualname`, `py`, `consts`
-and `line_map` (generated line -> source line, so a decline names the right
-line).
+the pack needs later: `file` (relative to the project's root), `module` and
+`qualname`, which the engine reads too, and `py`, `consts` and `line_map`
+(generated line -> source line, so a decline names the right line).
 
 A front-end declines with a reason rather than guess: a function it cannot
 translate exactly is reported by `scan` as not lowerable, with the reason.
@@ -207,8 +208,12 @@ engine runs it too before tests and the workload. What a runtime must do:
   (`/proc/cpuinfo` flags on Linux, `sysctl` on macOS: see
   `ruby/port/bfa_native.rb`), or `BFA_DISABLE=1` is set;
 * use a kernel only for the function it was verified for (next section);
+* take the kernels of a file from its own project's `bfa_native/`, and share
+  nothing with other ports (the section after it);
 * bind the original for fallback, then route calls through the glue;
-* report state, calls and fallbacks per kernel (`BfaNative.status`).
+* report state, calls and fallbacks per kernel (`BfaNative.status`);
+* never break the program: whatever goes wrong in a hook or the runtime, the
+  original runs.
 
 Interpreted languages replace the function at load time (Ruby aliases the
 method and binds a native one; Lua replaces the table field). Languages
@@ -249,6 +254,52 @@ outside ASCII before it, a constant that is gone rather than changed, a
 library built before the last port, a second function whose name starts with
 the first one's, and code that can be replaced while the program runs (the
 Java and C# runtimes use no kernel under a debugger).
+
+### A program may use several ported projects
+
+Two libraries in one program can both be ported, each by itself, and have
+files and functions of the same names; in Rust they can be two versions of one
+library. A kernel of the wrong one gives wrong results. So:
+
+* The hook finds `bfa_native/` from the place of the hooked file, never from
+  a search path (`import bfa_native` gives any project's) or the working
+  directory. State that a runtime keeps is kept for each folder.
+* A library that is loaded resolves its glue's call to its own kernel:
+  `-Wl,-Bsymbolic` on Linux, where a loader may have made another library's
+  symbols global.
+* Where the assembly goes into the program itself (C, C++, Rust), symbols are
+  weak or guarded by `.ifndef`, because link-time optimization can merge
+  copies, and their names contain a hash: of the assembly (C and C++, in
+  `build.py`), or of all that the function means (Rust, in `symbol_for`).
+
+One library can also be there twice: a file loaded again, or reached by two
+paths. Every copy has its own constants and its own original function, but a
+library that is loaded has its data once. So either the native function
+carries what belongs to its copy (Lua, R, JavaScript), or only one copy uses
+the kernel (Python the first, Ruby the last).
+
+### A ported function stays the same function
+
+Programs pass functions around, not only call them. What takes the place of
+the original keeps what the language lets a program see: name, arity,
+signature, documentation, text, attached properties. Test it as a value too:
+handed to a higher-order function, curried, compared, and, where the language
+can, sent to another process or saved to a file. (R's wrappers first held an
+address, which is nil after serialization, so ported functions failed in
+worker processes and in installed packages; Ruby's methods took any number of
+arguments, so `curry` failed.) `VALUES` in `adapters/tests/pack_cases.py` has a
+program for each language where the hook replaces the function; where the hook
+is inside it (PHP, Go, Java, C#, C, C++, Rust), there is nothing to keep.
+
+### Load native code only from where the project is
+
+A runtime that searches for `bfa_native/`, or remembers where it was, may find
+one that somebody else made. Search upwards from the hooked file, never from
+the working directory, and refuse a folder in which every user may create
+files (world-writable, like `/tmp`), at the folder found and, for a remembered
+path, at every folder above it.
+
+### Porting again
 
 Porting again must work on a ported project, and change nothing when nothing
 changed. The engine runs the project's own code for every reference (it starts
@@ -295,9 +346,10 @@ installs the runtime and runs the same flow on Linux and macOS.
 `adapters/tests/test_packs.py` tests a pack without the engine: it ports the
 small project of `pack_cases.py`, then compares its output with an unported
 copy's after the port, after each edit of a function or constant (before and
-after the port's build step), with the edits undone, and ported again. Add a
-case for every bug: a project in a few files, the functions that must run
-their kernels, the ones that must be declined and why.
+after the port's build step), with the edits undone, and ported again. Then
+one program uses two ported libraries with the same names in them. Add a case
+for every bug: a project in a few files, the functions that must run their
+kernels, the ones that must be declined and why.
 
 ```sh
 python3 adapters/tests/test_packs.py lua           # seconds, no Rust build

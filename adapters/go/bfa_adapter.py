@@ -20,6 +20,7 @@ to the project root with `/` (the root package: its package name), e.g.
 `kernels.ClosePairs`, `internal/geo.Dist`.
 """
 
+import glob
 import hashlib
 import json
 import os
@@ -237,6 +238,11 @@ class GoAdapter(bfa_host.HostAdapter):
             return self.parse_cache[1]
         out = self._run([self._goparse(), self.root], timeout=900)
         data = json.loads(out)
+        if not data["modroot"]:
+            below = [os.path.dirname(os.path.relpath(p, self.root)) for depth in ("*", "*/*", "*/*/*")
+                     for p in sorted(glob.glob(os.path.join(self.root, depth, "go.mod")))]
+            raise ValueError("found no packages of a Go module here; run BFA in the folder of one module, where its "
+                             "go.mod is" + (f" (here: {', '.join(below[:5])})" if below else ""))
         self.parse_cache = (fp, data)
         return data
 

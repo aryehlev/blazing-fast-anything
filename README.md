@@ -82,26 +82,48 @@ script and the glue are the language's own.
 
 | Language | The kernel enters the program through | Example, workload verified at V4 |
 |---|---|---|
-| Python | a CPython extension written in assembly | `examples/python-kernels`, 2.2x |
-| Ruby | a Ruby extension written in assembly | `examples/ruby-kernels`, 2.4x |
-| JavaScript (Node.js) | a Node-API addon written in assembly | `examples/javascript-kernels`, 3.3x |
+| Python 3.11+ | a CPython extension written in assembly | `examples/python-kernels`, 2.2x |
+| Ruby 3.2+ | a Ruby extension written in assembly | `examples/ruby-kernels`, 2.4x |
+| JavaScript (Node.js 18+) | a Node-API addon written in assembly | `examples/javascript-kernels`, 3.3x |
 | PHP 8.2+ | a PHP extension written in assembly, registered through FFI (or loaded in `php.ini`) | `examples/php-kernels`, 8.1x |
 | Lua 5.4 | a Lua module written in assembly | `examples/lua-kernels`, 15x |
-| R | `.Call` routines written in assembly | `examples/r-kernels`, 4.8x |
-| Go | images mapped at start-up and called by Go assembly (no cgo) | `examples/go-kernels`, 4.9x |
-| Java | JNI written in assembly, loaded by a generated runtime class | `examples/java-kernels`, 2.4x |
-| C# | P/Invoke to a library written in assembly, bound by a generated runtime class | `examples/csharp-kernels`, @CS@ |
+| R 4.1+ | `.Call` routines written in assembly | `examples/r-kernels`, 4.8x |
+| Go 1.19+ | images mapped at start-up and called by Go assembly (no cgo) | `examples/go-kernels`, 4.9x |
+| Java 17+ | JNI written in assembly, loaded by a generated runtime class | `examples/java-kernels`, 2.4x |
+| C# (.NET 8+) | P/Invoke to a library written in assembly, bound by a generated runtime class | `examples/csharp-kernels` |
 | C | a generated header holding the assembly, included by the source (no build-file change) | `examples/c-kernels`, 5.2x |
 | C++ | the same header, with `std::vector` and `std::span` parameters | `examples/cpp-kernels`, 5.0x |
-| Rust | `global_asm!` in the crate itself (no build script) | `examples/rust-kernels`, 1.8x |
+| Rust 1.85+ | `global_asm!` in the crate itself (no build script) | `examples/rust-kernels`, 1.8x |
 
 Figures are the whole program's time, one run each on GitHub's Linux x86-64
-machines (C#: on a similar 4-core VM). CI ports every example there, on
+machines. CI ports every example there, on
 Linux AArch64 and on macOS (Apple Silicon and Intel). AArch64's vectors hold
 two floats, not four, so there the compiled languages gain less: 1.3x (Java)
 to 2.4x (Go) on Linux. For Rust, whose compiler vectorizes that loop as well
 as the kernel does, BFA finds nothing faster and installs nothing. What each
 pack can lower, and what it declines, is listed in its adapter's docstring.
+
+### Where to run BFA
+
+BFA works on copies of the folder you run it in. Run it in the folder that
+holds everything the workload needs:
+
+| Project | Folder, and what to know |
+|---|---|
+| Python | the project's root. The copies are not installed: code below `src/` needs `env = { PYTHONPATH = "src" }` in the workload. For a virtual environment, set `[project] python = ".venv/bin/python"` |
+| Go | one module's folder, the one with `go.mod` |
+| Rust | the workspace's root, or a crate that stands alone. In a workspace, function ids start with the name of the crate's library: `fast.kernels.dot` |
+| Java | the root of all modules. Maven and Gradle builds stay as they are: a ported class finds `bfa_native/` above its class files or jar. Where you deploy only the jar, copy `bfa_native/` next to it, or point `-Dbfa.native.dir` at it |
+| C# | the folder of one project (`.csproj`), whose program is the workload |
+| C, C++ | the folder that holds all sources |
+| Ruby, JavaScript, PHP, Lua, R | the package's root |
+
+The copies leave out what git ignores, `node_modules/`, virtual environments,
+build products and secrets such as `.env`. If the workload needs installed
+packages, let `[checks] build` install them: `build = ["npm", "ci"]`.
+
+A program may use several ported projects, even two versions of one library:
+each function runs the kernel from its own project's `bfa_native/`.
 
 ## Use it in Claude Code
 
@@ -394,16 +416,34 @@ How a language notices the edit decides what else turns a kernel off:
 
 | Language | The kernel is used while | So these run the original too |
 |---|---|---|
-| Python | the function compiles to the verified code | |
-| Ruby, PHP, Lua, R | its definition reads as verified (R: parses to the same function) | |
+| Python | the function compiles to the verified code | a second copy of a module, imported by another name or path |
+| Ruby, PHP, Lua, R | its definition reads as verified (R: parses to the same function) | in Ruby, the older copy when a file is loaded again under a new module |
 | JavaScript | the exported function's source text is the verified one | bundled or minified code; calls inside the module by the function's own name |
 | Go | its text is the verified one; the ported file embeds itself in the binary (`go:embed`) for this | |
 | Rust | its text is the verified one, compared at compile time | |
-| Java | its bytecode is what `javac` makes of the verified text | classes from another compiler or rewritten (ProGuard, offline coverage), GraalVM native images, a JVM started for a debugger |
+| Java | its bytecode is what `javac` makes of the verified text | classes from another compiler or rewritten (ProGuard, offline coverage), GraalVM native images, a second class loader (an application redeployed into a running server), a JVM started for a debugger |
 | C# | its IL is what your SDK's compiler makes of the verified text, in Release or Debug | another compiler version, coverage tools, Native AOT, hot reload |
 | C, C++ | the source file is the one `python3 bfa_native/build.py` last saw (`__TIMESTAMP__`), and the function's text is the verified one | every kernel in an edited file until `build.py` runs again; builds that redefine `__TIMESTAMP__` |
 
 Constants the function reads are compared as values in every language.
+
+### What a program sees of a ported function
+
+A ported function takes the place of the original, under its name and with
+its arguments and results. Code that treats functions as values finds this:
+
+| Language | A ported function |
+|---|---|
+| Python | is a built-in function: name, module, signature, docstring and pickling (`multiprocessing`) as before; no `__code__`, source, annotations or attributes. A function that has attributes is not ported |
+| Ruby | has the same arity, so `method(:f)`, `&` and `curry` work; `parameters` gives no names, `source_location` is nil |
+| JavaScript | has the same name, `length`, text (`toString()`) and attached properties |
+| R | can be sent to worker processes, saved in a workspace, or installed in a package: it uses the kernels of the folder it was hooked in while they are there, and runs the R code where they are not |
+| Lua | is a C function: `string.dump` refuses it |
+| PHP, Go, Java, C#, C, C++, Rust | is the function itself, with a call to the kernel at its start |
+
+Native code is only ever taken from the project's own `bfa_native/`. Java, C#
+and R search for it at run time, and refuse a folder that every user of the
+machine may write to, like one directly in `/tmp`.
 
 ## Verification
 
@@ -494,11 +534,13 @@ assumption audit are described in [docs/CONTRACTS.md](docs/CONTRACTS.md).
 [project]
 name = "shop"
 language = "python"                 # or a command speaking the adapter protocol
+python = "python3"                  # runs Python workloads and BFA's adapters; a path (".venv/bin/python") is relative to this file
 min_share = "1%"                    # functions below this share of the profile are not targets
 
 [[workload]]                        # one or more; each is timed and its output compared
 name = "main"
 run = ["python3", "workload.py"]
+env = { CATALOG = "small" }         # also set while BFA profiles the workload and captures its calls
 timeout = "120s"
 ignore_lines = ["^elapsed"]
 outputs = ["out/report.json"]
@@ -696,6 +738,9 @@ AArch64, macOS on Apple Silicon and macOS on Intel, in three jobs a machine:
 * `examples`: every language's example is ported on that machine and built;
   the job checks that its kernels run and that the workload's output is
   identical, and times it.
+
+The three jobs also use different versions of the languages: `engine` the
+newest, `languages` the oldest supported, `examples` common ones.
 
 On each machine the lab measures its own kernels: on the Intel Mac, which
 has AVX2, the AVX2 lowering wins; on Apple Silicon, the Advanced SIMD one.

@@ -13,6 +13,11 @@ code of its own checkout, so a replay compares two real installations, not
 two functions in one process. Candidate kernels first run in a separate
 guard-page harness process, and only then inside an adapter.
 
+An adapter runs with the variables the project's workloads set (`env` in
+`bfa.toml`), because they can decide what the code is (`PYTHONPATH`) and does.
+To profile a workload or capture its calls, it is started again with exactly
+that workload's.
+
 A project may already be ported. The reference is always its own code, so an
 adapter that profiles, captures or runs the original is started with
 `BFA_DISABLE=1` in its environment, and `discover`, `inspect` and `lower` must
@@ -128,8 +133,8 @@ bugs).
 | `load_corpus` | `id`, `contract`, `cases` | `{cases: n}` |
 | `execute` | `function`, `impl`, `corpus`, `timeout_ms` | `{outcomes}` |
 | `bench` | `function`, `impl`, `corpus`, `inner` | `{ns}` |
-| `port_files` | — | `{files: {name: text}, hook, build}`: the runtime and build script a port patch ships in `bfa_native/` (Python: `__init__.py`, `build.py`), the hook text, and which file is the build script |
-| `port_hook` | `text`, `hook`, `contract`, `file` | `{text, function?, files?}`: the source file with the hook for this kernel placed (adapters with the `port_hook` capability; called once per ported function, and again when the function is ported again, so it must replace its own earlier block). `function` is the function as the hooked file reads, when the hook is inside it; it becomes `function.txt` (default: the contract's source). `files` are more files for the kernel's directory, `{name: text}` (Java and C#: `code.txt`, hashes of the compiled function). Without the `scope` capability, removing every `bfa:native` block and the blank line before each must give back the original file |
+| `port_files` | — | `{files: {name: text}, hook, build}`: the runtime and build script a port patch ships in `bfa_native/` (Python: `__init__.py`, `build.py`), the hook text, and which file is the build script. Without the `port_hook` capability, the engine adds the hook to the end of the source file, or before Python's `if __name__ == "__main__":`, with `{up}` in it replaced by `../` for each folder the file is below the project's root |
+| `port_hook` | `text`, `hook`, `contract`, `file`, `target` {`arch`, `os`, `features`} | `{text, function?, files?}`: the source file with the hook for this kernel placed (adapters with the `port_hook` capability; called once per ported function, and again when the function is ported again, so it must replace its own earlier block). `function` is the function as the hooked file reads, when the hook is inside it; it becomes `function.txt` (default: the contract's source). `files` are more files for the kernel's directory, `{name: text}` (Java and C#: `code.txt`, hashes of the compiled function). Without the `scope` capability, removing every `bfa:native` block and the blank line before each must give back the original file |
 
 For `execute` and `bench`, `impl` is `{"kind": "reference"}` or
 `{"kind": "native", "lib": "/path/ext.so", "ext": "ext_name"}`.
@@ -139,7 +144,10 @@ Capabilities tell the engine which optional groups exist: `profile`,
 `inspect`, `lower`, `glue`, `execute` and `bench` for the lab. They also say
 which guarantees hold: `domain_guards` means the glue enforces the developer
 domain and equal-length groups, and sends anything outside them to the
-original. Without `replay` the engine still times workloads and compares
+original. `static_kernel` means a port is assembled into the project's own
+program (Rust): its `kernel.s` must not export its symbol, which only the glue
+next to it calls, because the program may hold another version of the same
+library. Without `replay` the engine still times workloads and compares
 their output.
 
 ## Glue obligations
@@ -166,8 +174,10 @@ port's runtime or hook makes sure of that before the first call
 ## Port runtime (Python)
 
 A port patch ships `bfa_native/` and adds a hook to each ported module. When
-the module is imported, the hook calls
-`bfa_native.install(__file__, globals())`. The runtime then:
+the module is imported, the hook imports the runtime from the project's own
+`bfa_native/`, found from the module's file and not through `sys.path`, so a
+program can use several ported projects. It then calls
+`install(__file__, globals())`, and the runtime:
 
 1. matches the module's file against `kernels.json`;
 2. checks the kernel's `target` (arch, OS, and the instruction-set

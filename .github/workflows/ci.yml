@@ -27,36 +27,41 @@ jobs:
           - { name: Linux AArch64, os: ubuntu-24.04-arm }
           - { name: macOS Apple Silicon, os: macos-latest }
           - { name: macOS Intel, os: macos-15-intel }
+        include:  # the newest versions, the oldest the packs support, and common ones
+          - { part: engine, python: "3.15", ruby: "4.0", go: "1.27", node: "26", java: "25", php: "8.6", r: release }
+          - { part: languages, python: "3.11", ruby: "3.2", go: "1.22", node: "18", java: "17", php: "8.2", r: "4.1" }
+          - { part: examples, python: "3.13", ruby: "3.3", go: "1.24", node: "22", java: "21", php: "8.3", r: release }
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.13"
+          python-version: ${{ matrix.python }}
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "3.3"
+          ruby-version: ${{ matrix.ruby }}
       - uses: actions/setup-go@v6
         with:
-          go-version: "1.24"
+          go-version: ${{ matrix.go }}
           cache: false
       - uses: actions/setup-node@v5
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node }}
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "21"
-      - uses: actions/setup-dotnet@v5
+          java-version: ${{ matrix.java }}
+      - uses: actions/setup-dotnet@v5  # next to the machine's own, newer SDK; alone where the oldest is tested
+        env: { DOTNET_INSTALL_DIR: "${{ matrix.part == 'languages' && format('{0}/dotnet', runner.temp) || '' }}" }
         with:
           dotnet-version: "8.0.x"
       - uses: shivammathur/setup-php@v2
         with:
-          php-version: "8.3"
+          php-version: ${{ matrix.php }}
           extensions: ffi
           coverage: none
       - uses: r-lib/actions/setup-r@v2
         with:
-          r-version: release
+          r-version: ${{ matrix.r }}
       - name: Lua
         run: |
           # The Lua pack targets Lua 5.4 (Homebrew's `lua` is 5.5 now).
@@ -300,7 +305,7 @@ jobs:
           python3 bfa_native/build.py
           make -s all
           make -s test
-          printf '%s\n' '#include <stdio.h>' '#include "kernels.h"' 'void bfa_stats_bfa_kernels_close_pairs(long long o[3]);' \
+          printf '%s\n' '#include <stdio.h>' '#include "kernels.h"' '#include "bfa_native/_build/kernels_c.h"' \
             'int main(void){double xs[300];long long st[3];for(int i=0;i<300;i++)xs[i]=i*0.001;' \
             'size_t a=close_pairs(xs,300,0.0015),b=close_pairs(xs,300,-1.0);bfa_stats_bfa_kernels_close_pairs(st);' \
             'printf("%zu %zu calls=%lld fallbacks=%lld state=%lld\n",a,b,st[0],st[1],st[2]);return 0;}' > "$RUNNER_TEMP/probe.c"
@@ -333,7 +338,7 @@ jobs:
           make -s all
           make -s test
           printf '%s\n' '#include <cstdio>' '#include <vector>' '#include "kernels.hpp"' \
-            'extern "C" void bfa_stats_bfa_kernels_kern_close_pairs(long long out[3]);' \
+            '#include "bfa_native/_build/kernels_cpp.h"' \
             'int main(){std::vector<double> xs(300);long long st[3];for(int i=0;i<300;i++)xs[i]=i*0.001;' \
             'std::size_t a=kern::close_pairs(xs,0.0015),b=kern::close_pairs(xs,-1.0);bfa_stats_bfa_kernels_kern_close_pairs(st);' \
             'std::printf("%zu %zu calls=%lld fallbacks=%lld state=%lld\n",a,b,st[0],st[1],st[2]);return 0;}' > "$RUNNER_TEMP/probe.cpp"
