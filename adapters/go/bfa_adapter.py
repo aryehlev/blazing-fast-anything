@@ -156,6 +156,21 @@ def import_end(lines):
     return at
 
 
+EXIT = """package p
+
+import (
+	bfaos "os"
+	bfapprof "runtime/pprof"
+)
+
+// Added by BFA for profiling (an overlay; not in the project).
+func bfaExit(code int) {
+	bfapprof.StopCPUProfile()
+	bfaos.Exit(code)
+}
+"""
+
+
 class GoAdapter(bfa_host.HostAdapter):
     NAME = "go"
     DISPLAY = "Go"
@@ -632,6 +647,31 @@ class GoAdapter(bfa_host.HostAdapter):
             parts.pop()
         return urllib.parse.unquote(plain[:dot]), [".".join(parts[-2:]), parts[-1]]
 
+    def _exits(self, packages):
+        """{file: its text}, for the program that is profiled: `os.Exit` ends a program without its deferred calls, so
+        where the packages of the module use it, it ends the profile first."""
+        files = {}
+        for p in packages:
+            changed = {}
+            for rel in p.get("files") or []:
+                try:
+                    t = self._text(rel)
+                except (OSError, ValueError):
+                    continue
+                at = [k for k in range(len(t.toks) - 2) if [t.text(k), t.text(k + 1), t.text(k + 2)] == ["os", ".", "Exit"]
+                      and not t.is_member(k)]
+                if not at or not any(t.text(k) == '"os"' and (t.text(k - 1) == "import" or not t.is_word(k - 1))
+                                     for k in range(1, len(t.toks))):
+                    continue
+                text = t.src
+                for k in reversed(at):
+                    text = text[:t.toks[k].start] + "bfaExit" + text[t.toks[k + 2].end:]
+                changed[os.path.join(self.root, rel)] = text + "\nvar _ = os.Exit\n"        # the import is still used
+            files.update(changed)
+            if changed and p["name"] != "main":
+                files[os.path.join(self.root, p["dir"], "zz_bfa_exit.go")] = EXIT.replace("package p", f"package {p['name']}")
+        return files
+
     def profile(self, run=None, build=None, **_):
         data, idx = self._index()
         flags, what, args = self._program(list(run or []), list(build or []), data.get("packages") or [])
@@ -646,21 +686,24 @@ class GoAdapter(bfa_host.HostAdapter):
         if not mains:
             raise ValueError(f"no func main in {' '.join(what)}")
         main_pkg, mfn = mains[0]
-        path = os.path.join(self.root, mfn["file"])
-        with open(path, encoding="utf-8") as fh:
-            lines = fh.read().split("\n")
+        files = self._exits(data.get("packages") or [])
+        path, added = os.path.join(self.root, mfn["file"]), os.path.join(main_dir, "zz_bfa_profile.go")
+        if path not in files:
+            with open(path, encoding="utf-8") as fh:
+                files[path] = fh.read()
+        lines = files[path].split("\n")
         lines[mfn["line"] - 1] = re.sub(r"^func main\(\)", "func bfaUserMain()", lines[mfn["line"] - 1])
-        wrapper = ("package main\n\nimport (\n\t\"os\"\n\t\"runtime/pprof\"\n)\n\n"
-                   "// Added by BFA for profiling (an overlay; not in the project).\n"
-                   "func main() {\n\tif p := os.Getenv(\"BFA_PPROF\"); p != \"\" {\n"
-                   "\t\tif f, err := os.Create(p); err == nil && pprof.StartCPUProfile(f) == nil {\n"
-                   "\t\t\tdefer f.Close()\n\t\t\tdefer pprof.StopCPUProfile()\n\t\t}\n\t}\n\tbfaUserMain()\n}\n")
-        added = os.path.join(main_dir, "zz_bfa_profile.go")
+        files[path] = "\n".join(lines)
+        files[added] = EXIT.replace("package p", "package main") + (
+            "\nfunc main() {\n\tif p := bfaos.Getenv(\"BFA_PPROF\"); p != \"\" {\n"
+            "\t\tif f, err := bfaos.Create(p); err == nil && bfapprof.StartCPUProfile(f) == nil {\n"
+            "\t\t\tdefer f.Close()\n\t\t\tdefer bfapprof.StopCPUProfile()\n\t\t}\n\t}\n\tbfaUserMain()\n}\n")
         d = self._cache("profile")
         exe = os.path.join(d, "workload")
-        self._overlay_build(os.path.join(d, "src"), {path: "\n".join(lines), added: wrapper}, main_dir, exe, flags,
-                            sources and [*sources, added])
+        self._overlay_build(os.path.join(d, "src"), files, main_dir, exe, flags, sources and [*sources, added])
         prof = os.path.join(d, "cpu.pprof")
+        if os.path.exists(prof):
+            os.unlink(prof)
         env = self._env()
         env["BFA_PPROF"] = prof
         t0 = time.time()
@@ -669,6 +712,9 @@ class GoAdapter(bfa_host.HostAdapter):
         wall = time.time() - t0
         if p.returncode != 0:
             raise RuntimeError(f"the workload exited with {p.returncode}")
+        if not os.path.exists(prof) or not os.path.getsize(prof):
+            raise RuntimeError("the program wrote no profile: it has to end with a return from main, or with an os.Exit in a "
+                               "package of the module")
         # The linker calls the main package `main`, and the others by their import path.
         by_sym = {}
         for fid, (pkg, fn) in [*idx.items(), (self._func_id(main_pkg, mfn), (main_pkg, dict(mfn, name="bfaUserMain")))]:

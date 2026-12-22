@@ -142,8 +142,10 @@ func onePackage(fset *token.FileSet, imp types.Importer, p listPkg, root, goVers
 		errs = append(errs, p.Error.Err)
 	}
 	var files []*ast.File
+	var names []string
 	for _, name := range p.GoFiles {
 		path := filepath.Join(p.Dir, name)
+		names = append(names, rel(root, path))
 		src, err := os.ReadFile(path)
 		if err != nil {
 			errs = append(errs, err.Error())
@@ -184,6 +186,7 @@ func onePackage(fset *token.FileSet, imp types.Importer, p listPkg, root, goVers
 		errs = errs[:8]
 	}
 	out["errors"] = errs
+	out["files"] = names
 	out["funcs"] = funcs
 	return out
 }

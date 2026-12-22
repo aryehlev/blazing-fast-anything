@@ -18,6 +18,9 @@ to the adapter's stderr) cannot corrupt them. Its stdin is /dev/null.
     response  {"id": n, "result": {...}}  or  {"id": n, "error": "message"}
     item      {"id": n, "item": {...}}    zero or more, before the response
 
+A response with "last": true is the runner's last one: the program that it ran
+ended the process.
+
 `execute` and `run_cases` stream one item (an outcome) per case. The adapter
 enforces every timeout: when a case does not finish in time it kills the
 runner, records a timeout for that case, starts a new runner, restores the
@@ -343,6 +346,8 @@ class Runner:
                 if on_item:
                     on_item(msg["item"])
                 continue
+            if msg.get("last"):
+                self.kill()
             if "error" in msg:
                 raise RunnerError(str(msg["error"]))
             return msg.get("result") or {}

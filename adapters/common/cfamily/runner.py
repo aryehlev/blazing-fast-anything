@@ -30,6 +30,7 @@ import tempfile
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))  # adapters/common
 sys.path.insert(0, HERE)
 
 import bfa_c_project  # noqa: E402

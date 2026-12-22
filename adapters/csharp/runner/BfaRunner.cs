@@ -918,8 +918,8 @@ namespace BfaRunner
     // ------------------------------------------------------------------ probes (profile, capture)
     /// Counts and times the calls of methods. The books are those of the C and C++ packs' probe: of methods that take less
     /// than 200 ns on average, one call in about 32 is timed and counts for the others; the others only keep the books
-    /// right. What the probes themselves take is measured first, and again every few milliseconds, because a machine's speed
-    /// can change; the clock that they read leaves it out. Each thread has books of its own. Times are in 1/1024 ticks.
+    /// right. What the probes themselves take is measured first, and the clock that they read leaves it out. Each thread has
+    /// books of its own. Times are in 1/1024 ticks.
     public static class Probe
     {
         const MethodImplOptions Fast = MethodImplOptions.AggressiveOptimization;    // as fast at the first call as later
@@ -943,10 +943,13 @@ namespace BfaRunner
         struct Row
         {
             public long Calls, Self, Total;
+            public long Noted;          // so many calls are in `Callers`
+            public long Since, Low;     // of a timed call that is not within another one of the method, and not over:
+            public int By;              // its start, `Below` and `Weight`
             public int From;
             public bool Open;
             public Part Inner, Outer;
-            public HashSet<int> Callers;
+            public Dictionary<int, long> Callers;
         }
 
         sealed class Books
@@ -954,28 +957,27 @@ namespace BfaRunner
             public int Run;
             public int Top;             // the innermost method, from 1
             public long Child, Lost;    // the time spent below the innermost call, and what the probes took
-            public long Due;            // when to measure the probes again, by the clock itself
             public ulong Rand = 88172645463325252;
             public Row[] Rows;
         }
 
         [ThreadStatic] static Books mine;
+        static Books main;              // those of the thread that the program starts in
         static readonly List<Books> all = new List<Books>();
+        static Books[] ended;           // those of the program that is over
         static int run, methods;
         static readonly long[] cost = new long[4];  // of a method's call of itself, of one not timed, of one timed; what that one sees
-        static long[] last = new long[4];           // the same, as measured last
+        static long least;                          // what a call of an empty method takes
         static readonly long brief = Stopwatch.Frequency * 1024 / 5000000;      // 200 ns
-        static readonly long often = Stopwatch.Frequency / 200 * 1024;          // 5 ms
         public static Func<int, object[], bool> OnCapture;
 
         public static void Reset(int n)
         {
             methods = n;
             Array.Clear(cost, 0, cost.Length);
-            Array.Fill(last, long.MaxValue);
-            Measure(Start(), 32);
+            Measure(Start());
             lock (all) all.Clear();
-            Start();
+            main = Start();
         }
 
         static Books Start()
@@ -986,7 +988,6 @@ namespace BfaRunner
                 mine = new Books { Run = run, Rows = new Row[methods + 1] };    // room for one more, to measure the probes with
                 all.Add(mine);
             }
-            mine.Due = Stopwatch.GetTimestamp() * 1024 + often;
             return mine;
         }
 
@@ -1035,13 +1036,25 @@ namespace BfaRunner
             else if (--p.Left == 0) c.Weight = Next(b, ref p);
             else return;
             c.Start = Now(b);
+            if (!c.Outer) return;
+            r.Since = c.Start;
+            r.Low = c.Below;
+            r.By = c.Weight;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         static void From(ref Row r, int up)
         {
+            Note(ref r, r.Calls - 1);
             r.From = up;
-            if (up > 0) (r.Callers ??= new HashSet<int>()).Add(up - 1);
+        }
+
+        static void Note(ref Row r, long calls)
+        {
+            if (calls == r.Noted) return;
+            r.Callers ??= new Dictionary<int, long>();
+            r.Callers[r.From - 1] = r.Callers.GetValueOrDefault(r.From - 1) + calls - r.Noted;
+            r.Noted = calls;
         }
 
         [MethodImpl(Fast)]
@@ -1071,7 +1084,11 @@ namespace BfaRunner
             long took = end - c.Start - cost[3];
             r.Self += c.Weight * (took - (b.Child - c.Below));
             b.Child = c.Below + c.Weight * took;
-            if (c.Outer) r.Total += c.Weight * took;
+            if (c.Outer)
+            {
+                r.Total += c.Weight * took;
+                r.Since = 0;
+            }
             p.Sum += took;
             if (++p.Timed % 256 == 0)
             {
@@ -1079,9 +1096,7 @@ namespace BfaRunner
                 else if (p.Left == 0) Next(b, ref p);
                 p.Sum = 0;
             }
-            end += b.Lost;
             b.Lost += cost[2];
-            if (end > b.Due) Measure(b, 3);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining | Fast)]
@@ -1095,22 +1110,18 @@ namespace BfaRunner
             finally { Leave(ref c); }
         }
 
-        /// The least of some rounds of calls of an empty method, without and with the probes; and the smaller of the last
-        /// two results, because a method that seems slower than it is does less harm than one that is missing. In a real
-        /// program the processor does a little of it at the same time, so an eighth is left of calls that are not timed.
+        /// The least of some rounds of calls of an empty method, without and with the probes. In a real program the processor
+        /// does a little of it at the same time, so an eighth is left of calls that are not timed.
         [MethodImpl(MethodImplOptions.NoInlining | Fast)]
-        static void Measure(Books b, int rounds)
+        static void Measure(Books b)
         {
             const int calls = 240;
             ref Row r = ref b.Rows[methods];
             var found = new long[4];
-            long bare = 0, since = Stopwatch.GetTimestamp(), child = b.Child, lost = b.Lost;
-            int top = b.Top;
-            b.Due = long.MaxValue;
             for (int kind = -1; kind < 3; kind++)
             {
                 long best = long.MaxValue;
-                for (int round = 0; round < rounds; round++)
+                for (int round = 0; round < 32; round++)
                 {
                     r.Self = 0;
                     r.Outer = new Part { Left = (byte)(kind == 1 ? 255 : 0) };
@@ -1124,17 +1135,12 @@ namespace BfaRunner
                     t = (Stopwatch.GetTimestamp() - t) * 1024 / calls;
                     if (t >= best) continue;
                     best = t;
-                    if (kind == 2) found[3] = r.Self / calls + cost[3];     // `Time` took off what it was before
+                    if (kind == 2) found[3] = r.Self / calls;
                 }
-                if (kind < 0) bare = best;
-                else found[kind] = best > bare ? (best - bare) * (kind == 2 ? 8 : 7) / 8 : 0;
+                if (kind < 0) least = best;
+                else found[kind] = best > least ? (best - least) * (kind == 2 ? 8 : 7) / 8 : 0;
             }
-            for (int i = 0; i < found.Length; i++) cost[i] = Math.Min(found[i], last[i]);
-            last = found;
-            b.Top = top;
-            b.Child = child;
-            b.Lost = lost + (Stopwatch.GetTimestamp() - since) * 1024;
-            b.Due = Stopwatch.GetTimestamp() * 1024 + often;
+            found.CopyTo(cost, 0);
         }
 
         public static void Capture(int id, object[] args)
@@ -1142,24 +1148,55 @@ namespace BfaRunner
             OnCapture?.Invoke(id, args);
         }
 
-        /// What the probes took in this thread, in ticks.
-        public static long Lost => mine.Lost / 1024;
+        /// The program is over, maybe within some calls: `Environment.Exit` was called there, or a thread still runs. It goes
+        /// on with other books. The latest call first, as the others called it.
+        public static void End()
+        {
+            lock (all)
+            {
+                run++;
+                ended = all.ToArray();
+            }
+            foreach (var b in ended)
+            {
+                long now = Now(b), child = b.Child;
+                while (true)
+                {
+                    int last = -1;
+                    for (int k = 0; k < methods; k++)
+                        if (b.Rows[k].Since != 0 && (last < 0 || b.Rows[k].Since > b.Rows[last].Since)) last = k;
+                    if (last < 0) break;
+                    ref Row r = ref b.Rows[last];
+                    long took = now - r.Since;
+                    r.Self += r.By * (took - (child - r.Low));
+                    r.Total += r.By * took;
+                    child = r.Low + r.By * took;
+                    r.Since = 0;
+                }
+            }
+        }
 
-        public static (long Calls, long Self, long Total, int[] Callers) Read(int id)
+        /// In ticks: what the probes took in the program's first thread, what one takes in a call that is not timed, and what a
+        /// call takes of a method that does nothing.
+        public static (double Lost, double Timer, double Call) Costs => (main.Lost / 1024.0, cost[1] / 1024.0, least / 1024.0);
+
+        /// Of one method: its calls, the ticks that they took, without and with the methods that it calls, and how often each
+        /// method called it (-1: other code).
+        public static (long Calls, double Self, double Total, Dictionary<int, long> Callers) Read(int id)
         {
             long calls = 0, self = 0, total = 0;
-            var callers = new HashSet<int>();
-            lock (all)
-                foreach (var b in all)
-                {
-                    var r = b.Rows[id];
-                    calls += r.Calls;
-                    self += r.Self;
-                    total += r.Total;
-                    if (r.Callers != null) callers.UnionWith(r.Callers);
-                }
-            self = Math.Max(0, self / 1024);
-            return (calls, self, Math.Max(self, total / 1024), callers.ToArray());
+            var callers = new Dictionary<int, long>();
+            foreach (var b in ended)
+            {
+                ref Row r = ref b.Rows[id];
+                if (r.Calls == 0) continue;
+                Note(ref r, r.Calls);
+                calls += r.Calls;
+                self += r.Self;
+                total += r.Total;
+                foreach (var (caller, n) in r.Callers) callers[caller] = callers.GetValueOrDefault(caller) + n;
+            }
+            return (calls, self / 1024.0, total / 1024.0, callers);
         }
     }
 
@@ -1168,9 +1205,15 @@ namespace BfaRunner
     {
         public readonly List<(string Id, string File, int Line, string Name, bool Portable)> Methods = new List<(string, string, int, string, bool)>();
         readonly Dictionary<string, int> want;  // capture: function id -> index
+        readonly HashSet<int> without;          // profile: the methods that get none
         readonly string entryFile;
 
-        public Instrument(Dictionary<string, int> want, string entryFile) { this.want = want; this.entryFile = entryFile; }
+        public Instrument(Dictionary<string, int> want, string entryFile, HashSet<int> without = null)
+        {
+            this.want = want;
+            this.entryFile = entryFile;
+            this.without = without ?? new HashSet<int>();
+        }
 
         static bool Iterator(MethodDeclarationSyntax m) =>
             (m.Body ?? (SyntaxNode)m.ExpressionBody)?.DescendantNodes().Any(n => n is YieldStatementSyntax) ?? false;
@@ -1204,6 +1247,7 @@ namespace BfaRunner
             bool portable = m.Modifiers.Any(t => t.IsKind(SyntaxKind.StaticKeyword)) && m.SyntaxTree.FilePath != entryFile
                 && m.Identifier.Text != "Main";
             Methods.Add((id, m.SyntaxTree.FilePath, Ids.Line(m), m.Identifier.Text, portable));
+            if (without.Contains(k)) return visited;
             var call = SyntaxFactory.ParseStatement("global::BfaRunner.Probe.Call __bfa_call;");
             var enter = SyntaxFactory.ParseStatement($"global::BfaRunner.Probe.Enter({k}, out __bfa_call);");
             var tryStmt = SyntaxFactory.TryStatement(body, default,
@@ -1216,6 +1260,7 @@ namespace BfaRunner
     public static class Program
     {
         static Stream output;
+        static Action exiting;          // while a workload runs: what to do when it calls Environment.Exit
         static readonly Dictionary<string, (List<JsonArray> Cases, int[] Mut)> corpora = new Dictionary<string, (List<JsonArray>, int[])>();
         static readonly Dictionary<string, JsonArray> cases = new Dictionary<string, JsonArray>();
         static string root;
@@ -1237,6 +1282,7 @@ namespace BfaRunner
             // User code writes to the adapter's stderr, never to the protocol.
             var err = new StreamWriter(Console.OpenStandardError()) { AutoFlush = true };
             Console.SetOut(err);
+            AppDomain.CurrentDomain.ProcessExit += (sender, e) => exiting?.Invoke();
             string line;
             while ((line = input.ReadLine()) != null)
             {
@@ -1248,16 +1294,24 @@ namespace BfaRunner
                 var p = req["params"] as JsonObject ?? new JsonObject();
                 try
                 {
+                    serving = id;
                     var result = Dispatch(method, p, item => Write(new JsonObject { ["id"] = id, ["item"] = item }));
                     Write(new JsonObject { ["id"] = id, ["result"] = result ?? new JsonObject() });
                 }
                 catch (Exception e)
                 {
-                    var inner = e is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : e;
-                    Write(new JsonObject { ["id"] = id, ["error"] = inner.GetType().Name + ": " + inner.Message });
+                    Write(new JsonObject { ["id"] = id, ["error"] = Said(e) });
                 }
             }
             return 0;
+        }
+
+        static long serving;            // the id of the request
+
+        static string Said(Exception e)
+        {
+            var inner = e is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : e;
+            return inner.GetType().Name + ": " + inner.Message;
         }
 
         /// A JSON number as a long (any integral representation), else `def`.
@@ -1620,25 +1674,42 @@ namespace BfaRunner
                                   $"or the {asmName} executable, not `{string.Join(" ", argv)}`");
         }
 
-        static double RunWorkload(Assembly asm, string[] args)
+        /// Runs the program, and `result` with the seconds that it took. A program that ends with Environment.Exit ends this
+        /// process: then the answer to the request is given on the way out.
+        static JsonNode RunWorkload(Assembly asm, string[] args, Func<double, JsonObject> result)
         {
             var entry = asm.EntryPoint ?? throw new RunnerError("the project has no entry point (Main) to run as the workload");
             var saved = Console.Out;
             var savedErr = Console.Error;
             var sw = Stopwatch.StartNew();
+            exiting = () =>
+            {
+                double took = sw.Elapsed.TotalSeconds;
+                var answer = new JsonObject { ["id"] = serving, ["last"] = true };
+                try
+                {
+                    if (Environment.ExitCode != 0) throw new RunnerError($"the workload exited with {Environment.ExitCode}");
+                    answer["result"] = result(took);
+                }
+                catch (Exception e) { answer["error"] = Said(e); }
+                Write(answer);
+            };
             try
             {
                 Console.SetOut(TextWriter.Null);
                 object r = entry.GetParameters().Length == 0 ? entry.Invoke(null, null) : entry.Invoke(null, new object[] { args });
                 if (r is System.Threading.Tasks.Task task) task.GetAwaiter().GetResult();
                 if (r is int code && code != 0) throw new RunnerError($"the workload returned {code}");
+                double took = sw.Elapsed.TotalSeconds;
+                exiting = null;
+                return result(took);
             }
             finally
             {
+                exiting = null;
                 Console.SetOut(saved);
                 Console.SetError(savedErr);
             }
-            return sw.Elapsed.TotalSeconds;
         }
 
         static string EntryFile()
@@ -1657,42 +1728,36 @@ namespace BfaRunner
         {
             NeedProject();
             var args = WorkloadArgs((JsonArray)p["run"]);
-            var entry = EntryFile();
-            var ins = new Instrument(null, entry);
+            // The methods that get no probe, by their place among all.
+            var ins = new Instrument(null, EntryFile(), ((JsonArray)p["without"]).Select(k => (int)k).ToHashSet());
             var build = Compiler.Get("profile", () => Compiler.Trees().Select(t => ProjectFile(t.FilePath)
                 ? t.WithRootAndOptions(ins.Visit(t.GetRoot()), t.Options) : t).ToList(), withProbe: true);
-            if (ins.Methods.Count == 0)
-            {
-                // a cached build: walk the trees again for the method table only
-                foreach (var t in Compiler.Trees().Where(t => ProjectFile(t.FilePath))) ins.Visit(t.GetRoot());
-            }
             Probe.Reset(ins.Methods.Count);
-            double tick = 1.0 / Stopwatch.Frequency;
-            double wall = RunWorkload(build.Assembly, args) - Probe.Lost * tick;
-            var rows = new List<(int K, long Calls, long Self, long Total, int[] Callers)>();
-            long totalSelf = 0;
-            for (int k = 0; k < ins.Methods.Count; k++)
+            return RunWorkload(build.Assembly, args, wall =>
             {
-                var r = Probe.Read(k);
-                if (r.Calls == 0) continue;
-                rows.Add((k, r.Calls, r.Self, r.Total, r.Callers));
-                totalSelf += r.Self;
-            }
-            double total = Math.Max(1, totalSelf);
-            var funcs = new JsonArray();
-            foreach (var r in rows.OrderByDescending(r => r.Self))
-            {
-                var m = ins.Methods[r.K];
-                funcs.Add(new JsonObject
+                Probe.End();
+                double tick = 1.0 / Stopwatch.Frequency;
+                var costs = Probe.Costs;
+                var funcs = new JsonArray();
+                for (int k = 0; k < ins.Methods.Count; k++)
                 {
-                    ["function"] = m.Id, ["file"] = Path.GetRelativePath(root, m.File).Replace('\\', '/'), ["name"] = m.Name,
-                    ["line"] = m.Line, ["calls"] = r.Calls, ["self"] = r.Self * tick, ["total"] = r.Total * tick,
-                    ["self_frac"] = r.Self / total, ["cum_frac"] = Math.Min(1.0, r.Total / total), ["portable"] = m.Portable,
-                    ["callers"] = new JsonArray(r.Callers.Select(c => ins.Methods[c].Id).Distinct().OrderBy(x => x).Take(8)
-                        .Select(x => (JsonNode)JsonValue.Create(x)).ToArray()),
-                });
-            }
-            return new JsonObject { ["wall_s"] = wall, ["profiled_s"] = totalSelf * tick, ["functions"] = funcs };
+                    var r = Probe.Read(k);
+                    if (r.Calls == 0) continue;
+                    var m = ins.Methods[k];
+                    funcs.Add(new JsonObject
+                    {
+                        ["k"] = k, ["function"] = m.Id, ["file"] = Path.GetRelativePath(root, m.File).Replace('\\', '/'), ["name"] = m.Name,
+                        ["line"] = m.Line, ["portable"] = m.Portable, ["calls"] = r.Calls, ["self"] = r.Self * tick,
+                        ["total"] = r.Total * tick,
+                        ["callers"] = new JsonArray(r.Callers.Select(c => (JsonNode)new JsonArray(c.Key, c.Value)).ToArray()),
+                    });
+                }
+                return new JsonObject
+                {
+                    ["wall_s"] = wall - costs.Lost * tick, ["timer_s"] = costs.Timer * tick, ["call_s"] = costs.Call * tick,
+                    ["functions"] = funcs,
+                };
+            });
         }
 
         static JsonNode Capture(JsonObject p)
@@ -1737,21 +1802,27 @@ namespace BfaRunner
             var ins = new Instrument(want, null);
             var build = Compiler.Get("capture:" + string.Join(",", functions), () => Compiler.Trees().Select(t => ProjectFile(t.FilePath)
                 ? t.WithRootAndOptions(ins.Visit(t.GetRoot()), t.Options) : t).ToList(), withProbe: true);
-            try { RunWorkload(build.Assembly, args); }
-            finally { Probe.OnCapture = null; }
-            var so = new JsonObject();
-            var calls = new JsonObject();
-            var sk = new JsonObject();
-            var di = new JsonObject();
-            for (int i = 0; i < functions.Count; i++)
+            try
             {
-                so[functions[i]] = new JsonArray(samples[i]
-                    .Select(x => (JsonNode)new JsonArray(x.Select(v => Codec.Enc(v)).ToArray())).ToArray());
-                calls[functions[i]] = seen[i];
-                sk[functions[i]] = skipped[i];
-                di[functions[i]] = distinct[i].Count;
+                return RunWorkload(build.Assembly, args, _ =>
+                {
+                    var so = new JsonObject();
+                    var calls = new JsonObject();
+                    var sk = new JsonObject();
+                    var di = new JsonObject();
+                    lock (gate)
+                        for (int i = 0; i < functions.Count; i++)
+                        {
+                            so[functions[i]] = new JsonArray(samples[i]
+                                .Select(x => (JsonNode)new JsonArray(x.Select(v => Codec.Enc(v)).ToArray())).ToArray());
+                            calls[functions[i]] = seen[i];
+                            sk[functions[i]] = skipped[i];
+                            di[functions[i]] = distinct[i].Count;
+                        }
+                    return new JsonObject { ["samples"] = so, ["calls"] = calls, ["skipped"] = sk, ["distinct"] = di };
+                });
             }
-            return new JsonObject { ["samples"] = so, ["calls"] = calls, ["skipped"] = sk, ["distinct"] = di };
+            finally { Probe.OnCapture = null; }
         }
     }
 }

@@ -46,6 +46,7 @@ sys.path.insert(0, HERE)
 import bfa_host  # noqa: E402
 import bfa_lower  # noqa: E402
 import bfa_mutate  # noqa: E402
+import bfa_profile  # noqa: E402
 import bfa_csharp_front as front  # noqa: E402
 import bfa_csharp_glue  # noqa: E402
 
@@ -646,6 +647,20 @@ class CSharpAdapter(bfa_host.HostAdapter):
             if self._compiles(function, m["source"]):
                 out.append(m)
         return {"mutants": out}
+
+    def profile(self, run=None, **_):
+        methods = {}
+
+        def measure(without):
+            r = self.runner.call("profile", {"run": run or [], "without": sorted(without)}, timeout=3600)
+            seen = {}
+            for f in r["functions"]:
+                k = f.pop("k")
+                times = {x: f.pop(x) for x in ("calls", "self", "total")}
+                seen[k] = {**times, "callers": {None if c < 0 else c: n for c, n in f.pop("callers")}}
+                methods[k] = f
+            return {**r, "profiled_s": sum(max(f["self"], 0) for f in seen.values()), "functions": seen}
+        return bfa_profile.profile(measure, methods.get)
 
     def run_cases(self, function, id, impl=None, timeout_ms=2000, start=0, count=None, stop_on_timeout=False, **_):
         impl = dict(impl or {"kind": "current"})

@@ -274,7 +274,10 @@ replace. So:
   it into its caller or its time is all in a built-in method: JavaScript is
   profiled twice, as it is and without inlining;
 * what a profiler takes itself is left out, so that a function does not look
-  slower only because it is called often;
+  slower only because it is called often. A timer in a small function also
+  keeps a compiler from inlining it: C, C++, C# and Rust programs run a second
+  time without those timers;
+* a program that ends itself in the middle of a function is measured too;
 * a scan that finds nothing to do says where the time goes, and offers a
   workspace to edit the hottest function by hand;
 * what an edit can gain is estimated for the whole command, with the time it

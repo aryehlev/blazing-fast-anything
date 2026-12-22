@@ -150,7 +150,7 @@ for a workload that ran in a second.
 
 `profile` answers one question: in which of the project's functions does the
 program spend its time? It decides what BFA works on, so a function that it
-leaves out is never made faster. Five rules came out of comparing BFA with
+leaves out is never made faster. These rules came out of comparing BFA with
 other tools on their own example programs, most of which are one script with
 everything in it:
 
@@ -173,6 +173,9 @@ everything in it:
   each of its processes wrote; `bfa_host.merge_captured` makes one result of
   their calls. Load no library there that the program may want in another
   version.
+* **A program can end anywhere**: with `exit`, `os.Exit` or
+  `Environment.Exit` in the middle of a function. Write the profile and the
+  captured calls then too, and count the calls that are not over.
 * **Prefer sampling.** A profiler that stops at every call makes small
   functions look expensive. If yours does, leave out what it takes itself.
 
@@ -186,8 +189,8 @@ everything in it:
 | php | a timer in each function, added while PHP loads the file | every call |
 | go | `runtime/pprof`, added to package `main` with `go build -overlay` | samples |
 | java | JDK Flight Recorder, through `JAVA_TOOL_OPTIONS` | samples |
-| csharp | a timer in each method, in the program compiled in memory | every call, small methods some |
-| c, cpp | a timer in each function, in a copy that the project's own build builds | every call, small functions some |
+| csharp | a timer in each method, in the program compiled in memory; where small methods are called often, a second run without theirs | every call, small methods some |
+| c, cpp | a timer in each function, in a copy that the project's own build builds; a second run as for C# | every call, small functions some |
 | rust | the same, in every crate of the package or workspace | every call, small functions some |
 
 Noting down a call takes longer than many a function does. In a program that
@@ -195,12 +198,19 @@ calls some tiny function often, a loop with half of the time can seem to have
 a twentieth of it. So the packs that stop at every call measure what that
 takes, on empty calls, and leave it out of the times and of the program's run
 time. Lua's does the same with the count of instructions that its samples
-need. In C#, C, C++ and Rust, of a function that takes less than 200 ns only
-one call in about 32 is timed. A machine's speed can change between that
-measurement and the program, so measure again at the end or in between, and
-rather take off too little: a function that seems slower than it is does less
-harm than one that is missing. `test_profiles.py` has programs that know how
-long their parts take.
+need. A machine's speed can change between that measurement and the program,
+so rather take off too little: a function that seems slower than it is does
+less harm than one that is missing. `test_profiles.py` has programs that know
+how long their parts take.
+
+In C#, C, C++ and Rust that is not enough. Their compilers put small
+functions into the callers, and a timer in a function keeps them from it: the
+program can take several times as long, and most of that is not the timer's
+own work. These packs time only one call in about 32 of a function that takes
+less than 200 ns. When the timers of such functions still take more than a
+tenth of the time, the program runs again without them. That run says how
+long each function takes together with the small ones that it calls, and the
+first run how they share that time (`common/bfa_profile.py`).
 
 A sampling profiler sees what the compiler left of a program. V8 counts the
 samples of a function that it inlined for the caller, and those of a built-in

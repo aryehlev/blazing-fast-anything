@@ -5,7 +5,8 @@
 
 Each program spins on the clock: for 480 ms in `slow`, a function of its entry file that does its work in a function
 literal where the language has them; for 240 ms in `medium`, a function of a library; and for 120 ms in `add`, a
-method. Some work only when they are started as the workload says: with an argument, as the main program. The profile must
+method that then ends the program. Some work only when they are started as the workload says: with an argument, as the
+main program. The profile must
 name the three with the file and the line they are written in, and with about these shares of the program, in one of three
 tries: a profile counts the time a program has the processor, and on a busy machine others take some of it. Then the pack
 is asked for the arguments of all three and of a function that does not exist: what it cannot capture has no samples, and
@@ -16,7 +17,9 @@ Four more programs in JavaScript spend their time in functions that V8 inlines i
 A profiler that stops at every call takes longer than a small function does, and one that counts instructions does not see
 that one of them can be a call of a C function. Programs in the languages that have such a profiler spend a part of their
 time in `busy`, which calls a tiny function very often (in Lua, a slow C function), and the rest in `hot`, a loop. With
-the argument `times` they say how long both took without a profiler, and the profile must agree.
+the argument `times` they say how long both took without a profiler, and the profile must agree. Where a compiler puts
+small functions into their callers, a second program has several of them: two that call each other, one that calls
+another, and one that seldom takes long.
 
 A language whose tools are missing is skipped; with BFA_REQUIRE_TOOLS set, as in CI, it fails.
 """
@@ -33,12 +36,17 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from test_packs import Adapter, Declined, Failure, cc, read, run, write  # noqa: E402
+from test_packs import PACKS, Adapter, Declined, Failure, cc, read, run, write  # noqa: E402
+
+sys.path.insert(0, os.path.join(PACKS, "common"))
+
+import bfa_profile  # noqa: E402
 
 SHOW = "--show" in sys.argv
 TIMES = {"slow": 480, "medium": 240, "add": 120}
 
 PYTHON = {"main.py": '''
+import sys
 import time
 from lib import medium
 
@@ -48,7 +56,7 @@ class Box:
         while time.perf_counter() < end:
             for _ in range(3000):
                 pass
-        return ms
+        sys.exit()
 
 def each(n, f):
     for i in range(n):
@@ -83,6 +91,7 @@ require_relative "lib"
 class Box
   def add(ms) # @add
     spin(ms)
+    exit
   end
   eval "def spin(ms) = (t = Time.now + ms / 1000.0; nil while Time.now < t)"
 end
@@ -126,6 +135,7 @@ Box.__index = Box
 function Box:add(ms) -- @add
   local stop = os.clock() + ms / 1000
   while os.clock() < stop do end
+  os.exit(true)
 end
 
 local function each(n, f)
@@ -152,7 +162,6 @@ if not pcall(debug.getlocal, 4, 1) then
   two()
   coroutine.resume(coroutine.create(lib.medium), 60, 2.5)
   setmetatable({}, Box):add(120)
-  os.exit(true)
 end
 ''', "lib.lua": '''
 local M = {}
@@ -195,7 +204,7 @@ slow <- function(ms) { # @slow
 add <- function(box, ms) { # @add
   stop <- proc.time()[["elapsed"]] + ms / 1000
   while (proc.time()[["elapsed"]] < stop) box$n <- 1
-  box
+  quit(save = "no")
 }
 
 if (sys.nframe() == 0) {
@@ -203,8 +212,7 @@ if (sys.nframe() == 0) {
   stopifnot(some(1) == 1, some(1, 2) == 5)
   invisible(lapply(ms, slow))
   invisible(vapply(rep(ms / 2, 4), medium, 0, x = 2.5))
-  add(list(n = 0), ms)$n
-  quit(save = "no")
+  add(list(n = 0), ms)
 }
 ''', "lib.R": R_LIB}
 
@@ -258,7 +266,7 @@ function half(x, y) {
 '''
 JAVASCRIPT = {"main.js": 'const { medium, half } = require("./lib");\n' + JS_MAIN + "half(1, 2.5);\n",
               "lib.js": JS_LIB + JS_HALF + "module.exports = { medium, half };\n"}
-MODULES = {"main.mjs": 'import { medium } from "./lib.mjs";\n' + JS_MAIN, "lib.mjs": JS_LIB + "export { medium };\n"}
+MODULES = {"main.mjs": 'import { medium } from "./lib.mjs";\n' + JS_MAIN.replace("return ms;", "process.exit();"), "lib.mjs": JS_LIB + "export { medium };\n"}
 TS_MAIN = 'import { medium } from "./lib.ts";\n' + JS_MAIN.replace("(ms)", "(ms: number)").replace(
     "(n, f)", "(n: number, f: (i: number) => void)")
 TS_LIB = JS_LIB.replace("(ms, x)", "(ms: number, x: number): number") + "export { medium };\n"
@@ -421,7 +429,7 @@ final class Box
     {
         $stop = hrtime(true) + $ms * 1000000;
         while (hrtime(true) < $stop);
-        return $ms;
+        exit(0);
     }
 }
 
@@ -449,6 +457,7 @@ function medium(int $ms, float $x): float // @medium
 GO = {"go.mod": "module example.com/times\n\ngo 1.21\n", "main.go": '''package main
 
 import (
+	"os"
 	"time"
 
 	"example.com/times/lib"
@@ -460,6 +469,7 @@ func (b *box) add(ms int) { // @add
 	for stop := time.Now().Add(time.Duration(ms) * time.Millisecond); time.Now().Before(stop); {
 		b.n++
 	}
+	lib.Exit(0)
 }
 
 func each(n int, f func(int)) {
@@ -481,8 +491,9 @@ func main() {
 		lib.Medium(60, 2.5)
 	}
 	(&box{}).add(120)
+	os.Exit(1)
 }
-''', "lib/lib.go": '''package lib
+''', "lib/exit.go": "package lib\n\nimport \"os\"\n\nvar Exit = os.Exit\n", "lib/lib.go": '''package lib
 
 import "time"
 
@@ -505,6 +516,7 @@ public class Main {
             for (long stop = System.nanoTime() + ms * 1000000L; System.nanoTime() < stop; ) {
                 WORK
             }
+            System.exit(n + total + Lib.total == 42 ? 1 : 0);
         }
     }
 
@@ -523,9 +535,7 @@ public class Main {
     public static void main(String[] args) {
         slow(120);
         for (int i = 0; i < 4; i++) Lib.medium(60, 2.5);
-        Box box = new Box();
-        box.add(120);
-        if (box.n + total + Lib.total == 42) System.out.println();
+        new Box().add(120);
     }
 }
 '''.replace("WORK", JAVA_WORK), "src/Lib.java": '''
@@ -555,6 +565,7 @@ class Box
     public void Add(int ms) // @add
     {
         for (var t = Stopwatch.StartNew(); t.ElapsedMilliseconds < ms;) n++;
+        Environment.Exit(0);
     }
 }
 
@@ -598,7 +609,7 @@ static double now(void) {
     return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 '''
-C = {"main.c": '#define _POSIX_C_SOURCE 200809L\n#include <time.h>\n#include "lib.h"\n' + C_CLOCK + '''
+C = {"main.c": '#define _POSIX_C_SOURCE 200809L\n#include <stdlib.h>\n#include <time.h>\n#include "lib.h"\n' + C_CLOCK + '''
 static void slow(int ms) { // @slow
     for (int i = 0; i < 4; i++)
         for (double stop = now() + ms; now() < stop;) { }
@@ -606,14 +617,15 @@ static void slow(int ms) { // @slow
 
 static void add(long *box, int ms) { // @add
     for (double stop = now() + ms; now() < stop;) ++*box;
+    exit(*box < 0);
 }
 
 int main(void) {
     long box = 0;
     slow(120);
     for (int i = 0; i < 4; i++) medium(60, 2.5);
+    if (half(1, 2.5) < 1) return 1;
     add(&box, 120);
-    return box < 0 || half(1, 2.5) < 1;
 }
 ''', "lib.h": "double medium(int ms, double x);\ndouble half(double x, double y);\n",
      "lib.c": '#define _POSIX_C_SOURCE 200809L\n#include <time.h>\n#include "lib.h"\n' + C_CLOCK + '''
@@ -628,6 +640,7 @@ double half(double x, double y) {
 '''}
 
 CPP = {"main.cpp": '''#include <chrono>
+#include <cstdlib>
 #include "lib.hpp"
 
 using Clock = std::chrono::steady_clock;
@@ -636,6 +649,7 @@ struct Box {
     long n = 0;
     void add(int ms) { // @add
         for (auto stop = Clock::now() + std::chrono::milliseconds(ms); Clock::now() < stop;) n++;
+        std::exit(n < 0);
     }
 };
 
@@ -653,8 +667,8 @@ int main() {
     Box box;
     slow(120);
     for (int i = 0; i < 4; i++) medium(60, 2.5);
+    if (half(1, 2.5) < 1) return 1;
     box.add(120);
-    return box.n < 0 || half(1, 2.5) < 1;
 }
 ''', "lib.hpp": "double medium(int ms, double x);\ndouble half(double x, double y);\n", "lib.cpp": '''#include <chrono>
 #include "lib.hpp"
@@ -688,7 +702,7 @@ impl<T: Copy + Into<i64>> Counter<T> {
     fn add(&self, ms: i64) -> i64 { // @add
         let t = Instant::now();
         while t.elapsed() < Duration::from_millis(ms as u64) {}
-        self.n.into()
+        std::process::exit((self.n.into() != 1) as i32)
     }
 }
 
@@ -704,8 +718,8 @@ fn main() {
     for _ in 0..4 {
         times::lib2::medium(60, 2.5);
     }
-    let sum = Counter { n: 1i32 }.add(120);
-    std::process::exit((sum != 1) as i32);
+    Counter { n: 1i32 }.add(120);
+    std::process::exit(1);
 }
 ''', "src/lib.rs": '''pub mod lib2;
 ''', "src/lib2.rs": '''use std::time::{Duration, Instant};
@@ -989,6 +1003,199 @@ def cases():
     return out
 
 
+SMALL_C = """#include <stdio.h>
+#include <time.h>
+
+typedef unsigned long num;
+
+static num step(num x) { x = x * 31 + 7; return x ^ x >> 3; }
+static num mix(num x) { x = step(x) + 1; return x ^ x >> 5; }
+static int odd(int n);
+static int even(int n) { if (n == 0) return 1; return odd(n - 1); }
+static int odd(int n) { if (n == 0) return 0; return even(n - 1); }
+static num slow(num x) { for (int i = 0; i < 20000; i++) x = x * 6364136223846793005u + 1442695040888963407u; return x; }
+static num rare(num x) { if ((x & 0x3fff) == 5) return slow(x); return x + 1; }
+
+static num first(int n) { num s = 1; for (int i = 0; i < n; i++) s = step(s) ^ i; return s; }
+static num second(int n) { num s = 1; for (int i = 0; i < n; i++) s = mix(mix(s)) + i; return s; }
+static num third(int n) { num s = 1; for (int i = 0; i < n; i++) if (even(i % 12)) s += i; return s; }
+static num fourth(int n) { num s = 1; for (int i = 0; i < n; i++) s += rare(i); return s; }
+static num alone(int n) { num s = 1; for (int i = 0; i < n; i++) s = (s * 6364136223846793005u + 1442695040888963407u) ^ s >> 29; return s; }
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+int main(int argc, char **argv) {
+    double t[6];
+    num a, b, c, d, e;
+    t[0] = now();
+    a = first(40000000);
+    t[1] = now();
+    b = second(30000000);
+    t[2] = now();
+    c = third(8000000);
+    t[3] = now();
+    d = fourth(30000000);
+    t[4] = now();
+    e = alone(150000000);
+    t[5] = now();
+    printf("%lu %lu %lu %lu %lu\\n", a, b, c, d, e);
+    for (int i = 0; argc > 1 && i < 5; i++) fprintf(stderr, "%f ", t[i + 1] - t[i]);
+    return argv[argc] != 0;
+}
+"""
+
+# Which functions the small ones are called by. Where a function takes next to no time, C and Rust have none of the calls.
+CALLERS = {"step": {"first", "mix"}, "mix": {"second"}, "even": {"third", "odd"}, "odd": {"even"}, "rare": {"fourth"},
+           "slow": {"rare"}}
+SMALL = {
+    "csharp": ({"times.csproj": CSHARP["times.csproj"], "Program.cs": """using System;
+using System.Diagnostics;
+
+static class Program {
+    static long step(long x) { x = x * 31 + 7; return x ^ x >> 3; }
+    static long mix(long x) => step(x) + 1 ^ x >> 5;
+    static bool even(int n) => n == 0 || odd(n - 1);
+    static bool odd(int n) => n != 0 && even(n - 1);
+    static long slow(long x) { for (int i = 0; i < 20000; i++) x = x * 6364136223846793005 + 1442695040888963407; return x; }
+    static long rare(long x) { if ((x & 0x3fff) == 5) return slow(x); return x + 1; }
+
+    static long first(int n) { long s = 1; for (int i = 0; i < n; i++) s = step(s) ^ i; return s; }
+    static long second(int n) { long s = 1; for (int i = 0; i < n; i++) s = mix(mix(s)) + i; return s; }
+    static long third(int n) { long s = 1; for (int i = 0; i < n; i++) if (even(i % 12)) s += i; return s; }
+    static long fourth(int n) { long s = 1; for (int i = 0; i < n; i++) s += rare(i); return s; }
+    static long alone(int n) { long s = 1; for (int i = 0; i < n; i++) s = (s * 6364136223846793005 + 1442695040888963407) ^ s >> 29; return s; }
+
+    static void Main(string[] args) {
+        var t = new double[6];
+        var clock = Stopwatch.StartNew();
+        t[0] = clock.Elapsed.TotalSeconds;
+        long a = first(40000000);
+        t[1] = clock.Elapsed.TotalSeconds;
+        long b = second(30000000);
+        t[2] = clock.Elapsed.TotalSeconds;
+        long c = third(8000000);
+        t[3] = clock.Elapsed.TotalSeconds;
+        long d = fourth(30000000);
+        t[4] = clock.Elapsed.TotalSeconds;
+        long e = alone(150000000);
+        t[5] = clock.Elapsed.TotalSeconds;
+        Console.WriteLine($"{a} {b} {c} {d} {e}");
+        for (int i = 0; args.Length > 0 && i < 5; i++) Console.Error.Write(FormattableString.Invariant($"{t[i + 1] - t[i]:F6} "));
+    }
+}
+"""}, ["dotnet", "run", "-c", "Release"]),
+    "c": ({"main.c": SMALL_C}, ["./times"], [*cc(), "-O2", "main.c", "-o", "times"]),
+    "cpp": ({"main.cpp": SMALL_C}, ["./times"], [*cc("CXX", "c++"), "-O2", "main.cpp", "-o", "times"]),
+    "rust": ({"Cargo.toml": RUST["Cargo.toml"], "src/main.rs": """use std::hint::black_box;
+use std::time::Instant;
+
+fn step(x: i64) -> i64 {
+    let y = x.wrapping_mul(31).wrapping_add(7);
+    y ^ y >> 3
+}
+
+fn mix(x: i64) -> i64 {
+    let y = step(x).wrapping_add(1);
+    y ^ y >> 5
+}
+
+fn even(n: i64) -> bool {
+    if n == 0 {
+        return true;
+    }
+    odd(n - 1)
+}
+
+fn odd(n: i64) -> bool {
+    if n == 0 {
+        return false;
+    }
+    even(n - 1)
+}
+
+fn slow(mut x: i64) -> i64 {
+    for _ in 0..20000 {
+        x = black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407));
+    }
+    x
+}
+
+fn rare(x: i64) -> i64 {
+    if x & 0x3fff == 5 {
+        return slow(x);
+    }
+    x + 1
+}
+
+fn first(n: i64) -> i64 {
+    let mut s = 1;
+    for i in 0..n {
+        s = step(s) ^ i;
+    }
+    s
+}
+
+fn second(n: i64) -> i64 {
+    let mut s = 1;
+    for i in 0..n {
+        s = mix(mix(s)).wrapping_add(i);
+    }
+    s
+}
+
+fn third(n: i64) -> i64 {
+    let mut s = 1;
+    for i in 0..n {
+        if even(i % 12) {
+            s += i;
+        }
+    }
+    s
+}
+
+fn fourth(n: i64) -> i64 {
+    let mut s = 1i64;
+    for i in 0..n {
+        s = s.wrapping_add(rare(i));
+    }
+    s
+}
+
+fn alone(n: i64) -> i64 {
+    let mut s = 1u64;
+    for _ in 0..n {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) ^ s >> 29;
+    }
+    s as i64
+}
+
+fn main() {
+    let mut t = vec![Instant::now()];
+    let a = first(black_box(40000000));
+    t.push(Instant::now());
+    let b = second(black_box(30000000));
+    t.push(Instant::now());
+    let c = third(black_box(8000000));
+    t.push(Instant::now());
+    let d = fourth(black_box(30000000));
+    t.push(Instant::now());
+    let e = alone(black_box(150000000));
+    t.push(Instant::now());
+    println!("{a} {b} {c} {d} {e}");
+    if std::env::args().count() > 1 {
+        for i in 0..5 {
+            eprint!("{} ", (t[i + 1] - t[i]).as_secs_f64());
+        }
+    }
+}
+"""}, ["target/release/times"], ["cargo", "build", "--release", "--offline"]),
+}
+
+
 def check(lang, files, argv, build, captured, work):
     root = os.path.join(work, "project")
     where = {}
@@ -1052,7 +1259,8 @@ def check(lang, files, argv, build, captured, work):
         a.close()
 
 
-def check_costs(lang, files, argv, build, work):
+def check_costs(lang, files, argv, build, parts, most, work):
+    """The share of each part in the time that all of them take must differ by less than `most`."""
     root = os.path.join(work, "project")
     for path, text in files.items():
         write(os.path.join(root, path), text)
@@ -1060,30 +1268,82 @@ def check_costs(lang, files, argv, build, work):
         run(build, root, "the build")
     what = {"script": argv[1], "args": []} if lang == "python" else {"run": argv, **({"build": build} if build else {})}
     a = Adapter(lang, root, os.path.join(work, "state"))
-    busy = hot = took = float("inf")        # the least of the runs: what else the machine does only adds to them
+    true, took = [float("inf")] * len(parts), float("inf")      # the least of the runs: what else the machine does only adds to them
     try:
         for left in (4, 3, 2, 1, 0):
             t0 = time.time()
             said = subprocess.run([*argv, "times"], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
             took = min(took, time.time() - t0)
-            busy, hot = (min(x, float(y)) for x, y in zip((busy, hot), said.stderr.split()[-2:]))
+            true = [min(x, float(y)) for x, y in zip(true, said.stderr.split()[-len(parts):])]
             r = a.call("profile", **what)
-            rows = {re.split(r"[.#:]", f["function"].split("(")[0])[-1]: f for f in r["functions"]}
-            seconds = {k: rows[k]["total"] if k in rows else 0.0 for k in ("busy", "hot")}
-            share, seen = hot / (busy + hot), seconds["hot"] / (sum(seconds.values()) or 1)
+            rows = {last_name(f["function"]): f for f in r["functions"]}
+            seen = [rows[k]["total"] if k in rows else 0.0 for k in parts]
+            lines = [f"{k}: {x:.3f} s ({x / sum(true):.0%}), in the profile {y:.3f} s ({y / (sum(seen) or 1):.0%})"
+                     for k, x, y in zip(parts, true, seen)]
+            whole = f"the program: {took:.2f} s, in the profile {r['wall_s']:.2f} s"
             if SHOW:
-                print(f"     hot {hot:.3f} s, busy {busy:.3f} s: {share:.0%}; in the profile {seconds['hot']:.3f} s, "
-                      f"{seconds['busy']:.3f} s: {seen:.0%}; the whole program {r['wall_s']:.3f} s")
-            errors = []
-            if abs(seen - share) > 0.2:
-                errors.append(f"hot has {share:.0%} of the time that it and busy take, and {seen:.0%} of it in the profile")
+                print("    ", "; ".join([*lines, whole]))
+            errors = [line for line, x, y in zip(lines, true, seen) if abs(x / sum(true) - y / (sum(seen) or 1)) > most]
             if r["wall_s"] > 1.5 * took + 0.5:
-                errors.append(f"the program ran {took:.2f} s, and {r['wall_s']:.2f} s in the profile")
+                errors.append(whole)
+            for k, callers in CALLERS.items():
+                if k in rows and {last_name(x) for x in rows[k]["callers"]} != callers:
+                    errors.append(f"{k} is called by {', '.join(rows[k]['callers']) or 'nothing'}")
             if not errors or not left:
-                return errors
+                return errors and [*lines, whole, *(x for x in errors if x not in (*lines, whole))]
             print(f"     {lang}: again, as {'; '.join(errors)}")
     finally:
         a.close()
+
+
+def last_name(function):
+    return re.split(r"[.#:]", function.split("(")[0])[-1]
+
+
+def check_together(work):
+    """What bfa_profile makes of two runs, on runs that are made up: the seconds of each function in the first run (by
+    itself, and with what it calls), its callers, and its seconds in the second."""
+    m, n = 10 ** 6, 10 ** 7
+    cases = {
+        "nothing small": ({"main": (1.0, 4.0, 1, {}), "far": (3.0, 3.0, m, {"main": m})}, None, {"main": 1.0, "far": 3.0}),
+        "one caller": ({"main": (2.0, 3.0, 1, {}), "tiny": (1.0, 1.0, n, {"main": n})}, {"main": 0.6}, {"main": 0.4, "tiny": 0.2}),
+        "two callers": ({"main": (0.0, 5.0, 1, {}), "one": (1.0, 2.0, 1, {"main": 1}), "two": (1.0, 4.0, 1, {"main": 1}),
+                         "tiny": (4.0, 4.0, 4 * n, {"one": n, "two": 3 * n})},
+                        {"main": 0.0, "one": 0.2, "two": 0.4}, {"main": 0.0, "one": 0.1, "two": 0.1, "tiny": 0.4}),
+        "one below the other": ({"main": (1.0, 2.5, 1, {}), "outer": (0.5, 1.5, n, {"main": n}), "inner": (1.0, 1.0, 2 * n, {"outer": 2 * n})},
+                                {"main": 0.5}, {"main": 0.2, "outer": 0.1, "inner": 0.2}),
+        "they call each other": ({"main": (1.0, 4.0, 1, {}), "even": (2.0, 3.0, 4 * n, {"main": n, "odd": 3 * n}),
+                                  "odd": (1.0, 2.5, 4 * n, {"even": 4 * n})}, {"main": 0.8}, {"main": 0.2, "even": 0.4, "odd": 0.2}),
+        "a slow one below": ({"main": (1.0, 4.0, 1, {}), "small": (1.0, 1.5, n, {"main": n}), "slow": (0.5, 0.5, m, {"small": m})},
+                             {"main": 0.4, "slow": 0.6}, {"main": 0.2, "small": 0.2, "slow": 0.6}),
+        "it runs only once": ({"main": (2.0, 3.0, 1, {}), "tiny": (1.0, 1.0, n, {"main": n})}, None, {"main": 2.0, "tiny": 1.0}),
+        "less than nothing": ({"main": (2.0, 3.0, 1, {}), "tiny": (-1.0, -1.0, n, {"main": n})}, {"main": 0.51},
+                              {"main": 0.50, "tiny": 0.01}),
+    }
+    errors = []
+    for name, (first, second, expected) in cases.items():
+        asked = []
+
+        def measure(without):
+            asked.append(without)
+            if len(asked) > 1 and second is None:
+                raise RuntimeError("it cannot run again")
+            rows = first if len(asked) == 1 else {k: (x, max(x, first[k][1] / 5), *first[k][2:]) for k, x in second.items()}
+            return {"wall_s": 5.0 / len(asked), "profiled_s": 5.0 / len(asked), "timer_s": 6e-8, "call_s": 4e-9, "functions": {
+                k: {"calls": calls, "self": own, "total": total, "callers": callers or {None: calls}}
+                for k, (own, total, calls, callers) in rows.items() if k not in without}}
+        r = bfa_profile.profile(measure, lambda k: {"function": k})
+        rows = {f["function"]: f for f in r["functions"]}
+        if len(asked) != (1 if name == "nothing small" else 2):
+            errors.append(f"{name}: {len(asked)} runs")
+        if r["wall_s"] != (5.0 if second is None else 2.5):
+            errors.append(f"{name}: the program ran {r['wall_s']} s")
+        if set(rows) != set(expected) or any(abs(rows[k]["self"] - x) > 0.005 for k, x in expected.items()):
+            errors.append(f"{name}: { {k: round(f['self'], 3) for k, f in rows.items()} }, not {expected}")
+        for k, f in rows.items():
+            if f["callers"] != sorted(first[k][3]):
+                errors.append(f"{name}: {k} is called by {f['callers']}")
+    return errors
 
 
 def check_inlined(files, script, expected, least_of_all, work):
@@ -1123,9 +1383,13 @@ def main():
             ok = ok and not os.environ.get("BFA_REQUIRE_TOOLS")
             continue
         ok = passes(name, lang, check, lang, files, argv, build, captured) and ok
-    for lang, (files, argv, *build) in COSTS.items():
-        if (not wanted or lang in wanted) and shutil.which("clang" if build else argv[0]):
-            ok = passes(f"{lang}, a program that knows its times", lang, check_costs, lang, files, argv, *(build or [[]])) and ok
+    if not wanted:
+        ok = passes("the times of two runs together", "", check_together) and ok
+    for programs, name, *limits in ((COSTS, "a program that knows its times", ("busy", "hot"), 0.2),
+                                    (SMALL, "several small functions", ("first", "second", "third", "fourth", "alone"), 0.12)):
+        for lang, (files, argv, *build) in programs.items():
+            if (not wanted or lang in wanted) and shutil.which("clang" if build else argv[0]):
+                ok = passes(f"{lang}, {name}", lang, check_costs, lang, files, argv, *(build or [[]]), *limits) and ok
     if (not wanted or "javascript" in wanted) and shutil.which("node"):
         for name, (*what, least) in ((name, x if len(x) == 4 else (*x, 0.2)) for name, x in INLINED.items()):
             ok = passes(f"javascript, an inlined function {name}", "javascript", check_inlined, *what, least) and ok

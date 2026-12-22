@@ -819,6 +819,7 @@ PROBE_RS = r'''// Profiling and argument capture for BFA (generated; test scaffo
 // A function's body begins with `let _guard = enter(k)`: the call is counted, and timed until the guard is dropped.
 // The books are those of the C and C++ packs' probe: of short functions one call in about 32 is timed and counts for
 // the others, and what the probes themselves take is measured first and left out. Times are in 1/1024 ticks.
+// `PAIRS` has how often which function called which.
 #![allow(warnings)]
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -845,8 +846,14 @@ static SUM: [AtomicU64; 2 * N + 2] = [Z; 2 * N + 2];
 static TIMED: [AtomicU64; 2 * N + 2] = [Z; 2 * N + 2];
 static LEFT: [AtomicU8; 2 * N + 2] = [B; 2 * N + 2];
 static EACH: [AtomicU8; 2 * N + 2] = [B; 2 * N + 2];
+// The function that called it last, from 1. `PAIRS` has the calls of all callers, but for those since `NOTED`.
+static FROM: [AtomicU64; N + 1] = [Z; N + 1];
+static NOTED: [AtomicU64; N + 1] = [Z; N + 1];
+const ROOM: usize = 8 * N + 64;
+static PAIRS: [[AtomicU64; 2]; ROOM] = [const { [Z; 2] }; ROOM];
 // What a probe takes: of a function's call of itself, of one not timed, of one timed; what that one sees of it.
 static COST: [AtomicU64; 4] = [Z; 4];
+static BARE: AtomicU64 = AtomicU64::new(0); // what a call of an empty function takes
 static REAL0: AtomicU64 = AtomicU64::new(0);
 static RAND: AtomicU64 = AtomicU64::new(88172645463325252);
 static START: OnceLock<Instant> = OnceLock::new();
@@ -984,6 +991,9 @@ pub fn enter(k: usize) -> Guard {
     if f.up == k + 1 {
         return f; // calls itself: the guard it has is enough
     }
+    if f.up as u64 != get(&FROM[k]) {
+        from(k, f.up, 1);
+    }
     f.k = k;
     f.outer = OPEN[k].load(Relaxed) == 0;
     OPEN[k].store(1, Relaxed);
@@ -1008,6 +1018,25 @@ pub fn enter(k: usize) -> Guard {
     }
     f.t0 = now(me);
     f
+}
+
+/// The calls of k but the last `but` were by the function in `FROM`; what follows are calls by `up`.
+#[inline(never)]
+fn from(k: usize, up: usize, but: u64) {
+    let n = get(&CALLS[k]).wrapping_sub(but).wrapping_sub(get(&NOTED[k]));
+    let which = k as u64 * (N as u64 + 1) + get(&FROM[k]) + 1;
+    let at = (which.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize;
+    for i in (at..at + 64).take_while(|_| n > 0).map(|i| i % ROOM) {
+        if get(&PAIRS[i][0]) == 0 {
+            set(&PAIRS[i][0], which);
+        }
+        if get(&PAIRS[i][0]) == which {
+            add(&PAIRS[i][1], n);
+            break;
+        }
+    }
+    add(&NOTED[k], n);
+    set(&FROM[k], up as u64);
 }
 
 /// How many calls the timed one stands for (17 to 48), and how many there are to the next one.
@@ -1083,7 +1112,6 @@ fn empty() {
 /// seem slower than it is, but not faster.
 fn measure() {
     let mut cost = [0u64; 4];
-    let mut plain = 0;
     let me = me();
     let was = (me.child.get(), me.lost.get(), me.top.get());
     for kind in 0..4 {
@@ -1109,9 +1137,9 @@ fn measure() {
             }
         }
         if kind == 0 {
-            plain = best;
+            set(&BARE, best);
         } else {
-            cost[kind - 1] = best.saturating_sub(plain) / if kind == 3 { 1 } else { 2 };
+            cost[kind - 1] = best.saturating_sub(get(&BARE)) / if kind == 3 { 1 } else { 2 };
         }
     }
     me.child.set(was.0);
@@ -1204,7 +1232,12 @@ extern "C" fn dump() {
         let lost = me().lost.get();
         unfinished(now(me()), me().child.get());
         let unit = unit_ns();
-        let mut s = format!("{{\"lost_ns\":{:.0},\"functions\":[", lost as f64 * unit);
+        let mut s = format!(
+            "{{\"lost_ns\":{:.0},\"timer_ns\":{:.3},\"call_ns\":{:.3},\"functions\":[",
+            lost as f64 * unit,
+            2.0 * get(&COST[1]) as f64 * unit,
+            get(&BARE) as f64 * unit
+        );
         for k in 0..IDS.len() {
             if k > 0 {
                 s.push(',');
@@ -1215,8 +1248,15 @@ extern "C" fn dump() {
                 get(&OWN[k]) as i64 as f64 * unit,
                 get(&TOTAL[k]) as i64 as f64 * unit
             ));
+            from(k, 0, 0);
         }
-        s.push_str("]}\n");
+        let pairs: Vec<String> = PAIRS
+            .iter()
+            .map(|p| (get(&p[0]), get(&p[1])))
+            .filter(|p| p.0 > 0)
+            .map(|(which, n)| format!("[{},{},{}]", (which - 1) / (N as u64 + 1), (which - 1) % (N as u64 + 1), n))
+            .collect();
+        s.push_str(&format!("],\"pairs\":[{}]}}\n", pairs.join(",")));
         if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
             let _ = f.write_all(s.as_bytes());
         }

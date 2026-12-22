@@ -462,6 +462,9 @@ final class BfaCap
     $t0 = hrtime(true);
     register_shutdown_function(static function () use ($cfg, $t0) {
         stream_wrapper_restore('file');
+        while (BfaProf::$stack) {
+            BfaProf::x(0);      // `exit` was called in it
+        }
         $wall = (hrtime(true) - $t0 - BfaProf::$lost) / 1e9;
         if ($cfg['mode'] === 'profile') {
             $out = ['wall_s' => $wall, 'calls' => BfaProf::$calls, 'self' => BfaProf::$self,

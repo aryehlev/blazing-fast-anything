@@ -41,6 +41,7 @@ sys.path.insert(0, HERE)
 import bfa_edits  # noqa: E402
 import bfa_host  # noqa: E402
 import bfa_mutate  # noqa: E402
+import bfa_profile  # noqa: E402
 import bfa_rust_front as front  # noqa: E402
 import bfa_rust_glue  # noqa: E402
 import bfa_rust_harness as harness  # noqa: E402
@@ -721,8 +722,9 @@ class RustAdapter(bfa_host.HostAdapter):
             out[rel] = text
         return out, ids
 
-    def _probe(self, run, build=None, functions=None):
-        """A copy of the project, built, that measures all functions, or records the arguments of `functions`."""
+    def _probe(self, run, build=None, functions=None, without=()):
+        """A copy of the project, built, that measures all functions but those `without` (their places among all), or
+        records the arguments of `functions`."""
         try:
             project = self._project()
             crates = [c for c in project.crates if not c.error]
@@ -753,7 +755,8 @@ class RustAdapter(bfa_host.HostAdapter):
             for rel, at in begins.items():
                 text = self._text(rel).src
                 for k in sorted(at, reverse=True):
-                    text = text[:k] + f" let _bfa_guard = crate::__bfa_probe::enter({at[k]});" + text[k:]
+                    if at[k] not in without:
+                        text = text[:k] + f" let _bfa_guard = crate::__bfa_probe::enter({at[k]});" + text[k:]
                 texts[rel] = text
         if not rows:
             raise ValueError(project.error if project and project.error else "no function of the project can be instrumented")
@@ -827,30 +830,34 @@ class RustAdapter(bfa_host.HostAdapter):
         return wall
 
     def profile(self, run=None, build=None, **_):
-        croot, env, argv, rows = self._probe(run, build)
-        fd, out = tempfile.mkstemp(prefix="bfa-prof-", suffix=".json")
-        os.close(fd)
-        try:
-            env["BFA_PROFILE_OUT"] = out
-            wall = self._run_probe(croot, env, argv)
-            with open(out, encoding="utf-8") as fh:
-                runs = [json.loads(line) for line in fh]
-        finally:
-            os.unlink(out)
-        if not runs:
-            raise ValueError("the instrumented program wrote no profile: the workload must run what its own command or "
-                             "`[checks] build` builds, and end with a return from main or std::process::exit")
-        wall = max(wall - sum(x["lost_ns"] for x in runs) / 1e9, 1e-9)        # without what the measuring took
-        funcs = []
-        for k, row in enumerate(rows):
-            calls, self_s, total_s = (sum(x["functions"][k][key] for x in runs) for key in ("calls", "self_ns", "total_ns"))
-            if calls:
-                total_s = max(total_s / 1e9, 0.0)
-                self_s = min(max(self_s / 1e9, 0.0), total_s)       # threads: `total` is while any of them was in it
-                funcs.append({**row, "calls": calls, "self": self_s, "total": total_s,
-                              "self_frac": min(1.0, self_s / wall), "cum_frac": min(1.0, total_s / wall), "callers": []})
-        funcs.sort(key=lambda x: -x["self"])
-        return {"wall_s": wall, "profiled_s": sum(f["self"] for f in funcs), "functions": funcs}
+        rows = []
+
+        def measure(without):
+            croot, env, argv, rows[:] = self._probe(run, build, without=without)
+            fd, out = tempfile.mkstemp(prefix="bfa-prof-", suffix=".json")
+            os.close(fd)
+            try:
+                env["BFA_PROFILE_OUT"] = out
+                wall = self._run_probe(croot, env, argv)
+                with open(out, encoding="utf-8") as fh:
+                    runs = [json.loads(line) for line in fh]
+            finally:
+                os.unlink(out)
+            if not runs:
+                raise ValueError("the instrumented program wrote no profile: the workload must run what its own command or "
+                                 "`[checks] build` builds, and end with a return from main or std::process::exit")
+            seen = {}
+            for k in range(len(rows)):
+                calls, self_ns, total_ns = (sum(x["functions"][k][key] for x in runs) for key in ("calls", "self_ns", "total_ns"))
+                if calls:
+                    seen[k] = {"calls": calls, "self": self_ns / 1e9, "total": total_ns / 1e9, "callers": {}}
+            for k, up, n in (pair for x in runs for pair in x["pairs"]):
+                by, up = seen[k]["callers"], up - 1 if up else None
+                by[up] = by.get(up, 0) + n
+            wall = max(wall - sum(x["lost_ns"] for x in runs) / 1e9, 1e-9)      # without what the measuring took
+            return {"wall_s": wall, "profiled_s": wall, "timer_s": max(x["timer_ns"] for x in runs) / 1e9,
+                    "call_s": max(x["call_ns"] for x in runs) / 1e9, "functions": seen}
+        return bfa_profile.profile(measure, lambda k: rows[k])
 
     def capture(self, functions, run=None, limit=160, max_elems=1 << 16, seed=0, build=None, **_):
         samples = {f: [] for f in functions}
