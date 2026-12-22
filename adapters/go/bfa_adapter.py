@@ -719,11 +719,12 @@ class GoAdapter(bfa_host.HostAdapter):
             lines[k - 1:k - 1] = [decl]   # before the blank line gofmt wants above END
         else:
             at = import_end(lines)
+            embed = base if re.fullmatch(r"[^\s\"`]+", base) else json.dumps(base)
             top = [(f"{BEGIN}delete this block, and the blocks at the top of the ported functions, to stop "
                     "using native kernels) ---"),
                    'import _ "embed"', f"import bfa_native {json.dumps(a['port_import'])}", "",
                    "// The text of this file: an edited function runs its own code until it is ported again.",
-                   "//", f"//go:embed {base if re.fullmatch(r'[^\s\"`]+', base) else json.dumps(base)}",
+                   "//", f"//go:embed {embed}",
                    f"var {src} string", "", decl, "", END]
             lines[at:at] = [""] + top
         return {"text": "\n".join(lines),

@@ -81,8 +81,12 @@ cat("\n")"#;
     // Native until an argument has another type (integers, where doubles are declared) or a base
     // function it relies on is masked; then the original runs, with the new meaning (the byte
     // compiler, off here, would inline base `abs` in the original too).
-    assert_eq!(p.run("env", &["R_ENABLE_JIT=0", "Rscript", "-e", probe]).trim(), "299\t44850\terror\tnative\t3\t2\tTRUE");
-    let off = p.run("env", &["BFA_DISABLE=1", "R_ENABLE_JIT=0", "Rscript", "-e", probe]);
+    // (A file: `Rscript -e` of older versions on macOS changes the backslashes in its argument.)
+    let file = p.root.join("probe.R");
+    std::fs::write(&file, probe).unwrap();
+    let probe = file.to_str().unwrap();
+    assert_eq!(p.run("env", &["R_ENABLE_JIT=0", "Rscript", probe]).trim(), "299\t44850\terror\tnative\t3\t2\tTRUE");
+    let off = p.run("env", &["BFA_DISABLE=1", "R_ENABLE_JIT=0", "Rscript", probe]);
     assert_eq!(off.trim(), "299\t44850\terror\tnone\t-\t-\tFALSE", "BFA_DISABLE=1 leaves the function alone");
     assert_eq!(p.run("Rscript", &["test/test_kernels.R"]).trim(), "ok");
 

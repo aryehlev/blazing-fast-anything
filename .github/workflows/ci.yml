@@ -97,6 +97,12 @@ jobs:
           else
             grep -m1 -E '^(flags|Features)' /proc/cpuinfo
           fi
+      - name: Every Python file parses with this version of Python
+        run: |
+          git ls-files '*.py' | python3 -c '
+          import ast, sys
+          for f in sys.stdin.read().split():
+              ast.parse(open(f, encoding="utf-8").read(), f)'
       - name: Format and lints
         if: matrix.part == 'engine' && runner.os == 'Linux' && runner.arch == 'X64'
         run: |
@@ -111,7 +117,7 @@ jobs:
         if: ${{ !cancelled() && matrix.part == 'engine' }}
         run: python3 adapters/python/tests/test_lowering.py --cases 500 --no-qemu
       - name: Every language pack by itself
-        if: ${{ !cancelled() && matrix.part == 'engine' }}
+        if: ${{ !cancelled() && matrix.part != 'examples' }}
         run: python3 adapters/tests/test_packs.py
       - name: Every other language end to end
         if: matrix.part == 'languages'

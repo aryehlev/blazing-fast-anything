@@ -156,12 +156,14 @@ impl Project {
     /// printed `expected` before; `own`: with BFA_DISABLE=1.
     pub fn an_edited_function_runs_its_own_code(&self, edit: [&str; 4], expected: &str, run: impl Fn(bool) -> String) {
         let [file, start, from, to] = edit;
-        // C and C++ know a file by its time stamp, in seconds.
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // `make` may know a file only by its time stamp in whole seconds.
+        let next_second = || std::thread::sleep(std::time::Duration::from_millis(1100));
+        next_second();
         let text = self.edit(file, start, from, to);
         let own = run(true);
         assert_ne!(own, expected, "the edit of {file} does not show in the output");
         assert_eq!(run(false), own, "an edited function still runs its old kernel");
+        next_second();
         std::fs::write(self.dir.join(file), text).unwrap();
         assert_eq!(run(false), expected, "with the edit undone");
     }
