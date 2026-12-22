@@ -15,11 +15,12 @@
 //! The bar is `max(control noise, min_gain)`: the control checkout is the
 //! same code as the original, timed in the same interleaved schedule, so the
 //! spread between the two is a direct measurement of noise on this machine
-//! right now.
+//! right now. It also says how to compare (`Way`): run times are judged in the
+//! way in which original and control differ less.
 
 use crate::level::{level_of, Gate, GateResult, Level, Status};
 use crate::rng::Rng;
-use crate::stats::{median, quantile};
+use crate::stats::{log_ratios, median, quantile};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,7 +103,7 @@ impl Check {
     }
 }
 
-/// Planted-bug (mutation) results: can the replay corpus tell a wrong
+/// Planted-bug (mutation) results: can the checks tell a wrong
 /// implementation from the right one?
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Planted {
@@ -113,6 +114,10 @@ pub struct Planted {
     /// the next mutant and not counted.
     #[serde(default)]
     pub equivalent: Vec<String>,
+    /// Functions whose calls cannot be replayed: their bugs were planted in
+    /// the program, for its output and its tests to notice.
+    #[serde(default)]
+    pub in_program: Vec<String>,
 }
 
 /// Interleaved timing of one workload in three fresh checkouts.
@@ -120,12 +125,15 @@ pub struct Planted {
 pub struct Timing {
     pub workload: String,
     pub runs: usize,
+    /// Run times: medians, or the fast ends where those are compared.
     pub original_s: f64,
     pub control_s: f64,
     pub trial_s: f64,
+    #[serde(default)]
+    pub way: Way,
     /// Relative noise measured as the control/original spread (floored).
     pub noise: f64,
-    /// Original-family median / trial median, with a bootstrap CI.
+    /// Original and control (their geometric mean) / trial, with a bootstrap CI.
     pub gain: f64,
     pub gain_low: f64,
     pub gain_high: f64,
@@ -154,6 +162,64 @@ pub enum Speed {
 
 pub const NOISE_FLOOR: f64 = 0.005;
 
+/// How the run times of two checkouts are compared. All that a busy machine
+/// can do to a run is to slow it down, for a fraction of a second or for
+/// minutes, and each way is steady against one of the two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Way {
+    /// The median of the rounds' own ratios: a machine that is slow for longer
+    /// than a round takes slows all of the round.
+    #[default]
+    Rounds,
+    /// The ratio of the fast ends (10th percentiles) of the runs: where some
+    /// runs are disturbed and others are not.
+    Fastest,
+}
+
+impl Way {
+    fn time(self, runs: &[f64]) -> f64 {
+        match self {
+            Way::Rounds => median(runs),
+            Way::Fastest => quantile(runs, 0.1),
+        }
+    }
+    /// How much longer the original takes than the control, and the two of
+    /// them (their geometric mean) than the trial, by the rounds `drawn`: the
+    /// logarithms of the ratios.
+    fn compare(self, runs: [&[f64]; 3], drawn: &[usize]) -> (f64, f64) {
+        let [o, c, t] = runs.map(|r| drawn.iter().map(|&i| r[i]).collect::<Vec<f64>>());
+        match self {
+            Way::Rounds => {
+                let ratio = |a: &[f64], b: &[f64]| median(&log_ratios(a, b));
+                (ratio(&o, &c), (ratio(&o, &t) + ratio(&c, &t)) / 2.0)
+            }
+            Way::Fastest => {
+                let [o, c, t] = [o, c, t].map(|r| self.time(&r).max(f64::MIN_POSITIVE).ln());
+                (o - c, (o + c) / 2.0 - t)
+            }
+        }
+    }
+    /// The noise between original and control, the gain, and its confidence
+    /// interval. Whole rounds are resampled.
+    fn judge(self, runs: [&[f64]; 3], confidence: f64, mut rng: Rng) -> (f64, f64, (f64, f64)) {
+        let rounds = runs.iter().map(|r| r.len()).min().unwrap_or(0);
+        let gain = self.compare(runs, &(0..rounds).collect::<Vec<_>>()).1.exp();
+        let (same, gains): (Vec<f64>, Vec<f64>) = (0..if rounds == 0 { 0 } else { 2000 })
+            .map(|_| {
+                let drawn: Vec<usize> = (0..rounds).map(|_| rng.below(rounds as u64) as usize).collect();
+                let (same, gain) = self.compare(runs, &drawn);
+                (same.exp(), gain.exp())
+            })
+            .unzip();
+        let alpha = (1.0 - confidence) / 2.0;
+        let interval = |v: &[f64]| (quantile(v, alpha), quantile(v, 1.0 - alpha));
+        let (low, high) = interval(&same);
+        ((1.0 - low).abs().max((high - 1.0).abs()).max(NOISE_FLOOR), gain, interval(&gains))
+    }
+}
+
+/// The confidence interval of the ratio of two medians.
 fn boot_ratio(num: &[f64], den: &[f64], confidence: f64, rng: &mut Rng) -> (f64, f64) {
     let iters = 2000;
     let mut ratios = Vec::with_capacity(iters);
@@ -180,7 +246,7 @@ fn boot_ratio(num: &[f64], den: &[f64], confidence: f64, rng: &mut Rng) -> (f64,
 
 impl Timing {
     /// Summarize interleaved samples (seconds) of the original, control and
-    /// trial checkouts.
+    /// trial checkouts: the i-th of each are from the same round.
     #[allow(clippy::too_many_arguments)]
     pub fn summarize(
         workload: &str,
@@ -193,15 +259,13 @@ impl Timing {
         confidence: f64,
         seed: u64,
     ) -> Timing {
-        let mut rng = Rng::derive(seed, workload);
-        let (nl, nh) = boot_ratio(original, control, confidence, &mut rng);
-        let noise = (1.0 - nl).abs().max((nh - 1.0).abs()).max(NOISE_FLOOR);
-        let baseline: Vec<f64> = original.iter().chain(control).copied().collect();
-        let (gl, gh) = boot_ratio(&baseline, trial, confidence, &mut rng);
-        let tm = median(trial);
-        let gain = if tm > 0.0 { median(&baseline) / tm } else { f64::INFINITY };
+        let runs = [original, control, trial];
+        let [rounds, fastest] = [Way::Rounds, Way::Fastest].map(|way| way.judge(runs, confidence, Rng::derive(seed, workload)));
+        let usual_gain = rounds.1;
+        let (way, (noise, gain, (gl, gh))) = if fastest.0 < rounds.0 { (Way::Fastest, fastest) } else { (Way::Rounds, rounds) };
         let threshold = 1.0 + noise.max(min_gain);
-        let speed = if gl > threshold {
+        // A gain that only the fastest runs have is none.
+        let speed = if gl > threshold && usual_gain > 1.0 + min_gain {
             Speed::Better
         } else if gh < 1.0 / (1.0 + noise) {
             Speed::Slower
@@ -219,9 +283,10 @@ impl Timing {
         Timing {
             workload: workload.to_string(),
             runs: trial.len(),
-            original_s: median(original),
-            control_s: median(control),
-            trial_s: tm,
+            original_s: way.time(original),
+            control_s: way.time(control),
+            trial_s: way.time(trial),
+            way,
             noise,
             gain,
             gain_low: gl,
@@ -231,7 +296,7 @@ impl Timing {
             memory_trial_kb: med_u(mem_trial),
             memory_low: (!mem_original.is_empty() && !mem_trial.is_empty()).then(|| {
                 let f = |xs: &[u64]| xs.iter().map(|&x| x as f64).collect::<Vec<f64>>();
-                boot_ratio(&f(mem_trial), &f(mem_original), confidence, &mut rng).0
+                boot_ratio(&f(mem_trial), &f(mem_original), confidence, &mut Rng::derive(seed, "memory")).0
             }),
             speed,
         }
@@ -253,15 +318,23 @@ impl Timing {
         }
     }
 
+    /// How many runs of each checkout the figures are about, and which.
+    pub fn runs_text(&self) -> String {
+        match self.way {
+            Way::Rounds => format!("{} runs", self.runs),
+            Way::Fastest => format!("the fastest of {} runs", self.runs),
+        }
+    }
+
     pub fn describe(&self) -> String {
         format!(
-            "{:.2}x [95% CI {:.2}x–{:.2}x] vs bar {:.2}x (noise {:.1}%), {} runs: {:.4}s → {:.4}s",
+            "{:.2}x [95% CI {:.2}x–{:.2}x] vs bar {:.2}x (noise {:.1}%), {}: {:.4}s → {:.4}s",
             self.gain,
             self.gain_low,
             self.gain_high,
             self.threshold,
             self.noise * 100.0,
-            self.runs,
+            self.runs_text(),
             (self.original_s + self.control_s) / 2.0,
             self.trial_s
         )
@@ -382,7 +455,7 @@ pub fn conclude(checks: &[Check], planted: Option<&Planted>, timings: &[Timing],
     if let Some(p) = planted {
         if p.caught < p.planted {
             thin.push(format!(
-                "replay caught only {}/{} planted bugs ({}): its inputs may not exercise the change",
+                "the checks noticed only {}/{} planted bugs (missed: {}): their inputs may not exercise the change",
                 p.caught,
                 p.planted,
                 p.uncaught.join("; ")
@@ -432,6 +505,53 @@ mod tests {
         assert_eq!(t.speed, Speed::Better);
         let c = conclude(&ok_checks(), Some(&Planted { planted: 3, caught: 3, ..Default::default() }), &[t], LIMIT);
         assert_eq!(c.decision, Decision::Verified, "{:?}", c.reasons);
+    }
+
+    /// A machine that changes between full speed and a slower one, each for
+    /// about `phase` runs: how it judges a gain in 21 rounds.
+    fn on_a_busy_machine(gain: f64, phase: f64, seed: u64) -> Timing {
+        let mut r = Rng::new(seed);
+        let (mut speed, mut v) = (1.0, [vec![], vec![], vec![]]);
+        for _ in 0..21 {
+            let mut order = [0, 1, 2];
+            r.shuffle(&mut order);
+            for i in order {
+                // A run may have a part of either speed.
+                let before = speed;
+                if r.chance(1.0 / phase) {
+                    speed = if speed == 1.0 { 1.3 + r.f64() } else { 1.0 };
+                }
+                let part = r.f64();
+                v[i].push((part * before + (1.0 - part) * speed) * (1.0 + 0.02 * r.f64()) / if i == 2 { gain } else { 1.0 });
+            }
+        }
+        Timing::summarize("w", &v[0], &v[1], &v[2], &[], &[], 0.03, 0.95, seed)
+    }
+
+    #[test]
+    fn a_busy_machine_hides_no_gain_and_shows_none() {
+        let mut fastest = vec![];
+        for phase in [3.0, 40.0] {
+            let of_100 = |gain: f64| -> Vec<Timing> { (0..100).map(|seed| on_a_busy_machine(gain, phase, seed)).collect() };
+            let count = |t: &[Timing], speed: Speed| t.iter().filter(|t| t.speed == speed).count();
+            let (none, little) = (of_100(1.0), of_100(1.02));
+            let wrong = [count(&none, Speed::Better), count(&little, Speed::Better), count(&none, Speed::Slower)];
+            assert!(wrong.iter().all(|&n| n <= 2), "phases of {phase} runs, no gain: {wrong:?}");
+            let (some, much) = (of_100(1.3), of_100(1.8));
+            let right = [count(&some, Speed::Better), count(&much, Speed::Better)];
+            assert!(right[0] > 85 && right[1] > 97, "phases of {phase} runs, a gain: {right:?}");
+            fastest.push(some.iter().filter(|t| t.way == Way::Fastest).count());
+        }
+        assert!(fastest[0] > fastest[1] + 10, "short phases disturb single runs, long ones whole rounds: {fastest:?}");
+    }
+
+    #[test]
+    fn a_gain_of_the_fastest_runs_alone_is_none() {
+        // One run in five of the trial takes a shortcut, the others take as long as the original.
+        let same: Vec<f64> = (0..20).map(|i| 1.0 + 0.001 * (i % 7) as f64).collect();
+        let trial: Vec<f64> = same.iter().enumerate().map(|(i, t)| if i % 5 == 0 { t / 2.0 } else { *t }).collect();
+        let t = Timing::summarize("w", &same, &same, &trial, &[], &[], 0.03, 0.95, 1);
+        assert_ne!(t.speed, Speed::Better, "{}", t.describe());
     }
 
     #[test]

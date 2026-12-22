@@ -16,7 +16,7 @@ use crate::proc;
 use anyhow::{bail, Result};
 use bfa_core::rng::Rng;
 use bfa_core::stats::Metric;
-use bfa_core::stats::{compare_samples, median, SpeedupEstimate};
+use bfa_core::stats::{compare_rounds, compare_samples, median, SpeedupEstimate};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -187,7 +187,12 @@ pub fn tune(root: &Path, state: &Path, t: &TuneCfg, obj: &Bar, arch: &str, seed:
         if samples[i].len() < 3 {
             continue;
         }
-        let est = compare_samples(&samples[0], &samples[i], obj.metric, obj.confidence, rng.next_u64());
+        // Fewer rounds than six cannot be told from chance by themselves.
+        let est = if interleaved && obj.metric == Metric::Median && rounds >= 6 {
+            compare_rounds(&samples[0], &samples[i], obj.confidence, rng.next_u64())
+        } else {
+            compare_samples(&samples[0], &samples[i], obj.metric, obj.confidence, rng.next_u64())
+        };
         let mut ok = est.is_improvement(obj.min_gain);
         if let Some(d) = drift {
             ok &= est.ci_low - 1.0 > d.abs();

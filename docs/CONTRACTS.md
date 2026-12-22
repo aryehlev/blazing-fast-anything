@@ -112,13 +112,33 @@ kernels during the search; a kernel must beat the original by
 only by `bfa verify`, which times the real workloads (original, control and
 trial checkouts, interleaved) against the bar `max(control noise, min_gain)`.
 
+Both run in rounds: each runs everything once, one right after the other, in
+random order. All that a busy machine can do to a run is to slow it down, and
+there are two ways to see past that:
+
+* **by rounds**: the median of the rounds' own ratios. A machine that is slow
+  for longer than a round takes slows all of the round;
+* **by the fastest runs**: the ratio of the 10th percentiles. Where the machine
+  is slow for moments, some runs are spared.
+
+`bfa verify` uses the way in which original and control, which are the same
+code, differ less. The choice never looks at the trial. A gain must also show
+in the rounds' median: one that only the fastest runs have does not count.
+In simulations of twelve kinds of noise, a change that gains nothing is called
+faster in at most 1.1% of the cases (the confidence interval allows 2.5%). A
+change that is 1.3x faster, on a machine whose slow moments are about as long
+as a run, is recognised in 99%; comparing the medians of all runs found 37%.
+The lab, which has no control, compares by rounds.
+
 * The candidate and the original are timed through the same call path
   (including the language boundary), in the same process, in interleaved
   rounds with randomized order, after calibration and warm-up.
 * Inputs are real arguments captured from the workload when available.
-* The speedup is the ratio of medians (configurable) with a bootstrap
-  confidence interval; a Mann–Whitney U test guards against noise; the
-  relative noise (MAD/median) is reported and acts as a floor.
+* The speedup is the median of the rounds' ratios, with a bootstrap
+  confidence interval. Wilcoxon's signed-rank test guards against chance, and
+  the spread of the ratios (MAD) is reported as noise and acts as a floor.
+  (`[native.bench] metric = "p90"` or `"mean"` compares that figure of all
+  samples instead, with a Mann–Whitney U test.)
 * A kernel is kept only if the CI lower bound exceeds
   `1 + max(min_kernel_gain, noise)` and p < 1 − confidence.
 * The fallback rate on benchmark inputs is reported: a fast kernel that
