@@ -160,6 +160,16 @@ fn num_str(n: Num) -> String {
     }
 }
 
+/// What tests may make up for a parameter whose numbers say how much memory the function takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    /// Numbers up to this one, below zero too.
+    pub most: u32,
+    /// And some for which no memory is enough: the function fails at once, and its kernel has to hand the call back.
+    #[serde(default)]
+    pub huge: bool,
+}
+
 /// What of a parameter belongs to the structure of the arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -197,6 +207,9 @@ pub struct Contract {
     /// no arguments of the function at all, so tests keep them as they are in calls that exist.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub structure: BTreeMap<String, Fixed>,
+    /// Parameters whose numbers say how much memory the function takes, and how large made-up ones may be.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sizes: BTreeMap<String, Size>,
     /// Inferred fact ids the developer has approved candidates to rely on.
     #[serde(default)]
     pub approved: Vec<String>,
@@ -354,6 +367,78 @@ impl Contract {
         self.domain.get(name)
     }
 
+    /// Whether the function makes things as long as a number says, for all one can see: a guess by the words in it.
+    pub fn makes_memory(&self) -> bool {
+        let words: &[&str] = match self.language.as_str() {
+            "python" => &[
+                "] *",
+                "* [",
+                ",) *",
+                "' *",
+                "\" *",
+                "* '",
+                "* \"",
+                "bytearray(",
+                "bytes(",
+                "list(range(",
+                "tuple(range(",
+                "array(",
+                "zeros(",
+                "ones(",
+                "full(",
+                "empty(",
+                "arange(",
+                "linspace(",
+                "repeat(",
+                "tile(",
+                "just(",
+                "center(",
+                "zfill(",
+            ],
+            "ruby" => &["Array.new", "String.new", "] *", "' *", "\" *", "just(", "center(", "to_a"],
+            "javascript" => &["Array(", "Array.from", "Buffer", "repeat(", "pad"],
+            "php" => &["array_fill", "array_pad", "range(", "repeat(", "str_pad", "SplFixedArray"],
+            "lua" => &["rep(", "table.create"],
+            "r" => {
+                &["numeric(", "integer(", "double(", "logical(", "character(", "complex(", "raw(", "vector(", "matrix(", "array(", "rep", "seq", ":", "diag("]
+            }
+            "go" => &["make(", "Repeat("],
+            "java" => &["new ", "repeat(", "nCopies("],
+            "csharp" => &["new ", "Repeat(", "Range(", "stackalloc"],
+            "c" | "cpp" => &["alloc", "new ", "vector", "string", "resize(", "reserve(", "assign("],
+            "rust" => &["vec!", "with_capacity", "Vec<", "repeat(", "resize(", "collect"],
+            _ => &[],
+        };
+        // x ** 2 is a number like others, and x ** n one of any length.
+        let power = |(i, _): (usize, &str)| !self.source[i + 2..].trim_start().starts_with(|c: char| c.is_ascii_digit());
+        words.iter().any(|w| self.source.contains(w)) || ["python", "ruby"].contains(&self.language.as_str()) && self.source.match_indices("**").any(power)
+    }
+
+    /// The contract that made-up cases keep to: a number that says how much memory the function takes stays small, unless the
+    /// developer says what it may be. Which ones do, adapters know of functions that they can lower.
+    pub fn for_cases(&self) -> Contract {
+        let mut c = self.clone();
+        if self.adapter["lowerable"] != true && self.makes_memory() {
+            let any = self.params.iter().filter(|p| p.ty.elem().is_int() && p.ty.elem() != Scalar::U8);
+            c.sizes.extend(any.map(|p| (p.name.clone(), Size { most: 64, huge: true })));
+        }
+        for (name, size) in &c.sizes {
+            let d = c.domain.entry(name.clone()).or_default();
+            let most = size.most as i128;
+            let int = |x: i128| Some(Num::Int(x.clamp(i64::MIN as i128, i64::MAX as i128) as i64));
+            match (d.min, d.max) {
+                (None, None) => {
+                    (d.min, d.max) = (int(-most), int(most));
+                    d.allow_nan = d.allow_nan.or(Some(true));
+                }
+                (Some(low), None) => d.max = int(most.max(low.as_i128_ceil().saturating_add(most))),
+                (None, Some(high)) => d.min = int((-most).min(high.as_i128_floor().saturating_sub(most))),
+                _ => {}
+            }
+        }
+        c
+    }
+
     pub fn check_assumptions(&self, assumptions: &[String]) -> AssumptionCheck {
         let mut out = AssumptionCheck::default();
         for a in assumptions {
@@ -503,6 +588,7 @@ mod tests {
             compare: ComparePolicy::default(),
             block: false,
             structure: BTreeMap::new(),
+            sizes: BTreeMap::new(),
             approved: vec![],
             source: String::new(),
             adapter: serde_json::Value::Null,
@@ -540,12 +626,42 @@ mod tests {
         // Contracts are stored in ports and compared as text.
         let mut c = sample();
         let text = serde_json::to_string(&c).unwrap();
-        assert!(!text.contains("block") && !text.contains("structure"), "{text}");
+        assert!(!text.contains("block") && !text.contains("structure") && !text.contains("sizes"), "{text}");
         c.block = true;
         c.structure.insert("xs".into(), Fixed::Length);
         let back: Contract = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back, c);
         assert!(serde_json::to_string(&c).unwrap().contains(r#""structure":{"xs":"length"}"#));
+    }
+
+    #[test]
+    fn sizes_keep_made_up_numbers_small() {
+        let domain = |min: Option<i64>, max: Option<i64>| {
+            let mut c = sample();
+            c.sizes.insert("xs".into(), Size { most: 64, huge: true });
+            if min.is_some() || max.is_some() {
+                c.domain.insert("xs".into(), ParamDomain { min: min.map(Num::Int), max: max.map(Num::Int), ..Default::default() });
+            }
+            let d = c.for_cases().domain.remove("xs").unwrap();
+            (d.min.unwrap().as_i128_ceil(), d.max.unwrap().as_i128_floor())
+        };
+        assert_eq!(domain(None, None), (-64, 64));
+        assert_eq!(domain(Some(1), None), (1, 65));
+        assert_eq!(domain(Some(-500), None), (-500, 64));
+        assert_eq!(domain(None, Some(1000)), (-64, 1000));
+        assert_eq!(domain(None, Some(-1000)), (-1064, -1000));
+        assert_eq!(domain(Some(1), Some(5000)), (1, 5000), "the developer knows");
+        assert_eq!(domain(Some(i64::MAX - 1), None), (i64::MAX as i128 - 1, i64::MAX as i128));
+        assert!(sample().for_cases().domain.is_empty());
+        // Of a function that BFA cannot lower, its words are all there is to go by.
+        let sizes = |language: &str, source: &str, lowerable: bool| {
+            let mut c = sample();
+            (c.language, c.source, c.adapter) = (language.into(), source.into(), serde_json::json!({"lowerable": lowerable}));
+            c.for_cases().sizes.contains_key("xs")
+        };
+        assert!(sizes("python", "return [0] * n", false) && !sizes("python", "return [0] * n", true));
+        assert!(!sizes("python", "return n * 3 + n ** 2", false) && sizes("python", "return 3 ** n", false));
+        assert!(sizes("java", "int[] a = new int[n];", false) && !sizes("java", "return n + 1;", false));
     }
 
     #[test]

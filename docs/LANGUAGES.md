@@ -37,7 +37,8 @@ crates/bfa-cli/tests/lang_ruby.rs   the end-to-end test of the pack
 
 The other packs follow the same layout: `javascript` (Node.js), `php`, `lua`
 (5.4), `r`, `go`, `java`, `csharp`, `rust`, and `c` and `cpp` (sharing
-`common/cfamily/`). Each adapter's docstring says how it runs code, what its
+`common/cfamily/`). `python` has more files, because it also lowers functions
+that take objects and nested lists ([below](#more-than-numbers-python)). Each adapter's docstring says how it runs code, what its
 front-end accepts, and how its port reaches the kernel; the README's Languages
 table sums them up.
 
@@ -265,6 +266,8 @@ for what the glue re-checks on every call). `contract.adapter` holds what
 the pack needs later: `file` (relative to the project's root), `module` and
 `qualname`, which the engine reads too, and `py`, `consts` and `line_map`
 (generated line -> source line, so a decline names the right line).
+`called_with` (optional) is the signature to show for the function when its
+kernel has other parameters.
 
 A front-end declines with a reason rather than guess: a function it cannot
 translate exactly is reported by `scan` as not lowerable, with the reason.
@@ -273,6 +276,31 @@ it does not (RBS or YARD for Ruby, LuaLS or JSDoc comments, R's
 `stopifnot(is.double(x))` style). Parsing should use the language's own
 parser where one is available to programs (Ripper for Ruby, `go/ast`,
 `javac`'s tree API, `syn` via a harness, R's `parse()`), through the runner.
+
+### More than numbers (Python)
+
+The shared lowering takes numbers and flat arrays of them, and calls nothing
+but a few built-in functions. Number-heavy Python is seldom written that way:
+it has a matrix class with `__getitem__`, bodies as tuples of lists, an inner
+loop in a function of its own. So the Python pack has a second lowering, which
+it uses where the first one declines:
+
+| File | Its part |
+|---|---|
+| `bfa_capture.py` | notes the *shape* of the arguments in the workload's calls: `Array2D(data: array('d'), height: int, width: int)` |
+| `bfa_shapes.py` | turns a shape into a *layout*: which numbers the kernel needs, and as which flat parameters. Takes arguments apart and builds them, both ways, for tests |
+| `bfa_struct.py` | runs the function in the abstract, with that shape. Calls of the project's functions, methods, properties and operators are worked out in place, and what is known beforehand (`isinstance`, a default, a class attribute) leaves no code. Loops over numbers remain, with the same exact arithmetic |
+| `bfa_layout_glue.py` | the glue: takes the arguments of a call apart, runs the kernel, and puts back only what changed |
+| `port/_links.py` | checks, in the running program, that all the kernel has built in is still what it was |
+| `bfa_small.py`, `bfa_calls.py` | small calls made of the captured ones, to vary for tests, and the way from the engine's flat values to real arguments |
+
+Such a kernel makes calls disappear, and that is most of its gain. So one for
+the outermost function is worth more than one for each function below it, and
+the engine picks that one (`choose.rs`), if the profile says who calls whom
+(`from` in the answer of `profile`).
+
+It has no vector code yet. A function that both lowerings can take goes the
+first way.
 
 ## The glue
 
@@ -342,7 +370,7 @@ says, wherever the language allows it:
 
 | Pack | Compares |
 |---|---|
-| python | the function's code object with the one `function.txt` compiles to |
+| python | the function's code object with the one `function.txt` compiles to; the same for every function and method that the kernel has built in |
 | ruby, php, lua | the lines of the running definition in its source file |
 | javascript | `Function.prototype.toString()` of the export |
 | r | the function's parse tree |
@@ -350,6 +378,12 @@ says, wherever the language allows it:
 | rust | the source file (`include_str!`), in a constant the compiler evaluates |
 | java, csharp | hashes of the method's bytecode or IL, constants included, with those in `code.txt` |
 | c, cpp | the source file's time (`__TIMESTAMP__`) with the one `build.py` saw; `build.py` compares the text |
+
+A kernel that has other functions built in stands for their text too, for the
+classes whose methods they are, and for the names they were reached by. Here a
+program can change any of it while it runs (a method replaced in a test, a
+subclass, a global set to another function), so Python's glue compares all of
+it on every call.
 
 Constants that the text only names are guarded by value: by the glue on every
 call (Python, Ruby, PHP, Lua, R), by the hook, which compares them or hands
@@ -464,6 +498,22 @@ kernels, the ones that must be declined and why.
 python3 adapters/tests/test_packs.py lua           # seconds, no Rust build
 python3 adapters/tests/test_packs.py --keep lua    # leaves the project for a look
 ```
+
+Python's second lowering has a test of its own,
+`adapters/python/tests/test_shapes.py`. It runs the kernels of the functions
+in `shaped.py` through their glue and compares them with Python: on the calls
+they were made for, on small ones and on variations of both; after every
+change to something that a kernel takes for granted; and with arguments of
+other kinds, with aliases, with exceptions, and with calls within calls. Add a
+function there for everything the lowering learns, and a line to the tables in
+`test_tables.py` for every operator, built-in function or method.
+
+A kernel must not decide anything by the kind of a thing that its glue does not
+look at. In `bfa_struct.py` two methods see to that: `got` for a part of the
+arguments that the code only passes on, `kind_of` where something depends on
+what it is. The small functions in `kinds.py` turn on such decisions. Those in
+`sized.py` make something as long as a number says, and the contract has to name
+that number (`sizes` in [CONTRACTS.md](CONTRACTS.md)).
 
 A pack is done when `go --port` verifies the example at V4 with every gate
 the pack's capabilities allow passing, the applied port is faster on the

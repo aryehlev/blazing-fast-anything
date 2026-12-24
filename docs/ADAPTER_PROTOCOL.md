@@ -78,8 +78,11 @@ Mach-O). Its arguments, in order, are:
 does not fit. A `bool` has only its low byte defined, and narrower integers
 only their low bits. Integers, addresses and lengths go in the integer
 registers in order: `rdi rsi rdx rcx r8 r9` on x86-64, `x0`–`x7` on AArch64.
-Floats go in `xmm0`–`xmm7` or `d0`–`d7` (`f32` in the low 32 bits). Every
-argument travels in a register: a contract that needs more is not ported.
+Floats go in `xmm0`–`xmm7` or `d0`–`d7` (`f32` in the low 32 bits). A
+contract that needs more registers is not ported, unless it says
+`"block": true`. Its kernel then gets one argument, in the first integer
+register: the address of a read-only block with one 8-byte word for each
+argument above, in the same order (an `f64` as its bits).
 The status comes back in `eax`/`w0`: 0 is `BFA_OK` (the result is stored),
 1 is `BFA_FALLBACK` (the original runs). The callee-saved registers of the
 platform convention (System V AMD64, AAPCS64) must be preserved, and the
@@ -92,10 +95,10 @@ register by register, and the same text heads every port's `kernel.s`.
 
 | Method | Params | Result |
 |---|---|---|
-| `initialize` | `root`, `state_dir`, `pin_cpu`, `types` | `protocol` (=1), `name`, `version`, `language`, `runtime`, `capabilities` [...], `glue` {`ldflags`}. `types` is `{function: {parameter: type}}`: what `capture` reported earlier |
+| `initialize` | `root`, `state_dir`, `pin_cpu`, `types` | `protocol` (=1), `name`, `version`, `language`, `runtime`, `capabilities` [...], `glue` {`ldflags`}. `types` is `{function: {parameter: type}}`: what `capture` reported earlier, as it was |
 | `shutdown` | — | `{}` |
-| `profile` | the workload: `run`, its command line (Python: `script` or `module`, and `args`); `build`, the command of `[checks] build` if there is one | `{wall_s, profiled_s, functions: [{function, file, name, line, calls, self, total, self_frac, cum_frac, portable, callers}]}`, sorted by self time. A pack that measures a changed copy of the sources runs `build` in it first. `portable: false`: the function takes time, but a port cannot replace it where it is |
-| `capture` | `functions`, the workload as for `profile`, `limit`, `seed`, `general` | `{samples: {function: [[args]...]}, calls, skipped, distinct, types}`: arguments are encoded before the call so later mutation cannot change them. `types` is optional: `{function: {parameter: type or null}}`, for parameters whose type the source does not say, the one that every call passed (`null`: they differ, or no kernel takes it). A function that cannot be captured has no samples; it does not make the call fail |
+| `profile` | the workload: `run`, its command line (Python: `script` or `module`, and `args`); `build`, the command of `[checks] build` if there is one | `{wall_s, profiled_s, functions: [{function, file, name, line, calls, self, total, self_frac, cum_frac, portable, why, callers, from}]}`, sorted by self time. A pack that measures a changed copy of the sources runs `build` in it first. `portable: false`: the function takes time, but a port cannot replace it where it is; `why` (optional) is the reason, for people. `from` (optional) is `{function: share}`: which part of the function's time each of its callers caused. With it the engine ports the outermost function that has the others built in, instead of each of them |
+| `capture` | `functions`, the workload as for `profile`, `limit`, `seed`, `general`, `types` | `{samples: {function: [[args]...]}, calls, skipped, distinct, types}`: arguments are encoded before the call so later mutation cannot change them. `types` is optional: `{function: {parameter: type or null}}`, for parameters whose type the source does not say, the one that every call passed (`null`: they differ, or no kernel takes it). A type is whatever the pack makes of it (in Python: a shape, see below); the engine keeps it and hands it back to `initialize`, and to the `capture` of the next workload, which joins both. A function that cannot be captured has no samples; it does not make the call fail |
 | `function_source` | `function`, `file`, `line` | `{function, source, file, line, end_line}` |
 
 A function is named by its id. `file` and `line` are sent with it where the
@@ -150,8 +153,10 @@ verified.
 | `inspect` | `function` | a contract (see CONTRACTS.md) |
 | `lower` | `contract`, `target` {`arch`, `os`, optional `simd`} | `{language: "asm", source, notes}` or `{unsupported: reason}`: the optional deterministic seed, an assembly file for that target. The lab asks a second time with `simd: "avx2"` where this CPU and `[native] cpu` allow AVX2; an adapter declines when it has nothing wider to offer |
 | `glue` | `contract`, `ext_name`, `target` {`arch`, `os`} | `{language: "asm", source, ldflags}`: the boundary glue, as assembly for that target, assembled and linked with the kernel into one extension |
+| `flatten` | `contract`, `cases` [[args]], `count`, `seed` | `{cases: [[value]... or null...], small: [[value]...]}`: captured calls (general values) as calls of the kernel, `null` where it would not get them; and up to `count` small calls made of them, most of which the function takes. Only for contracts with `adapter.layout` |
+| `unflatten` | `contract`, `cases` [[value]] | `{cases: [[args]... or null...]}`: the way back, for a replay of the function itself. `null`: these values are no arguments |
 | `load_corpus` | `id`, `contract`, `cases` | `{cases: n}` |
-| `execute` | `function`, `impl`, `corpus`, `timeout_ms`, `budget_ms` | `{outcomes}`; the limits as for `run_cases` |
+| `execute` | `function`, `impl`, `corpus`, `timeout_ms`, `budget_ms`, `made_up` | `{outcomes}`; the limits as for `run_cases`. `made_up`: the cases are generated, so one that takes long can be given up early. An outcome with the error `BFA:NotACase` says that the values are no arguments of the function: the engine leaves that case out |
 | `bench` | `function`, `impl`, `corpus`, `inner` | `{ns}` |
 | `port_files` | — | `{files: {name: text}, hook, build}`: the runtime and build script a port patch ships in `bfa_native/` (Python: `__init__.py`, `build.py`), the hook text, and which file is the build script. Without the `port_hook` capability, the engine adds the hook to the end of the source file, or before Python's `if __name__ == "__main__":`, with `{up}` in it replaced by `../` for each folder the file is below the project's root |
 | `port_hook` | `text`, `hook`, `contract`, `file`, `target` {`arch`, `os`, `features`} | `{text, function?, files?}`: the source file with the hook for this kernel placed (adapters with the `port_hook` capability; called once per ported function, and again when the function is ported again, so it must replace its own earlier block). `function` is the function as the hooked file reads, when the hook is inside it; it becomes `function.txt` (default: the contract's source). `files` are more files for the kernel's directory, `{name: text}` (Java and C#: `code.txt`, hashes of the compiled function). Without the `scope` capability, removing every `bfa:native` block and the blank line before each must give back the original file |
@@ -164,11 +169,48 @@ Capabilities tell the engine which optional groups exist: `profile`,
 `inspect`, `lower`, `glue`, `execute` and `bench` for the lab. They also say
 which guarantees hold: `domain_guards` means the glue enforces the developer
 domain and equal-length groups, and sends anything outside them to the
-original. `static_kernel` means a port is assembled into the project's own
+original. `flatten` means that a kernel may take parts of the function's
+arguments instead of the arguments themselves (next section).
+`static_kernel` means a port is assembled into the project's own
 program (Rust): its `kernel.s` must not export its symbol, which only the glue
 next to it calls, because the program may hold another version of the same
 library. Without `replay` the engine still times workloads and compares
 their output.
+
+## Functions whose arguments are not numbers
+
+A kernel gets numbers and arrays of numbers. A Python function may take
+objects, tuples, lists of lists and `array`s. The contract of such a function
+describes a kernel that takes the numbers in them:
+
+    the function's arguments, as the workload's calls passed them:
+    (omega: float, G: Array2D(data: array('d'), height: int, width: int), cycles: int)
+
+    the kernel's:
+    omega: f64, G_data: mut_slice<f64>, G_height: bigint, G_width: bigint, cycles: bigint
+
+`params` are the kernel's. `adapter.layout` says where in the arguments each
+of them comes from. Four things follow for the engine, which reads nothing
+of the layout itself:
+
+* captured calls go through `flatten` before the lab uses them, and generated
+  ones through `unflatten` before a replay does. `execute` and `bench` take
+  the kernel's values, and the adapter builds arguments of them for the
+  original;
+* `structure` in the contract names the parameters that say how the arguments
+  hang together (where each row lies, how many items there are). Random
+  values for those are no arguments at all, so generated cases keep them from
+  calls that exist, and vary the rest;
+* `sizes` in the contract names the parameters that decide how much memory the
+  kernel makes, and how large a made-up number for them may be
+  (CONTRACTS.md). An adapter that lowers functions which make memory has to
+  say so: the original runs on the generated cases, too;
+* `adapter.called_with` is the signature that `scan` and `context` show.
+
+What such a kernel takes for granted beyond its arguments is in
+`adapter.links`: the functions and methods worked in place, each with its
+text, and what global names and class attributes stood for. The glue checks
+all of it on every call.
 
 ## Glue obligations
 
@@ -181,9 +223,12 @@ generates must:
    original for anything else;
 2. enforce the contract's developer domain if it advertises `domain_guards`;
 3. re-check any runtime-guarded inferred facts (Python: module constants and
-   builtin names the function reads);
+   builtin names the function reads, and the functions, methods and classes
+   that a kernel has built in);
 4. on `BFA_FALLBACK`, run the original with the untouched arguments
-   (mutable arguments are copied in and written back only on `BFA_OK`);
+   (mutable arguments are copied in and written back only on `BFA_OK`, and
+   there only the items that are different: everything else stays the same
+   object);
 5. count calls and fallbacks, so replay can require that a port actually
    ran natively and production code can monitor fallback rates.
 
@@ -193,8 +238,9 @@ port's runtime or hook makes sure of that before the first call
 
 ## Port runtime (Python)
 
-A port patch ships `bfa_native/` and adds a hook to each ported module. When
-the module is imported, the hook imports the runtime from the project's own
+A port patch ships `bfa_native/` and adds a hook to each ported module, in a
+script before its `if __name__ == "__main__":`. When the module is imported or
+the script started, the hook imports the runtime from the project's own
 `bfa_native/`, found from the module's file and not through `sys.path`, so a
 program can use several ported projects. It then calls
 `install(__file__, globals())`, and the runtime:
@@ -208,6 +254,16 @@ program can use several ported projects. It then calls
    `kernel.s` and `glue.s` and links them;
 5. binds the original function for fallback;
 6. replaces the global name with the native entry point.
+
+A kernel with other functions built in needs one step more, which has to wait
+until the program has defined them. At the first call its glue asks
+`_links.py` for the live objects. That compares each function's code and
+defaults with the text the kernel was verified with, and each constant with
+its value. The glue keeps the objects, and before every later call it checks
+that the names still mean them, that the functions still have that code, and
+that no class was changed (`tp_version_tag`, which CPython renews with a class
+and all that inherit from it). When something differs the original runs, and
+`_links.py` is asked again, at most 16 times in a process.
 
 The original stays in place when the function was edited, on a CPU without the
 target's extensions (state `unsupported-cpu`), with a missing or outdated

@@ -1230,7 +1230,10 @@ class Lowerer:
         op = type(e.op).__name__
         if op == "Not":
             return self.truth(e), BOOL
-        v, ty = self.as_int(*self.expr(e.operand))
+        v, ty = self.expr(e.operand)
+        if op == "Invert" and ty == BOOL:
+            self.fail(e, "`~` of a bool: Python warns about it")
+        v, ty = self.as_int(v, ty)
         if op == "UAdd":
             return v, ty
         if op == "USub":

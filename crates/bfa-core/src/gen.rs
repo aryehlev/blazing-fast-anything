@@ -143,6 +143,21 @@ impl<'a> Generator<'a> {
         self.c.param_domain(param)
     }
 
+    /// The edge values of a parameter, or of its items. Of one that says how much memory the function takes, some for which
+    /// there is none.
+    fn edges(&self, i: usize) -> Vec<Value> {
+        let p = &self.c.params[i];
+        let mut out = self.edge_scalars(p.ty.elem(), self.domain(&p.name));
+        if self.c.sizes.get(&p.name).is_some_and(|s| s.huge) {
+            let no_memory = |v: &Value| match v {
+                Value::Float(x) => x.is_infinite() || x.abs() == f64::MAX,
+                v => v.as_i128().is_some_and(|x| x.unsigned_abs() >= 1 << 62),
+            };
+            out.extend(self.edge_scalars(p.ty.elem(), None).into_iter().filter(no_memory));
+        }
+        out
+    }
+
     pub fn int(&mut self, s: Scalar, d: Option<&ParamDomain>, typical: bool) -> i128 {
         let (lo, hi) = int_bounds(s, d);
         if let (Some(l), Some(h)) = (lo, hi) {
@@ -384,7 +399,7 @@ impl<'a> Generator<'a> {
         const LENS: [usize; 22] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1000];
         for (i, p) in c.params.iter().enumerate() {
             let d = self.domain(&p.name);
-            let edges = self.edge_scalars(p.ty.elem(), d);
+            let edges = self.edges(i);
             match p.ty {
                 Ty::Scalar(_) => {
                     for e in edges {
@@ -433,7 +448,7 @@ impl<'a> Generator<'a> {
             if fixed == Some(Fixed::All) {
                 continue;
             }
-            for e in self.edge_scalars(p.ty.elem(), d) {
+            for e in self.edges(i) {
                 for _ in 0..2 {
                     let mut case = self.rng.pick(self.seeds).clone();
                     match &mut case[i] {
@@ -670,8 +685,9 @@ fn r_chance(r: &mut Rng, p: f64) -> bool {
 }
 
 /// Type-preserving mutation of a general (captured) value, for fuzzing
-/// replay inputs whose types no contract describes.
-pub fn mutate_value(v: &Value, r: &mut Rng) -> Value {
+/// replay inputs whose types no contract describes. `any`: with numbers for
+/// which there may be memory, just, where they say how much a function takes.
+pub fn mutate_value(v: &Value, r: &mut Rng, any: bool) -> Value {
     match v {
         Value::Bool(b) => Value::Bool(!b),
         Value::Int(s) => {
@@ -682,7 +698,8 @@ pub fn mutate_value(v: &Value, r: &mut Rng) -> Value {
                 2 => x.wrapping_neg(),
                 3 => 0,
                 4 => x.wrapping_mul(2),
-                5 => *r.pick(&[1i128 << 31, (1 << 31) - 1, 1 << 63, -(1 << 63), 255, 256, -1]),
+                5 if any => *r.pick(&[1i128 << 31, (1 << 31) - 1, 1 << 63, -(1 << 63), 255, 256, -1]),
+                5 => *r.pick(&[1i128 << 63, -(1 << 63), 255, 256, -1]),
                 _ => x / 2,
             };
             Value::Int(y.to_string())
@@ -746,7 +763,7 @@ pub fn mutate_value(v: &Value, r: &mut Rng) -> Value {
                 4 => it.truncate(it.len() / 2),
                 _ if !it.is_empty() => {
                     let i = r.below(it.len() as u64) as usize;
-                    it[i] = mutate_value(&it[i], r);
+                    it[i] = mutate_value(&it[i], r, any);
                 }
                 _ => {}
             }
@@ -775,7 +792,7 @@ pub fn mutate_value(v: &Value, r: &mut Rng) -> Value {
                 }
                 _ if !it.is_empty() => {
                     let i = at(r, it.len());
-                    it[i] = if matches!(it[i], Value::Float(_)) { mutate_value(&it[i], r) } else { Value::int(0) };
+                    it[i] = if matches!(it[i], Value::Float(_)) { mutate_value(&it[i], r, any) } else { Value::int(0) };
                 }
                 _ => {}
             }
@@ -785,11 +802,11 @@ pub fn mutate_value(v: &Value, r: &mut Rng) -> Value {
             let mut attrs = attrs.clone();
             if !attrs.is_empty() {
                 let i = r.below(attrs.len() as u64) as usize;
-                attrs[i].1 = mutate_value(&attrs[i].1, r);
+                attrs[i].1 = mutate_value(&attrs[i].1, r, any);
             }
             Value::New { ty: ty.clone(), attrs }
         }
-        Value::Shared { id, value } => Value::Shared { id: *id, value: Box::new(mutate_value(value, r)) },
+        Value::Shared { id, value } => Value::Shared { id: *id, value: Box::new(mutate_value(value, r, any)) },
         Value::Dict(kv) => {
             let mut kv = kv.clone();
             if !kv.is_empty() {
@@ -797,7 +814,7 @@ pub fn mutate_value(v: &Value, r: &mut Rng) -> Value {
                 if r.chance(0.5) {
                     kv.remove(i);
                 } else {
-                    kv[i].1 = mutate_value(&kv[i].1, r);
+                    kv[i].1 = mutate_value(&kv[i].1, r, any);
                 }
             }
             Value::Dict(kv)
@@ -807,7 +824,7 @@ pub fn mutate_value(v: &Value, r: &mut Rng) -> Value {
             if !it.is_empty() && r.chance(0.6) {
                 it.remove(r.below(it.len() as u64) as usize);
             } else if let Some(x) = it.first().cloned() {
-                let m = mutate_value(&x, r);
+                let m = mutate_value(&x, r, any);
                 if !it.iter().any(|y| y.canonical() == m.canonical()) {
                     it.push(m);
                 }
@@ -819,7 +836,7 @@ pub fn mutate_value(v: &Value, r: &mut Rng) -> Value {
 }
 
 /// Mutate one or two arguments of a captured case.
-pub fn mutate_case(case: &[Value], r: &mut Rng) -> Case {
+pub fn mutate_case(case: &[Value], r: &mut Rng, any: bool) -> Case {
     let mut out = case.to_vec();
     if out.is_empty() {
         return out;
@@ -827,7 +844,7 @@ pub fn mutate_case(case: &[Value], r: &mut Rng) -> Case {
     let times = if r.chance(0.3) { 2 } else { 1 };
     for _ in 0..times {
         let i = r.below(out.len() as u64) as usize;
-        out[i] = mutate_value(&out[i], r);
+        out[i] = mutate_value(&out[i], r, any);
     }
     out
 }
@@ -900,7 +917,7 @@ pub fn exhaustive_corpus(c: &Contract, limit: u128) -> Option<(Vec<Case>, String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::{Contract, Num, Param};
+    use crate::contract::{Contract, Num, Param, Size};
     use crate::types::RetTy;
     use crate::value::ComparePolicy;
     use std::collections::{BTreeMap, BTreeSet};
@@ -918,6 +935,7 @@ mod tests {
             compare: ComparePolicy::default(),
             block: false,
             structure: BTreeMap::new(),
+            sizes: BTreeMap::new(),
             approved: vec![],
             source: String::new(),
             adapter: serde_json::Value::Null,
@@ -962,6 +980,29 @@ mod tests {
         assert!(together * 2 > cases.len() && together < cases.len(), "{together} of {}", cases.len());
         assert!(cases.iter().any(|c| len(&c[4]) == 0) && cases.iter().any(|c| matches!(&c[1], Value::Float(f) if f.is_nan())));
         assert!(cases.iter().any(|c| matches!(&c[3], Value::List(v) if v.iter().any(|x| matches!(x, Value::Float(f) if f.is_infinite())))));
+    }
+
+    #[test]
+    fn sizes_are_small_or_beyond_all_memory() {
+        let mut c = contract(vec![("n", Ty::Scalar(Scalar::BigInt)), ("x", Ty::Scalar(Scalar::F64)), ("free", Ty::Scalar(Scalar::BigInt))]);
+        for (huge, most) in [(true, 64), (false, 12)] {
+            c.sizes = ["n", "x"].map(|p| (p.to_string(), Size { most, huge })).into();
+            let kept = c.for_cases();
+            let mut g = Generator::new(&kept, 11);
+            let mut cases = g.corpus(1000, Mode::Random { max_len: 64 });
+            cases.extend(g.edge_corpus(4000));
+            for k in 0..1000 {
+                let m = g.mutate(&cases[k]);
+                cases.push(m);
+            }
+            let large: Vec<bool> = cases.iter().map(|k| k[0].as_i128().unwrap().unsigned_abs() > most as u128).collect();
+            assert!(cases.iter().zip(&large).all(|(k, large)| !large || k[0].as_i128().unwrap().unsigned_abs() >= 1 << 62));
+            assert_eq!(large.contains(&true), huge);
+            let floats: Vec<f64> = cases.iter().map(|k| if let Value::Float(x) = k[1] { x } else { panic!("{k:?}") }).collect();
+            assert!(floats.iter().all(|x| x.is_nan() || x.abs() <= most as f64 || huge && x.abs() == f64::MAX || huge && x.is_infinite()));
+            assert_eq!(floats.contains(&f64::INFINITY), huge);
+            assert!(cases.iter().any(|k| (1 << 20..1 << 62).contains(&k[2].as_i128().unwrap())), "others are any number");
+        }
     }
 
     #[test]
@@ -1022,11 +1063,11 @@ mod tests {
         let mut r = Rng::new(3);
         let v = Value::Tuple(vec![Value::Str("abc".into()), Value::List(vec![Value::int(1), Value::int(2)])]);
         for _ in 0..50 {
-            let m = mutate_value(&v, &mut r);
+            let m = mutate_value(&v, &mut r, true);
             assert!(matches!(m, Value::Tuple(_)));
         }
         let case = vec![Value::Dict(vec![(Value::Str("k".into()), Value::int(5))])];
-        assert!(matches!(mutate_case(&case, &mut r)[0], Value::Dict(_)));
+        assert!(matches!(mutate_case(&case, &mut r, true)[0], Value::Dict(_)));
     }
 
     #[test]

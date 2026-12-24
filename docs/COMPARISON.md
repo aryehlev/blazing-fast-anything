@@ -15,6 +15,10 @@ Neither found anything for C and R. When ten of the programs are written a
 little differently, BFA still finds its edits in all ten. fast-anything's
 built-in ones fit two, and it leaves the others to a person or a coding agent.
 
+On 24 programs of pyperformance, which come from neither project, BFA makes six
+7 to 21 times faster and does nothing for the other 18. fast-anything has no
+edit of its own for any of them ([below](#programs-from-pyperformance)).
+
 ## Results
 
 | Example | Original | fast-anything | BFA | BFA's result against fast-anything's |
@@ -216,6 +220,53 @@ The later runs still found flaws in how BFA measures:
   C, C++, C# and Rust programs with many such calls run a second time without
   those timers.
 
+## Programs from pyperformance
+
+[pyperformance](https://github.com/python/pyperformance) is the Python project's
+own benchmark suite. These are 24 of its programs, those that do their work in
+Python code of their own and not in a library: number crunching, small
+simulations, puzzles, parsers. Their code is as it comes. Only `pyperf`, the
+module that times these benchmarks, is replaced by a small one that runs each a
+fixed number of times, so that a program takes about half a second to a second.
+
+Seven of them are loops over numbers, which is what BFA's ports are for:
+
+| Program | Ported | Original | With BFA's port | Faster |
+|---|---|---|---|---|
+| spectral_norm | `part_A_times_u`, `part_At_times_u` | 436 ms | 51 ms | **8.63x** [8.61–8.69] |
+| nbody | `advance` | 485 ms | 68 ms | **7.13x** [7.08–7.21] |
+| scimark: SOR | `SOR_execute` | 850 ms | 40 ms | **21.3x** [21.2–21.5] |
+| scimark: LU | `LU_factor` | 1056 ms | 65 ms | **16.2x** [16.2–16.4] |
+| scimark: FFT | `FFT_transform_internal` | 553 ms | 52 ms | **10.7x** [10.5–10.7] |
+| scimark: Monte Carlo | `MonteCarlo` | 504 ms | 52 ms | **9.77x** [9.70–9.82] |
+| scimark: sparse matrix | nothing | | | |
+
+The times are for the whole program, from start to end. BFA picked the
+functions, wrote the kernels and verified all six at V4, without a hint. A
+second check, with scripts that are not part of BFA, compared what every single
+call of these functions returned and left in its arguments, bit by bit: all the
+same.
+
+* **Sparse matrix.** Its hot loop stands in a function that also reads the
+  clock. A kernel replaces whole functions, and none can do that.
+* **The other 17** stay as they are, and BFA says why. Their time goes into
+  methods of objects (barnes_hut, chaos, comprehensions, deltablue, go, mdp,
+  raytrace, richards, part of pyflate), lists that grow, shrink or are cut
+  (fannkuch, hexiom, the rest of pyflate), generators (generators, nqueens),
+  sets, dicts and closures (meteor_contest, bpe_tokeniser), objects made by the
+  hundred thousand (float), and numbers of hundreds of digits (pidigits).
+* **fast-anything** has no built-in edit for these 24. It prepares a copy in
+  which a person or a coding agent can edit the hottest function.
+
+These seven were the test while BFA learned to take such functions
+([PLAN.md](PLAN.md), phase 1i): its first run verified none of the 24. So the
+table shows what BFA can do with code of this kind, not how often it can.
+
+The programs ran with Python 3.13.18 on the machine described above: original
+and ported program by turns, in random order, 31 times each. The interval is
+the 95% interval of the median of the ratios. The programs are not in this
+repository.
+
 ## Where they differ otherwise
 
 * **Replayed calls.** Both tools record calls of the function they change and
@@ -237,7 +288,8 @@ The later runs still found flaws in how BFA measures:
 * **Ports.** fast-anything writes a port itself for one pattern, the integer
   loop of its Python example, in C++, Rust or Zig; other ports come from a
   person or an agent. BFA writes its kernels itself, as assembly, for
-  functions on numbers and arrays in twelve languages.
+  functions on numbers and arrays in twelve languages. In Python the numbers
+  may lie in objects, tuples and lists of lists.
 * **Languages.** fast-anything profiles fifteen languages. Among them are
   Kotlin, Swift, PowerShell and CUDA, for which BFA has no pack. BFA has one
   for Lua, whose functions fast-anything does not profile by itself.
@@ -251,3 +303,5 @@ The later runs still found flaws in how BFA measures:
   gain for Vue is from an edit made by hand.
 * Edits made by a model or an agent. Both tools can drive one and verify what
   it writes.
+* Compilers for Python, such as Numba, Cython, mypyc and PyPy. They speed up
+  loops over numbers as well.

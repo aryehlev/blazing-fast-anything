@@ -122,7 +122,7 @@ class Target:
 
 # Operand roles per opcode: which fields are defined (written) and used.
 # Every instruction is a tuple whose first item is the opcode.
-def _defs_uses(ins):
+def defs_uses(ins):
     op = ins[0]
     if op in ("li", "lf"):
         return [ins[1]], []
@@ -178,7 +178,7 @@ def _defs_uses(ins):
     raise ValueError(f"unknown opcode {op}")
 
 
-def _targets(ins):
+def targets(ins):
     op = ins[0]
     if op == "jmp":
         return [ins[1]]
@@ -494,7 +494,7 @@ def optimize(f):
         # FPAbs(FPSub(a, b)): the same single rounding, so the same bits.
         defs, uses = {}, {}
         for ins in f.code:
-            d, u = _defs_uses(ins)
+            d, u = defs_uses(ins)
             for v in d:
                 defs[v.n] = defs.get(v.n, 0) + 1
             for v in u:
@@ -523,7 +523,7 @@ def optimize(f):
         f.code = code
     consts, ndefs = {}, {}
     for ins in f.code:
-        for v in _defs_uses(ins)[0]:
+        for v in defs_uses(ins)[0]:
             ndefs[v.n] = ndefs.get(v.n, 0) + 1
         if ins[0] == "li":
             consts[ins[1].n] = ins[2]
@@ -545,27 +545,27 @@ def optimize(f):
     while True:
         uses = {}
         for ins in f.code:
-            for v in _defs_uses(ins)[1]:
+            for v in defs_uses(ins)[1]:
                 uses[v.n] = uses.get(v.n, 0) + 1
         before = len(f.code)
         f.code = [ins for ins in f.code
-                  if not (ins[0] in PURE and all(uses.get(v.n, 0) == 0 for v in _defs_uses(ins)[0]))]
+                  if not (ins[0] in PURE and all(uses.get(v.n, 0) == 0 for v in defs_uses(ins)[0]))]
         if len(f.code) == before:
             break
     defs = {}
     for ins in f.code:
-        for v in _defs_uses(ins)[0]:
+        for v in defs_uses(ins)[0]:
             defs[v.n] = defs.get(v.n, 0) + 1
     uses = {}
     for ins in f.code:
-        for v in _defs_uses(ins)[1]:
+        for v in defs_uses(ins)[1]:
             uses[v.n] = uses.get(v.n, 0) + 1
     out = []
     for ins in f.code:
         if ins[0] == "mov" and out:
             d, s = ins[1], ins[2]
             prev = out[-1]
-            pd = _defs_uses(prev)[0]
+            pd = defs_uses(prev)[0]
             if (len(pd) == 1 and pd[0] is s and defs.get(s.n) == 1 and uses.get(s.n) == 1
                     and prev[0] not in ("divmod", "slot") and s.cls == d.cls and s.wide == d.wide):
                 out[-1] = _redirect(prev, s, d)
@@ -586,7 +586,7 @@ def _hoist(f):
     code = f.code
     ndefs = {v.n: 1 for v in f.params}
     for ins in code:
-        for v in _defs_uses(ins)[0]:
+        for v in defs_uses(ins)[0]:
             ndefs[v.n] = ndefs.get(v.n, 0) + 1
     moved = True
     while moved:
@@ -594,27 +594,27 @@ def _hoist(f):
         where = {ins[1].n: i for i, ins in enumerate(code) if ins[0] == "label"}
         loops = {}
         for i, ins in enumerate(code):
-            for L in _targets(ins):
+            for L in targets(ins):
                 if where[L.n] <= i:
                     loops[where[L.n]] = max(loops.get(where[L.n], i), i)
         for h, e in sorted(loops.items(), key=lambda he: he[1] - he[0]):  # innermost first
             if any(h <= where[L.n] <= e for i, ins in enumerate(code) if not h <= i <= e
-                   for L in _targets(ins)):
+                   for L in targets(ins)):
                 continue  # entered by a jump
-            inside = {v.n for ins in code[h:e + 1] for v in _defs_uses(ins)[0]}
+            inside = {v.n for ins in code[h:e + 1] for v in defs_uses(ins)[0]}
             writes = any(ins[0] in WRITES for ins in code[h:e + 1])
             straight = True
             i = h + 1
             while i <= e:
                 ins = code[i]
-                d, u = _defs_uses(ins)
+                d, u = defs_uses(ins)
                 if ((ins[0] in HOISTABLE or (ins[0] == "load" and straight and not writes))
                         and len(d) == 1 and ndefs[d[0].n] == 1 and all(v.n not in inside for v in u)):
                     code.insert(h, code.pop(i))
                     h += 1
                     inside.discard(d[0].n)
                     moved = True
-                elif _targets(ins) or ins[0] in ("ret", "call"):
+                elif targets(ins) or ins[0] in ("ret", "call"):
                     straight = False
                 i += 1
             if moved:
@@ -722,7 +722,7 @@ class _Alloc:
         for i, ins in enumerate(code):
             if ins[0] == "label":
                 labels[ins[1].n] = i
-            d, u = _defs_uses(ins)
+            d, u = defs_uses(ins)
             for v in d:
                 defs.setdefault(v.n, []).append(i)
                 vregs[v.n] = v
@@ -737,7 +737,7 @@ class _Alloc:
                 raise AssertionError(f"{f.name}: {vregs[n]} is used but never defined")
         back = []
         for i, ins in enumerate(code):
-            for L in _targets(ins):
+            for L in targets(ins):
                 if L.n not in labels:
                     raise AssertionError(f"{f.name}: label {L} is never placed")
                 if labels[L.n] <= i:
@@ -796,7 +796,7 @@ class _Alloc:
             # register and worst in another operand's
             first = None
             if 0 <= s < len(code):
-                u = _defs_uses(code[s])[1]
+                u = defs_uses(code[s])[1]
                 if u and u[0].n in self.loc:
                     first = self.loc[u[0].n]
             crosses = any(s < c < e for c in self.calls)

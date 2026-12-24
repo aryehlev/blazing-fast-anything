@@ -227,6 +227,13 @@ impl Run<'_> {
         self.s.targets.iter().any(|t| t.function == f && !t.unprofiled && 2.0 * gain >= est_max(t))
     }
 
+    /// Whether to say why nothing was done about a function: next to a result, only if someone asked for it or it takes
+    /// time of its own.
+    fn worth_a_note(&self, f: &str, opts: &GoOpts) -> bool {
+        let verified = self.results.iter().any(|(_, e)| e.conclusion.decision == Decision::Verified);
+        !verified || !opts.focus.is_empty() || self.s.targets.iter().any(|t| t.function == f && (t.unprofiled || t.share >= 0.05))
+    }
+
     // ---------------------------------------------------------------- same
     /// A same-language edit by the configured model, then by an agent.
     fn same(&mut self, f: &str, also: &[String], opts: &GoOpts) -> Result<bool> {
@@ -367,12 +374,12 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
         let wanted = |t: &Target| t.native && (t.within.is_empty() || !opts.focus.is_empty());
         let native = |f: &&String| cfg.native.enabled && run.s.targets.iter().any(|t| &t.function == *f && wanted(t));
         let eligible: Vec<String> = focus.iter().filter(native).filter(|f| !done.contains(f) || !run.near_limit(f)).cloned().collect();
-        for f in focus.iter().filter(|f| mode == "port" && !eligible.contains(f)) {
-            run.notes.push(format!("{f}: {}", no_port(&run.s, f)));
-        }
         if !eligible.is_empty() {
             done.extend(run.port(&eligible)?);
         }
+        let left = focus.iter().filter(|f| mode == "port" && !eligible.contains(f) && run.worth_a_note(f, opts));
+        let notes: Vec<String> = left.map(|f| format!("{f}: {}", no_port(&run.s.targets, f))).collect();
+        run.notes.extend(notes);
     }
     if mode != "port" && has_editor {
         for f in &focus {
@@ -381,10 +388,11 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
             }
         }
     }
-    for f in focus.iter().filter(|_| mode != "port") {
+    let left: Vec<&String> = focus.iter().filter(|f| mode != "port" && run.worth_a_note(f, opts)).collect();
+    for f in left {
         let tried = run.results.iter().any(|(a, _)| a.focus.contains(f)) || run.kept.contains(f) || run.notes.iter().any(|n| n.starts_with(&format!("{f}: ")));
         if !tried {
-            let port = if mode == "auto" { format!("; {}", no_port(&run.s, f)) } else { String::new() };
+            let port = if mode == "auto" { format!("; {}", no_port(&run.s.targets, f)) } else { String::new() };
             run.notes.push(format!("{f}: no built-in edit applies{port}; `bfa prepare --focus` makes a workspace for an edit by hand"));
         }
     }
@@ -446,15 +454,36 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
     Ok(r.with_text(t))
 }
 
-/// Why a function cannot be ported.
-fn no_port(s: &Session, f: &str) -> String {
-    let why = s.targets.iter().find(|t| t.function == f).and_then(|t| t.native_reason.clone());
+/// Why a function is not ported.
+fn no_port(targets: &[Target], f: &str) -> String {
+    let target = targets.iter().find(|t| t.function == f);
+    if let Some(t) = target.filter(|t| t.native && !t.within.is_empty()) {
+        return format!("goes with the port of {}", t.within.join(", "));
+    }
+    let why = target.and_then(|t| t.native_reason.clone());
     let why = why.unwrap_or_else(|| "[native] enabled is off in bfa.toml".into());
     format!("not eligible for a native port ({})", why.lines().next().unwrap_or(""))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn why_a_function_is_not_ported() {
+        let target = |name: &str, native: bool, within: &[&str], why: Option<&str>| super::Target {
+            native,
+            within: within.iter().map(|x| x.to_string()).collect(),
+            native_reason: why.map(Into::into),
+            function: name.into(),
+            ..Default::default()
+        };
+        let targets =
+            [target("m.dot", true, &["m.solve"], None), target("m.text", false, &[], Some("line 3: a dict\nmore")), target("m.off", false, &[], None)];
+        let why = |f: &str| super::no_port(&targets, f);
+        assert_eq!(why("m.dot"), "goes with the port of m.solve");
+        assert_eq!(why("m.text"), "not eligible for a native port (line 3: a dict)");
+        assert_eq!(why("m.off"), "not eligible for a native port ([native] enabled is off in bfa.toml)");
+    }
+
     #[test]
     fn agent_presets() {
         assert_eq!(super::agent_command("claude")[..2], ["claude", "-p"]);

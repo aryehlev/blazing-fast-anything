@@ -33,7 +33,7 @@ such work out of a loop, and verifies them the same way.
 Ports work for Python, Ruby, JavaScript, PHP, Lua, R, Go, Java, C#, C, C++
 and Rust (see [Languages](#languages)), edits for these and TypeScript.
 [docs/COMPARISON.md](docs/COMPARISON.md) has the results of both tools on
-fast-anything's own examples.
+fast-anything's own examples and on 24 programs of pyperformance.
 
 Like fast-anything, BFA is meant to be driven from **Claude Code**: it ships
 as a plugin with an MCP server and skills (see
@@ -43,26 +43,27 @@ a terminal.
 ```
 $ bfa -C examples/python-kernels scan
   function                                  self   total est. max    replay  options
-  kernels.close_pairs                      59.4%   59.4%    2.47x  128+32    port (exact lowering)
-  kernels.scale_in_place                    1.4%    1.4%    1.01x  128+32    port (exact lowering)
-  kernels.count_eligible_bids               1.2%    1.2%    1.01x  128+32    port (exact lowering)
+  kernels.close_pairs                      61.6%   61.7%    2.61x  128+32    port (exact lowering)
+  workload.main                            16.7%   99.3%  136.91x    1+0     same-language only
+  kernels.count_eligible_bids               1.4%    1.4%    1.01x  128+32    port (exact lowering)
+  kernels.scale_in_place                    1.1%    1.1%    1.01x  128+32    port (exact lowering)
 
 $ bfa -C examples/python-kernels go
 ▶ kernels.close_pairs
-  gen0 43bd8774 lowering                            V3 123.84x [95% CI 121.28x–128.04x, ...]
-  gen0 70d4ce38 lowering:avx2                       V3 163.75x [95% CI 157.89x–174.88x, ...]
-  gen1 930bce15 lowering:avx2+asm:align64           V3 182.59x [95% CI 148.00x–199.21x, ...]
-  assembly edits: 4 tried, 4 correct, 0 clearly faster than the kernel they edit
-  kernels needing avx avx2: 4 correct, 3 clearly faster than the best kernel that needs less
-  lab winner 70d4ce38 lowering:avx2 at V3 Memory-safe
+  gen0 822d7cdf lowering                            V3 117.84x [95% CI 113.03x–123.52x, ...]
+  gen0 3d1651e9 lowering:avx2                       V3 177.50x [95% CI 167.26x–178.57x, ...]
+  gen1 ef6ac53e lowering:avx2+asm:align32           V3 179.21x [95% CI 171.41x–179.91x, ...]
+  assembly edits: 4 tried, 4 correct, 1 clearly faster than the kernel they edit
+  kernels needing avx avx2: 4 correct, 4 clearly faster than the best kernel that needs less
+  lab winner 3d1651e9 lowering:avx2 at V3 Memory-safe
 bundling 3 kernels into one attempt
-[verified] attempt a1 verified at V4 Integrated: bids 2.32x
-       bids: 2.32x [95% CI 1.77x–2.62x] vs bar 1.14x (noise 13.8%), the fastest of 7 runs: 0.2163s → 0.0930s
+[verified] attempt a1 verified at V4 Integrated: bids 2.33x
+       bids: 2.33x [95% CI 2.29x–2.37x] vs bar 1.03x (noise 0.7%), the fastest of 7 runs: 0.1393s → 0.0598s
 
 $ bfa -C examples/python-dedupe go
 built-in edit of catalog.unique_tags: a set beside out answers the search in line 18 (growing-list)
-[verified] attempt a1 verified at V4 Integrated: catalog 3.08x
-       catalog: 3.08x [95% CI 2.99x–3.27x] vs bar 1.06x (noise 5.9%), the fastest of 7 runs: 0.2243s → 0.0727s
+[verified] attempt a1 verified at V4 Integrated: catalog 2.90x
+       catalog: 2.90x [95% CI 2.87x–2.93x] vs bar 1.03x (noise 1.5%), 7 runs: 0.1414s → 0.0491s
 ```
 
 (One run each on a shared 4-core cloud VM with CPython 3.13. Left out: `scan`
@@ -71,11 +72,11 @@ others. The lab figures time the kernel against the Python function; the
 verified figures are whole-program times, including interpreter start-up.
 "est. max" is what the whole command could gain if the function took no time
 at all. It is an estimate by the profile, so a result can be a little above
-it, as in the dedupe example. In the port run, the lowering's vectorized inner
-loop is about 125x the Python function with two lanes (SSE2) and about 165x
-with four (AVX2). The AVX2 kernel was clearly faster, so it shipped, needing
-`avx avx2`; no assembly edit was clearly faster than the kernel it edits. The
-whole program gains less because the rest of it is still Python.)
+it. In the port run, the lowering's vectorized inner loop is about 120x the
+Python function with two lanes (SSE2) and about 175x with four (AVX2). The
+AVX2 kernel was clearly faster, so it shipped, needing `avx avx2`. Aligning
+its loop did not make it clearly faster still. The whole program gains less
+because the rest of it is still Python.)
 
 ## Languages
 
@@ -105,7 +106,13 @@ script and the glue are the language's own.
 | Rust 1.85+ | `global_asm!` in the crate itself (no build script) |
 
 Python functions need no type hints: BFA takes the types that every call of
-the workload passed, and the glue runs the original for any other.
+the workload passed, and the glue runs the original for any other. Nor do
+they have to be about plain numbers. A kernel can read and change the numbers
+in objects, tuples, lists of lists and `array`s, and the functions, methods
+and properties that it calls for them are worked in place. That is how
+number-heavy Python is usually written: of the seven such programs in
+pyperformance, six get 7 to 21 times faster
+([results](docs/COMPARISON.md#programs-from-pyperformance)).
 
 Every language has an example in `examples/<language>-kernels`. This is how
 much faster the whole program gets with the port that BFA makes and verifies
@@ -304,8 +311,9 @@ They take four things for granted:
 * TypeScript's annotations are true;
 * equal values have equal hashes, which every language with sets asks for.
 
-An edit can go where a port cannot: the script a program starts with, a
-method, a closure, a generic function, an ES module.
+An edit can go where a port cannot: a method, a closure, a generic function,
+an ES module, and in every language but Python the script a program starts
+with.
 
 ### How the lab searches assembly
 
@@ -481,7 +489,7 @@ How a language notices the edit decides what else turns a kernel off:
 
 | Language | The kernel is used while | So these run the original too |
 |---|---|---|
-| Python | the function compiles to the verified code | a second copy of a module, imported by another name or path |
+| Python | the function compiles to the verified code, and so do the functions and methods that its kernel has built in | a second copy of a module, imported by another name or path; an object of a subclass |
 | Ruby, PHP, Lua, R | its definition reads as verified (R: parses to the same function) | in Ruby, the older copy when a file is loaded again under a new module |
 | JavaScript | the exported function's source text is the verified one | bundled or minified code; calls inside the module by the function's own name |
 | Go | its text is the verified one; the ported file embeds itself in the binary (`go:embed`) for this | |
@@ -575,7 +583,7 @@ It then runs these checks:
    control, the same code, differ less. A gain that only the fastest runs have
    does not count.
 8. **Bugs in the program.** An edited function that BFA cannot call by itself
-   (a method, a closure, a function of the entry script) has no replay: it is
+   (a method, a closure, often a function of the entry script) has no replay: it is
    judged by what the program prints and writes, and by the tests. To see
    whether those would tell, BFA plants bugs in that function and runs the
    original with them. If nothing notices, the attempt is inconclusive.
@@ -736,7 +744,11 @@ Briefs and prompts never contain the held-out calls.
   `--profile-command` can rank functions.
 * Native ports cover numeric and byte kernels: arrays of integers or floats
   (lists, slices, typed arrays, tables: whatever the language has), byte
-  strings, and integer, float or boolean scalars.
+  strings, and integer, float or boolean scalars. In Python these may also be
+  in objects, tuples and lists of lists. Work on strings, dicts and sets,
+  generators, recursion, and functions that return a list or an object they
+  made stay as they are. So do methods of objects. In Python, though, a
+  function that calls them can be ported with the methods built in.
 * The assembly search is shallow. It covers loop alignment and the swaps of
   adjacent independent instructions in the innermost loop (x86-64 only), plus
   whatever a configured model writes. It is not a superoptimizer.
@@ -757,7 +769,8 @@ Briefs and prompts never contain the held-out calls.
 * The kernel ABI passes every argument in a register: at most 6
   integer or pointer registers on x86-64 and 8 on AArch64 (a sequence takes
   two, the result pointer one), and 8 float registers. A function that needs
-  more is not portable.
+  more is not portable. Python's kernels for objects get a block of memory
+  instead.
 * Assembly is checked by testing, not proven equivalent to the Python
   function. The gates are differential, edge, fuzz, held-out and guard-page
   testing, plus enumeration when the domain is finite. Guard pages catch
@@ -785,6 +798,10 @@ Briefs and prompts never contain the held-out calls.
   them, use a model, an agent or your own edit.
 * JavaScript ports go into CommonJS modules. ES modules and TypeScript are
   profiled and edited, not ported.
+* A kernel runs to its end. In Python and Ruby, the program's other threads wait
+  for it, and so does Ctrl-C.
+* A Python without the GIL (a free-threaded build) lays out its objects in
+  another way. Kernels refuse to load there, and the program runs its own code.
 * A port adds to the start of a program, because it checks its kernels before
   it uses them: 40 to 60 ms in Java and about 20 ms in C# (six and seven
   kernels, on a shared VM), a few ms in Python, Ruby, PHP, JavaScript and Lua,
@@ -819,6 +836,8 @@ skills/             the plugin's skills: profile, optimize, port, verify
 ```sh
 cargo test --release --workspace                 # unit tests + end-to-end (needs python3 and clang or cc, used as assembler)
 python3 adapters/python/tests/test_lowering.py   # differential tests of the lowering and the glue
+python3 adapters/python/tests/test_shapes.py     # Python's kernels for objects, tuples, nested lists and arrays
+python3 adapters/python/tests/test_tables.py     # every operator and use of a sequence, with edge values of every kind
 python3 adapters/tests/test_packs.py             # every language pack (or name some: ... test_packs.py lua go)
 python3 adapters/tests/test_profiles.py          # where a small program's time goes, in every language
 python3 adapters/tests/test_recipes.py           # the built-in edits, in every language that has them
@@ -845,6 +864,20 @@ through a freestanding assembly runner. It also checks the glue's guards:
 changed constants, shadowed builtins, domains, aliasing and reference
 counts.
 
+`test_shapes.py` does the same for the functions in `shaped.py`, which take
+objects, tuples and nested lists. A kernel is made for the kinds of things
+that the recorded calls passed, so the tests also put something else into
+every place of the arguments (`None`, another number, a subclass, a longer
+tuple), and change the helpers, methods, constants and classes that a kernel
+has built in. `kinds.py` and `sized.py` have small functions that turn on what
+kind of thing something is, and on how much memory a number asks for.
+
+`test_tables.py` writes some 4,600 small functions, one for each operator,
+built-in function and use of a sequence with each kind of operand. It makes
+kernels of those that have one (about 2,900), and compares them with Python on
+half a million combinations of edge values: the same result, the same
+exception, the same arguments afterwards.
+
 CI (`.github/workflows/ci.yml`) runs all of this on Linux x86-64, Linux
 AArch64, macOS on Apple Silicon and macOS on Intel, in three jobs a machine:
 
@@ -856,8 +889,10 @@ AArch64, macOS on Apple Silicon and macOS on Intel, in three jobs a machine:
   the job checks that its kernels run and that the workload's output is
   identical, and times it.
 
-The three jobs also use different versions of the languages: `engine` the
-newest, `languages` the oldest supported, `examples` common ones.
+The three jobs use different versions of the languages: `engine` the newest,
+`languages` the oldest supported, `examples` common ones. Python's object
+layouts differ between versions, so all three run `test_shapes.py` and
+`test_tables.py`.
 
 On each machine the lab measures its own kernels: on the Intel Mac, which
 has AVX2, the AVX2 lowering wins; on Apple Silicon, the Advanced SIMD one.

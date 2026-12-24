@@ -522,12 +522,13 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                 let cases = store.load_cases(&sid, function).unwrap_or_default();
                 let mut seeds = decode_cases(&cases.visible);
                 seeds.extend(decode_cases(&cases.held_out));
+                let contract = orig_rep.call("inspect", json!({"function": function}), 120).ok().and_then(|raw| finish_contract(cfg, function, raw).ok());
                 let mut rng = Rng::derive(cfg.proof.seed, function);
                 let mut generated = vec![];
                 if !seeds.is_empty() {
                     let mut budget = GENERATED_ELEMS;
                     for i in 0..cfg.proof.fuzz {
-                        let m = mutate_case(&seeds[i % seeds.len()], &mut rng);
+                        let m = mutate_case(&seeds[i % seeds.len()], &mut rng, any_number(contract.as_ref()));
                         let n = case_elems(&m);
                         if n <= budget {
                             budget -= n;
@@ -538,12 +539,12 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                 // Contract-typed edge and random cases, when the function has a
                 // contract: boundaries real workloads rarely reach.
                 let mut typed = vec![];
-                let contract = orig_rep.call("inspect", json!({"function": function}), 120).ok().and_then(|raw| finish_contract(cfg, function, raw).ok());
                 let mut small = vec![];
                 if let Some(c) = &contract {
                     let mut call = |method: &str, params: J| orig_rep.call(method, params, 300);
                     small = typed_calls(c, seeds.clone(), cfg.proof.seed, &mut call)?.small;
-                    let mut g = Generator::new(c, cfg.proof.seed ^ 0x7E57).near(&small);
+                    let kept = c.for_cases();
+                    let mut g = Generator::new(&kept, cfg.proof.seed ^ 0x7E57).near(&small);
                     let mut v = g.edge_corpus(cfg.native.lab.edge_cases.min(400));
                     v.extend(g.corpus(200, Mode::Random { max_len: cfg.native.lab.max_len }));
                     typed = cases_to_replay(c, quick_first(v), &mut call)?;
@@ -927,6 +928,11 @@ fn try_mutant(
     Ok(if caught { Tried::Caught } else { Tried::Survived })
 }
 
+/// Whether any number will do as an argument, for all that is known: none is the size of a list that takes all memory.
+fn any_number(contract: Option<&bfa_core::Contract>) -> bool {
+    contract.is_some_and(|c| c.sizes.is_empty() && !c.makes_memory())
+}
+
 /// A much larger corpus used only to tell equivalent mutants from a thin
 /// replay: contract-typed random and edge cases, or heavy fuzzing of the
 /// captured calls when there is no contract.
@@ -941,7 +947,8 @@ fn probe_cases(
     let (mut typed, mut mutated) = (vec![], vec![]);
     let mut rng = Rng::derive(cfg.proof.seed ^ 0x9B0B, function);
     if let Some(c) = contract {
-        let mut g = Generator::new(c, cfg.proof.seed ^ 0x9B0B).near(small);
+        let kept = c.for_cases();
+        let mut g = Generator::new(&kept, cfg.proof.seed ^ 0x9B0B).near(small);
         let mut v = g.edge_corpus(cfg.native.lab.edge_cases);
         v.extend(g.corpus(cfg.native.lab.differential_cases.max(1000), Mode::Random { max_len: cfg.native.lab.max_len }));
         typed = cases_to_replay(c, quick_first(v), &mut |method, params| rep.call(method, params, 300))?;
@@ -949,9 +956,9 @@ fn probe_cases(
     if !seeds.is_empty() {
         let mut budget = PROBE_ELEMS;
         for i in 0..(cfg.proof.fuzz * 8).max(256) {
-            let mut m = mutate_case(&seeds[i % seeds.len()], &mut rng);
+            let mut m = mutate_case(&seeds[i % seeds.len()], &mut rng, any_number(contract));
             if i % 3 == 0 {
-                m = mutate_case(&m, &mut rng);
+                m = mutate_case(&m, &mut rng, any_number(contract));
             }
             let n = case_elems(&m);
             if n <= budget {

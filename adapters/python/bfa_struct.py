@@ -57,6 +57,9 @@ ALWAYS, NEVER = "always", "never"
 
 COMPARE = {"Eq": operator.eq, "NotEq": operator.ne, "Lt": operator.lt, "LtE": operator.le, "Gt": operator.gt, "GtE": operator.ge}
 BITS = {"BitAnd": "and", "BitOr": "or", "BitXor": "xor"}
+METHODS = {"Add": "add", "Sub": "sub", "Mult": "mul", "Div": "truediv", "FloorDiv": "floordiv", "Mod": "mod", "Pow": "pow",
+           "MatMult": "matmul", "LShift": "lshift", "RShift": "rshift", "BitAnd": "and", "BitOr": "or", "BitXor": "xor"}
+RICH = {"Eq": "__eq__", "NotEq": "__ne__", "Lt": "__lt__", "LtE": "__le__", "Gt": "__gt__", "GtE": "__ge__"}
 FOLD = {"Add": operator.add, "Sub": operator.sub, "Mult": operator.mul, "Div": operator.truediv, "FloorDiv": operator.floordiv,
         "Mod": operator.mod, "LShift": operator.lshift, "RShift": operator.rshift, "BitAnd": operator.and_,
         "BitOr": operator.or_, "BitXor": operator.xor}
@@ -181,11 +184,12 @@ class Fn:
 
 class Var:
     """A variable or an attribute: its type over all runs, and its registers in this one."""
-    __slots__ = ("name", "ty", "checked", "regs", "flag", "run", "const", "nonneg", "passing")
+    __slots__ = ("name", "ty", "checked", "regs", "flag", "run", "const", "nonneg", "passing", "attribute")
 
-    def __init__(self, name, passing=False):
+    def __init__(self, name, passing=False, attribute=False):
         self.name = name
         self.passing = passing      # of an expression: read at once, and never again
+        self.attribute = attribute  # a call may change it
         self.ty = None
         self.checked = False        # may be read before it is set
         self.regs = self.flag = None
@@ -244,7 +248,7 @@ class Table:
     def __init__(self, box, at, shape):
         self.box, self.at, self.shape = box, at, shape
         self.cols = []              # [(path in the item, type or pool key)]
-        self.nodes = []             # paths of what the kernel does not read, but knows the kind of
+        self.nodes = []             # paths of what the kernel gets, whose kind the glue checks
         self.mut = [False, False]
         self.n = self.i = self.f = None
 
@@ -364,6 +368,8 @@ class StructLowerer(Lowerer):
         self.once()
         if self.changed or self.failed or self.unknown:
             raise self.failed or Unsupported("the types of its variables do not settle")
+        args = flat_args(self.layout, self.result in NUMBERS)
+        self.sizes, self.kept = Sizes(self.f, [n for _, n in args], self.block_args).of([n for n, _ in shapes.Layout(self.layout).flat()])
         A.optimize(self.f)
         return self.m.emit()
 
@@ -528,6 +534,12 @@ class StructLowerer(Lowerer):
     def cell_var(self, path):
         return self.objects[path[:-1]].vars[path[-1][1:]]
 
+    def nodes(self, table):
+        """The parts of a table's items whose kind the glue has to check: not those that it goes through to reach others."""
+        deeper = [sub for sub, _ in table.cols] + table.nodes
+        deeper += [sub for (at, sub), names in self.inherits.items() if at == table.at and sub is not None and names]
+        return [list(sub) for sub in table.nodes if not any(len(p) > len(sub) and p[:len(sub)] == sub for p in deeper)]
+
     def make_layout(self):
         """What the kernel takes: the parts of the arguments that the last run looked at, in the order of the shapes."""
         order = {}
@@ -561,7 +573,7 @@ class StructLowerer(Lowerer):
                 ki, kf = self.strides(leaf)
                 out.append({"is": "table", "at": list(path), "box": leaf.box,
                             "cols": [[list(sub), SCALAR_TYPE.get(ty) or list(ty)] for sub, ty in leaf.cols],
-                            "nodes": [list(sub) for sub in leaf.nodes], "mut": list(leaf.mut),
+                            "nodes": self.nodes(leaf), "mut": list(leaf.mut),
                             "names": [name(path, "_n"), name(path, "_i") if ki else None, name(path, "_f") if kf else None]})
             elif leaf[0] in ("scalar", "cell"):
                 out.append({"is": leaf[0], "at": list(path), "type": SCALAR_TYPE[leaf[1]], "names": [name(path)]})
@@ -667,7 +679,7 @@ class StructLowerer(Lowerer):
                 inherited += [[x["class"], a] for a in x["attrs"] if [x["class"], a] not in inherited]
             if "at" in x and x["at"][0].startswith("@") and x["at"][0] not in places:
                 places.append(x["at"][0])
-            for path in [x.get("at", [])[1:]] + [p for p, _ in x.get("cols", ())]:
+            for path in [x.get("at", [])[1:], x.get("item") or ()] + [p for p, _ in x.get("cols", ())] + x.get("nodes", []):
                 strings.update(p[1:] for p in path if type(p) is str)
         functions = []
         for fn in self.used_fns[1:]:
@@ -819,7 +831,7 @@ class StructLowerer(Lowerer):
         return self.of_regs(iter([f.li(0) if c == I else f.lf(0.0) for c in self.classes(ty)]), ty)
 
     # ------------------------------------------------------- variables
-    def registers(self, var, attribute=False):
+    def registers(self, var):
         if var.run != self.run:
             f = self.f
             var.run = self.run
@@ -828,11 +840,11 @@ class StructLowerer(Lowerer):
             self.varregs.update(r.n for r in var.regs)
             if var.ty == INT and var.nonneg:
                 self.nonneg.add(var.regs[0].n)
-            if attribute:
+            if var.attribute:
                 self.slotregs.update(r.n for r in var.regs)
         return var
 
-    def set_var(self, var, value, node, what, attribute=False):
+    def set_var(self, var, value, node, what):
         v, ty = self.force(value, node)
         if ty == LOOP:
             self.fail(node, f"{what} holds an iterator")
@@ -852,7 +864,7 @@ class StructLowerer(Lowerer):
         if to == INT and var.nonneg and v.n not in self.nonneg:
             var.nonneg = False
             self.learn()
-        self.registers(var, attribute)
+        self.registers(var)
         f = self.f
         for d, s in zip(var.regs, self.regs_of(self.convert(v, ty, to, node), to)):
             f.mov(d, s)
@@ -922,6 +934,9 @@ class StructLowerer(Lowerer):
         if ty[0] == "tuple" and self.waits(ty):
             v = [self.force(x, node) for x in v]
             return v, ("tuple", tuple(t for _, t in v))
+        if ty[0] == "item" and self.item_shape(v) == "none":
+            self.got(value)
+            return None, NONE
         if ty == MADE:
             return self.stored(v)
         if ty != LAZY:
@@ -982,6 +997,34 @@ class StructLowerer(Lowerer):
                 self.leaves[at] = new
                 self.learn()
         return self.leaves[at]
+
+    def got(self, value):
+        """The code gets this part of the arguments (LAZY, or an item of a table): the glue sees to it that it is there, and of
+        the same kind as in the recorded calls, if it was the same in all of them. Its shape."""
+        v, ty = value
+        s = v.shape if ty == LAZY else self.item_shape(v)
+        if isinstance(s, list) and s[0] == "object":
+            self.plain_class(shapes.deref(s[1]))
+        if ty == LAZY:
+            self.leaf(v.at, lambda: ("node",))
+        else:
+            self.touched.add((id(v.table), v.sub, "node"))
+            if v.sub not in v.table.nodes:
+                v.table.nodes.append(v.sub)
+                self.learn()
+        return s
+
+    def kind_of(self, value, node):
+        """What a part of the arguments is, as the first word of its shape: something is decided by it."""
+        v, ty = value
+        s = self.got(value)
+        kind = s[0] if isinstance(s, list) else s
+        if ty == LAZY and kind in ("any", "none", "ref"):
+            self.force(value, node)         # exactly that one, or it fails
+        elif kind in ("any", "ref"):
+            what = "not the same kind of value in every item" if kind == "any" else "a function, class or module"
+            self.fail(node, f"`{self.at(v.table.at + ('[...]',) + v.sub)}` is {what}")
+        return kind
 
     def new_root(self, box, elem, at, node):
         if box in ("list", "items"):
@@ -1050,8 +1093,8 @@ class StructLowerer(Lowerer):
     def described(self, cls, name, node):
         """The same for an attribute of the class's objects: what is there must not have a way of its own to be read."""
         has, x = self.class_value(cls, name, node)
-        if has and hasattr(type(x), "__get__") and not isinstance(x, (types.FunctionType, property, staticmethod, classmethod,
-                                                                      types.MemberDescriptorType)):
+        if has and (hasattr(type(x), "__get__") or hasattr(type(x), "__set__")) \
+                and not isinstance(x, (types.FunctionType, property, staticmethod, classmethod, types.MemberDescriptorType)):
             self.fail(node, f"{cls.__name__}.{name} is a {type(x).__name__}")
         return has, x
 
@@ -1085,7 +1128,9 @@ class StructLowerer(Lowerer):
                     self.touched.add(v.at + ("." + name,))
                 return self.get_var(v.vars[name], node)
             if v.shape is not None and name in v.shape[2]:
-                return Lazy(v.shape[2][name], v.at + ("." + name,)), LAZY
+                part = Lazy(v.shape[2][name], v.at + ("." + name,)), LAZY
+                self.got(part)
+                return part
             if has:
                 self.inherited((v, ty), cls, name)
                 return self.unbound(x, node, f"{cls.__name__}.{name}")
@@ -1125,11 +1170,11 @@ class StructLowerer(Lowerer):
         if not v.cls.__dictoffset__ and not isinstance(c, types.MemberDescriptorType):
             self.fail(node, f"a {v.cls.__name__} has no place for `{name}`")
         if name not in v.vars:
-            var = v.vars[name] = Var(f"{v.cls.__name__}_{name}")
+            var = v.vars[name] = Var(f"{v.cls.__name__}_{name}", attribute=True)
             self.learn()
             if v.at is not None:
                 s = v.shape[2].get(name)
-                if s not in SHAPE_TYPE:
+                if not isinstance(s, str) or s not in SHAPE_TYPE:
                     self.fail(node, f"stores to `{self.at(v.at)}.{name}`, which is not a number")
                 var.ty, var.const, var.nonneg = SHAPE_TYPE[s], None, False
                 self.leaves[v.at + ("." + name,)] = ("cell", var.ty)
@@ -1140,7 +1185,7 @@ class StructLowerer(Lowerer):
         x = self.force(x, node)
         if v.at is not None and x[1] != var.ty:
             self.fail(node, f"stores {self.say(x[1])} to `{self.at(v.at)}.{name}`, which held {self.say(var.ty)}")
-        self.set_var(var, x, node, f"`{v.cls.__name__}.{name}`", attribute=True)
+        self.set_var(var, x, node, f"`{v.cls.__name__}.{name}`")
 
     def python_value(self, x, node, what):
         """An object that is there before the kernel runs, as a value."""
@@ -1172,7 +1217,7 @@ class StructLowerer(Lowerer):
         """(True, number) if the value is a constant."""
         v, ty = value
         if ty in (INT, FLOAT, BOOL) and v.n in self.known:
-            return True, self.known[v.n]
+            return True, {INT: int, FLOAT: float, BOOL: bool}[ty](self.known[v.n])      # int(True) is in the register of True
         return False, None
 
     # -- tables: lists of things that are not numbers
@@ -1248,17 +1293,22 @@ class StructLowerer(Lowerer):
         else:
             if not isinstance(s, list) or s[0] != "object":
                 self.fail(node, f"`{part[1:]}` of an item of a list that is not an object")
-            cls = self.plain_class(shapes.deref(s[1]))
+            whole = item, ("item", item.table, item.sub)
+            self.got(whole)
+            cls = shapes.deref(s[1])
             has, x = self.described(cls, part[1:], node)
             if has and isinstance(x, property):
-                return self.call_function(x.fget, [(item, ("item", item.table, item.sub))], {}, node, self_of=cls)
+                return self.call_function(x.fget, [whole], {}, node, self_of=cls)
             if part[1:] not in s[2]:
                 if has:
-                    self.inherited((item, ("item", item.table, item.sub)), cls, part[1:])
+                    self.inherited(whole, cls, part[1:])
                     return self.unbound(x, node, f"{cls.__name__}{part}")
                 self.fail(node, f"not every {cls.__name__} has `{part[1:]}`")
             s = s[2][part[1:]]
-        return self.item_value(Item(item.table, item.k, item.ki, item.kf, item.sub + (part,)), s)
+        value = self.item_value(Item(item.table, item.k, item.ki, item.kf, item.sub + (part,)), s)
+        if type(part) is str and value[1][0] == "item":
+            self.got(value)
+        return value
 
     def set_item_part(self, item, part, x, node):
         s = self.item_shape(item)
@@ -1428,13 +1478,14 @@ class StructLowerer(Lowerer):
             self.unset(var)
             has, x = self.class_value(cls, name, node)
             if has and type(x) in (int, float, bool):       # what it has until it gets its own
-                self.set_var(var, self.number(x, node), node, f"`{cls.__name__}.{name}`", attribute=True)
+                self.set_var(var, self.number(x, node), node, f"`{cls.__name__}.{name}`")
         value = (obj, ("object", obj))
         has, init = self.class_value(cls, "__init__", node)
         if init is not object.__init__:
             if not isinstance(init, types.FunctionType):
                 self.fail(node, f"{cls.__name__}.__init__ is not an ordinary function")
-            self.call_function(init, [value] + args, kwargs, node, self_of=cls)
+            if self.call_function(init, [value] + args, kwargs, node, self_of=cls)[1] != NONE:
+                self.fail(node, f"{cls.__name__}.__init__ returns something")
         elif args or kwargs:
             self.fail(node, f"{cls.__name__}() takes no arguments")
         return value
@@ -1525,11 +1576,11 @@ class StructLowerer(Lowerer):
         op, t = type(s.op).__name__, s.target
         if isinstance(t, ast.Name):
             left = self.hold(self.need(self.lookup(t.id, t), t), s.value)
-            self.set_name(t.id, self.binop(op, left, self.expr(s.value), s.value, s), s)
+            self.set_name(t.id, self.updated(op, left, self.expr(s.value), s.value, s), s)
         elif isinstance(t, ast.Attribute):
             base, name = self.value(t.value), self.scopes[-1].fn.attr(t.attr)
             left = self.hold(self.need(self.get_attr(base, name, t), t), s.value)
-            self.set_attr(base, name, self.binop(op, left, self.expr(s.value), s.value, s), s)
+            self.set_attr(base, name, self.updated(op, left, self.expr(s.value), s.value, s), s)
         elif isinstance(t, ast.Subscript) and not isinstance(t.slice, ast.Slice):
             base = self.hold(self.value(t.value), t.slice, s.value)
             key = self.hold(self.value(t.slice), s.value)
@@ -1540,7 +1591,7 @@ class StructLowerer(Lowerer):
                 self.set_element(v, at, self.binop(op, left, self.expr(s.value), s.value, s), s)
             else:
                 left = self.hold(self.need(self.get_item((v, ty), key, t), t), s.value)
-                self.set_item((v, ty), key, self.binop(op, left, self.expr(s.value), s.value, s), s)
+                self.set_item((v, ty), key, self.updated(op, left, self.expr(s.value), s.value, s), s)
         else:
             self.fail(s, "unsupported target of an assignment")
 
@@ -1826,7 +1877,7 @@ class StructLowerer(Lowerer):
                 right = self.value(right)
                 if k == len(node.ops) - 1:
                     known = self.compare_jump(type(op).__name__, left, right, when, L, node)
-                    out = known if out == NEVER or known == NEVER else None
+                    out = known if out == NEVER or known == (NEVER if when else ALWAYS) else None
                     break
                 right = self.fresh(self.force(right, node), True)
                 known = self.compare_jump(type(op).__name__, left, right, False, skip if when else L, node)
@@ -1878,9 +1929,10 @@ class StructLowerer(Lowerer):
             f.place(skip)
             return None
         cls = self.class_of((v, ty), node)
-        for name in ("__bool__", "__len__"):
-            if self.class_value(cls, name, node)[0]:
-                return self.truth_jump(self.call_method((v, ty), name, [], node), when, L, node)
+        if self.class_value(cls, "__bool__", node)[0]:
+            return self.jump(self.told((v, ty), "__bool__", [], node), when, L)
+        if self.class_value(cls, "__len__", node)[0]:
+            return self.truth_jump(self.length((v, ty), node), when, L, node)
         return self.jump(True, when, L)
 
     def compare_jump(self, op, left, right, when, L, node):
@@ -1952,17 +2004,44 @@ class StructLowerer(Lowerer):
             if t is not None:
                 return self.negated(t) if op == "NotEq" else t
         if ta[0] in ("object", "item"):
-            name = "__" + {"Eq": "eq", "NotEq": "ne", "Lt": "lt", "LtE": "le", "Gt": "gt", "GtE": "ge"}[op] + "__"
-            has, x = self.class_value(self.class_of((a, ta), node), name, node)
-            if has and isinstance(x, types.FunctionType):
-                return self.truth(self.call_method((a, ta), name, [(b, tb)], node), node)
-            if has and x is getattr(object, name) and tb == NONE and op in ("Eq", "NotEq"):
+            name, cls = RICH[op], self.class_of((a, ta), node)
+            other = self.class_of((b, tb), node) if tb[0] in ("object", "item") else None
+            if other not in (None, cls) and issubclass(other, cls):     # Python asks the more special one first
+                self.fail(node, f"compares a {cls.__name__} with a {other.__name__}, which is one, too")
+            _, x = self.class_value(cls, name, node)
+            if isinstance(x, types.FunctionType):
+                return self.told((a, ta), name, [(b, tb)], node)
+            if op == "NotEq" and x is object.__ne__ and self.class_value(cls, "__eq__", node)[1] is not object.__eq__:
+                return self.negated(self.told((a, ta), "__eq__", [(b, tb)], node))
+            if op in ("Eq", "NotEq") and x is getattr(object, name) and tb == NONE:
                 return op == "NotEq"
         self.fail(node, f"compares {self.say(ta)} with {self.say(tb)}")
+
+    def told(self, value, name, args, node):
+        """What a method says that has to answer with a bool: one, or the register of one."""
+        v, ty = self.need(self.call_method(value, name, args, node), node)
+        if ty != BOOL:
+            self.fail(node, f"a `{name}` that gives {self.say(ty)}")
+        known, c = self.value_known((v, ty))
+        return c if known else v
+
+    def length(self, value, node):
+        """len() of an object."""
+        v, ty = self.as_int(*self.need(self.call_method(value, "__len__", [], node), node))
+        if ty != INT:
+            self.fail(node, f"a `__len__` that gives {self.say(ty)}")
+        if v.n not in self.nonneg:
+            v = self.f.copy(v)
+            self.f.bri("lt", v, 0, self.fb)         # ValueError
+            self.nonneg.add(v.n)
+        return v, INT
 
     def same_item(self, x, y, node):
         """`x is y or x == y`, as sequences compare their items: a nan may be the same object, which only Python knows."""
         x, y = self.force(x, node), self.force(y, node)
+        for _, ty in (x, y):
+            if ty[0] in ("object", "item"):
+                self.fail(node, f"looks for or compares {self.say(ty)} in a sequence")
         if x[1] in (FLOAT, MIX) and y[1] in (FLOAT, MIX):
             v = x[0] if x[1] == FLOAT else x[0][0]
             if not self.value_known((v, FLOAT))[0]:
@@ -1981,18 +2060,30 @@ class StructLowerer(Lowerer):
 
     def identical(self, left, right, node):
         """`left is right`"""
+        for x, y in ((left, right), (right, left)):
+            if self.nothing(y):
+                self.force(y, node)
+                return self.absent(x, node)
         (a, ta), (b, tb) = self.opened(left, node), self.opened(right, node)
-        if tb != NONE and ta == NONE:
-            a, ta, b, tb = b, tb, a, ta
-        if tb == NONE:
-            return a[0] if ta[0] == "opt" else ta == NONE
-        if ta[0] == tb[0] == "static":
+        if ta[0] == tb[0] == "static" and not isinstance(a, str) and not isinstance(b, str):
             return a is b
         if ta[0] == tb[0] == "object" and a is b:
             return True
         if BOOL in (ta, tb) and ta in NUMBERS and tb in NUMBERS and MIX not in (ta, tb):
             return ta == tb and self.compare("Eq", (a, ta), (b, tb), node)
         self.fail(node, f"`is` with {self.say(ta)} and {self.say(tb)}")
+
+    def nothing(self, value):
+        """Whether a value was None in every call."""
+        v, ty = value
+        return ty == NONE or ty == LAZY and v.shape == "none" or ty[0] == "item" and self.item_shape(v) == "none"
+
+    def absent(self, value, node):
+        """`value is None`: a bool, or the register of one."""
+        v, ty = value
+        if ty == LAZY or ty[0] == "item":
+            return self.kind_of(value, node) == "none"
+        return v[0] if ty[0] == "opt" else ty == NONE
 
     def contains(self, seq, x, node):
         """`x in seq`"""
@@ -2014,8 +2105,13 @@ class StructLowerer(Lowerer):
                 return y in v
         if ty[0] in ("seq", "row"):
             x = self.need(x, node)
-            if x[1] not in NUMBERS:
+            of_bytes = self.box_of(ty) in ("bytes", "bytearray")
+            if of_bytes:
+                x = self.as_int(*x)
+            if x[1] not in NUMBERS or of_bytes and x[1] != INT:
                 self.fail(node, f"looks for {self.say(x[1])} in {self.say(ty)}")
+            if of_bytes:
+                f.bri("ugt", x[0], 255, self.fb)        # Python raises an exception
             t, k = f.var(I, "found"), f.var(I, "k")
             top, end = f.label(), f.label()
             f.li(0, d=t)
@@ -2083,6 +2179,7 @@ class StructLowerer(Lowerer):
         if ty[0] == "item":
             s = self.item_shape(v)
             if s[0] == "tuple":
+                self.got(value)
                 items = [self.item_part(v, k, node) for k in range(len(s[1]))]
                 return items, ("tuple", tuple(t for _, t in items))
         return (v, ty) if ty[0] == "tuple" else self.force((v, ty), node)
@@ -2152,7 +2249,10 @@ class StructLowerer(Lowerer):
         f = self.f
         if isinstance(e.op, ast.Not):
             return self.bool_value(self.settle(lambda L: self.branch(e, False, L)), e)
-        v, ty = self.as_int(*self.expr(e.operand))
+        v, ty = self.expr(e.operand)
+        if isinstance(e.op, ast.Invert) and ty == BOOL:
+            self.fail(e, "`~` of a bool: Python warns about it")
+        v, ty = self.as_int(v, ty)
         known, c = self.value_known((v, ty))
         if ty in NUMBERS and isinstance(e.op, ast.UAdd):
             return v, ty
@@ -2266,7 +2366,9 @@ class StructLowerer(Lowerer):
             place = shapes.global_place(fn.globals["__name__"], name)
             if place not in self.shapes:
                 self.shapes[place] = shapes.observe(x, self.names)
-            return Lazy(self.shapes[place], (place,)), LAZY
+            part = Lazy(self.shapes[place], (place,)), LAZY
+            self.got(part)
+            return part
         self.note("global", fn, name, x)
         return self.python_value(x, node, f"`{name}`")
 
@@ -2420,13 +2522,23 @@ class StructLowerer(Lowerer):
             return self.power(left, right, node) if op == "Pow" else self.arithmetic(op, left, right, node)
         if op == "Add" and ta[0] == tb[0] == "tuple":
             return a + b, ("tuple", ta[1] + tb[1])
-        name = {"Add": "add", "Sub": "sub", "Mult": "mul", "Div": "truediv", "FloorDiv": "floordiv", "Mod": "mod", "Pow": "pow"}.get(op)
-        if name:
-            for me, other, way in ((left, right, ""), (right, left, "r")):
-                if me[1][0] in ("object", "item") \
-                        and self.class_value(self.class_of(me, node), f"__{way}{name}__", node)[0]:
-                    return self.call_method(me, f"__{way}{name}__", [other], node)
+        c, d = (self.class_of(x, node) if x[1][0] in ("object", "item") else None for x in (left, right))
+        name, back = f"__{METHODS[op]}__", f"__r{METHODS[op]}__"
+        first = c is not None and self.class_value(c, name, node)[0]
+        second = d not in (None, c) and self.class_value(d, back, node)[0]
+        if first and second and issubclass(d, c) and self.class_value(d, back, node)[1] is not self.class_value(c, back, node)[1]:
+            first = False           # Python asks the more special one first, if it has its own way
+        if first or second:
+            return self.call_method(left, name, [right], node) if first else self.call_method(right, back, [left], node)
         self.fail(node, f"operator {op} on {self.say(ta)} and {self.say(tb)}")
+
+    def updated(self, op, left, right, right_node, node):
+        """What `left op= right` puts in left's place."""
+        if left[1][0] in ("object", "item"):
+            cls, name = self.class_of(left, node), f"__i{METHODS[op]}__"
+            if self.class_value(cls, name, node)[0]:
+                self.fail(node, f"{cls.__name__} has a `{name}`")
+        return self.binop(op, left, right, right_node, node)
 
     def arithmetic(self, op, left, right, node):
         """a op b for two numbers"""
@@ -2610,33 +2722,25 @@ class StructLowerer(Lowerer):
         v, ty = value
         if ty == MADE:
             return KINDS[v.box.partition(":")[0]]
-        if ty == LAZY:
-            s = v.shape
-            kind = s[0] if isinstance(s, list) else s
-            if kind == "any":
-                self.force(value, node)     # fails
+        if ty == LAZY or ty[0] == "item":
+            s, kind = v.shape if ty == LAZY else self.item_shape(v), self.kind_of(value, node)
             if kind == "ref":
                 return type(shapes.deref(s[1]))
-            self.leaf(v.at, lambda: ("node",))
             return shapes.deref(s[1]) if kind == "object" else KINDS[kind]
         if ty[0] == "object":
             return v.cls
         if ty[0] == "static":
             return type(v)
-        if ty[0] == "item":
-            s = self.item_shape(v)
-            self.touched.add((id(v.table), v.sub, "node"))
-            if v.sub not in v.table.nodes:
-                v.table.nodes.append(v.sub)
-                self.learn()
-            return tuple if s[0] == "tuple" else shapes.deref(s[1])
         if ty[0] in ("seq", "row", "table"):
-            box = next(iter(ty[1])).box if ty[0] == "seq" else self.pools[ty[1]].box if ty[0] == "row" else v.box
-            return KINDS[box.partition(":")[0]]
+            return KINDS[(self.box_of(ty) or v.box).partition(":")[0]]
         out = tuple if ty[0] == "tuple" else {INT: int, FLOAT: float, BOOL: bool, NONE: type(None)}.get(ty)
         if out is None:
             self.fail(node, f"the class of {self.say(ty)}")
         return out
+
+    def box_of(self, ty):
+        """The kind of a sequence of numbers: "list", "tuple", "bytes", "bytearray" or "array:<type code>"; else None."""
+        return next(iter(ty[1])).box if ty[0] == "seq" else self.pools[ty[1]].box if ty[0] == "row" else None
 
     def method(self, base, name, node):
         """What `base.name(...)` calls, and what it gets as its first argument, or None."""
@@ -2721,7 +2825,7 @@ class StructLowerer(Lowerer):
             self.nonneg.add(n.n)
             return n, INT
         if ty[0] in ("object", "item"):
-            return self.call_method((v, ty), "__len__", [], node)
+            return self.length((v, ty), node)
         self.fail(node, f"len() of {self.say(ty)}")
 
     def b_abs(self, args, kwargs, node):
@@ -2749,11 +2853,12 @@ class StructLowerer(Lowerer):
             self.fail(node, f"{fn}() with these arguments is not supported")
         if len(args) == 1:
             v, ty = self.opened(args[0], node)
-            if ty[0] in ("seq", "row"):
+            if ty[0] in ("seq", "row") and v.root.elem != MIX:
                 r = v.root
                 return self.reduce_seq(fn, {"ptr": v.ptr, "len": v.len, "elem": r.elem, "width": r.width}, node)
             if ty[0] != "tuple" or not v:
-                self.fail(node, f"{fn}() of {self.say(ty)}")
+                mixed = ty[0] in ("seq", "row")
+                self.fail(node, f"{fn}() of {'a list of ints and floats' if mixed else self.say(ty)}")
             args = v
         vals = [self.need(a, node) for a in args]
         if any(t not in NUMBERS or t == BOOL for _, t in vals):
@@ -2875,7 +2980,14 @@ class StructLowerer(Lowerer):
                 self.fail(node, "isinstance() of something that may be None")
             whole, part = (issubclass(t, tuple(classes)) for t in (int, float))
             return self.number(whole, node) if whole == part else (v[1] if whole else self.negated(v[1]), BOOL)
-        return self.number(issubclass(self.class_of(value, node), tuple(classes)), node)
+        cls = self.class_of(value, node)
+        if cls.__module__ != "builtins":
+            if self.class_value(cls, "__class__", node)[1] is not object.__dict__["__class__"]:
+                self.fail(node, f"{cls.__name__} has its own `__class__`")
+            for c in classes:
+                if type(c) is not type:
+                    self.fail(node, f"isinstance() of a {cls.__name__} with {c.__name__}, which decides itself what is one")
+        return self.number(issubclass(cls, tuple(classes)), node)
 
     def b_type(self, args, kwargs, node):
         value, = self.only(args, kwargs, node, 1)
@@ -3011,13 +3123,19 @@ class StructLowerer(Lowerer):
         value, = self.only(args, kwargs, node, 1)
         v, ty = self.as_int(*self.need(value, node)) if value[1] != MADE else value
         if ty == INT:
+            if v.n not in self.nonneg:
+                self.f.bri("lt", v, 0, self.fb)         # unlike [0] * n
             return self.repeated(Made(node, "bytearray", [self.number(0, node)]), (v, ty), node)
         return self.copy_of(value, "bytearray", node)
 
     def copy_of(self, value, box, node):
         """A new sequence with the items of another."""
-        loop = self.loop_over(value, node)
-        seq = self.memory(node, box, None, loop.n, value[1])
+        v, ty = self.opened(value, node)
+        boxes = {box, self.box_of(ty) or ""}
+        if boxes & {"bytes", "bytearray"} and any(b.startswith("array:") and b != "array:B" for b in boxes):
+            self.fail(node, f"{box.partition(':')[0]}() of {self.say(ty)} copies its bytes, not its items")
+        loop = self.loop_over((v, ty), node)
+        seq = self.memory(node, box, v.root.elem if ty[0] in ("seq", "row") else None, loop.n, ty)
         self.count_loop(seq[0].len, lambda k: self.set_element(seq[0], k, loop.at(k), node))
         return seq
 
@@ -3119,6 +3237,126 @@ class StructLowerer(Lowerer):
         if ty[0] == "seq":
             return [r for r in ty[1] if r.at is None]
         return [ty[1]] if ty[0] == "object" and ty[1].at is None else []
+
+
+class Sizes:
+    """What decides how much memory a kernel makes. The original makes as much, and more: with any number a test may make up,
+    that would be gigabytes."""
+    MOST, EXPONENT = 64, 12         # made-up numbers may be as large: for n and n ** 3 numbers, and for 1 << n
+    POWER, LESS = 1, 2              # how a value goes into another: as an exponent, so that less of it is left
+    NEAR = 1 << 15                  # a division by less leaves enough of a huge number
+    STEADY = {"mov", "neg", "not", "neg_ovf", "i2f", "f2i", "fbits", "ibits", "fun", "set", "seti", "fset", "divmod", "load",
+              "and", "or", "xor", "shr", "sar"}
+
+    def __init__(self, f, names, block):
+        self.f, self.block, self.names = f, block, names
+        self.given = {} if block else {v.n: n for v, n in zip(f.params, names)}
+        self.defs, self.stores, self.places, self.far = {}, [], {}, {}
+        for k, ins in enumerate(f.code):
+            for v in A.defs_uses(ins)[0]:
+                self.defs.setdefault(v.n, []).append((k, ins))
+            if ins[0] == "store":
+                self.stores.append(ins)
+            elif ins[0] == "label":
+                self.places[ins[1].n] = k
+
+    def argument(self, ins):
+        """The name of the kernel's argument that an instruction loads from the block, if it does."""
+        return self.names[ins[6] // 8] if self.block and ins[0] == "load" and ins[3].n == self.f.params[0].n else None
+
+    def owners(self, v, seen=None):
+        """Whose memory an address is in: arguments, or "" for the kernel's own."""
+        seen = set() if seen is None else seen
+        out = {self.given[v.n]} if v.n in self.given else set()
+        if v.n not in seen:
+            seen.add(v.n)
+            for _, ins in self.defs.get(v.n, ()):
+                if ins[0] in ("slot", "call"):
+                    out.add("")
+                elif self.argument(ins):
+                    out.add(self.argument(ins))
+                elif ins[0] != "load":
+                    for x in A.defs_uses(ins)[1]:
+                        out |= self.owners(x, seen)
+        return out
+
+    def small(self, v):
+        """Whether a value is a small constant: a huge number divided by it is still huge, and what is left over is small."""
+        return all(ins[0] == "li" and 0 < ins[2] < self.NEAR for _, ins in self.defs.get(v.n, [(0, ("none",))]))
+
+    def parts(self, v):
+        """[(where, instruction, [(what goes into the value, how)], arguments it comes from)]"""
+        out = [(-1, ("param",), [], [self.given[v.n]])] if v.n in self.given else []
+        for k, ins in self.defs.get(v.n, ()):
+            op, how, names = ins[0], 0, []
+            uses = A.defs_uses(ins)[1]
+            if self.argument(ins):
+                uses, names = [], [self.argument(ins)]
+            elif op == "load":
+                at = self.owners(ins[3])
+                uses, names = [s[6] for s in self.stores if self.owners(s[2]) & at], [n for n in at if n]
+            elif op == "call":
+                how = self.POWER
+            elif op == "shifti" and ins[1] != "shl" and 1 << ins[4] >= self.NEAR \
+                    or op == "alui" and ins[1] == "and" and not 0 <= ins[4] < self.NEAR \
+                    or op == "alu" and ins[1] == "and" and not (self.small(ins[3]) or self.small(ins[4])) \
+                    or op == "divmod" and not self.small(ins[5]):
+                how = self.LESS
+            uses = [(u, how) for u in uses]
+            if op == "shift":
+                uses = [(ins[3], 0), (ins[4], self.POWER)] if ins[1] == "shl" else [(ins[3], self.LESS), (ins[4], 0)]
+            out.append((k, ins, uses, names))
+        return out
+
+    def reach(self, v):
+        """{the values that go into this one: how}, and {argument: how}."""
+        if v.n not in self.far:
+            values, names, todo = {}, {}, [(v, 0)]
+            while todo:
+                x, how = todo.pop()
+                if x.n in values and values[x.n] | how == values[x.n]:
+                    continue
+                how = values[x.n] = values.get(x.n, 0) | how
+                for _, _, uses, of in self.parts(x):
+                    todo += [(u, how | more) for u, more in uses]
+                    for n in of:
+                        names[n] = names.get(n, 0) | how
+            self.far[v.n] = values, names
+        return self.far[v.n]
+
+    def grows(self, v):
+        """Where in the code a value is made of itself so that it grows with every round of a loop, and not by a step."""
+        out = []
+        for k, ins, uses, _ in self.parts(v):
+            again = [u for u, _ in uses if v.n in self.reach(u)[0]]
+            kind = ins[1] if ins[0] in ("alu", "alui", "shift", "shifti", "ovf", "ovfi", "fop") else ins[0]
+            if again and kind not in self.STEADY and not (kind in ("add", "sub") and len(again) == 1):
+                out.append(k)
+        return out
+
+    def of(self, params):
+        """({parameter: how large made-up numbers for it may be}, {parameter: "all" of it, or its "length", stays as in real
+        calls})"""
+        code, found, kept = self.f.code, {}, {}
+        jumps = [(self.places[L.n], k) for k, ins in enumerate(code) for L in A.targets(ins) if self.places[L.n] < k]
+        for ins in code:
+            if ins[0] != "call" or ins[1][0] != "malloc":
+                continue
+            values, names = self.reach(ins[3][0])
+            for n, how in names.items():
+                found[n] = found.get(n, 0) | how
+            for n in values:
+                v = A.V(I, n)
+                for k in self.grows(v):
+                    kept.update(self.reach(v)[1])
+                    for x in [x for top, end in jumps if top <= k <= end for x in code[top:end + 1]]:
+                        if x[0] in ("br", "bri", "fbr"):
+                            for u in A.defs_uses(x)[1]:
+                                kept.update(self.reach(u)[1])
+        stay = {p: "all" if p in kept else "length" for p in params if p in kept or p + "_len" in kept}
+        sizes = {p: {"most": self.EXPONENT if found[p] & self.POWER else self.MOST, "huge": not found[p] & self.LESS}
+                 for p in params if p in found and stay.get(p) != "all"}
+        return sizes, stay
 
 
 def in_block(args):

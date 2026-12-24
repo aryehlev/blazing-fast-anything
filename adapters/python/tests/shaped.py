@@ -126,6 +126,143 @@ def nested(node, x):
     return node.value
 
 
+# --------------------------------------------------------------- what things are
+class Shape:
+    """Some of what its objects have comes from the class."""
+    sides = 0
+
+    def __init__(self, width, label=None, inner=None):
+        self.width, self.label, self.inner = width, label, inner
+
+    @property
+    def doubled(self):
+        return 2
+
+    def __bool__(self):
+        return self.width > 0.0
+
+
+class Square(Shape):
+    sides = 4
+
+
+class Tag:
+    __slots__ = ("value", "after")
+    WORTH = 5
+
+    def __init__(self, value, after=None):
+        self.value, self.after = value, after
+
+    @property
+    def cost(self):
+        return 7
+
+    def twice(self):
+        return 2
+
+
+def present(shapes, pairs, one):
+    """None or something else: objects in a list, parts of tuples, attributes, an argument."""
+    n = 0
+    for s in shapes:
+        if s is not None:
+            n += 1
+        if s.label is None:
+            n += 10
+        if s.inner is not None:
+            n += 100
+    for a, b in pairs:
+        if a is None:
+            n += 1000
+        if b is not None and b.value is not None:
+            n += 10000
+    return n if one is None else -n
+
+
+def by_class(shapes, tags):
+    """Takes everything from the classes: no look at any of the objects."""
+    total = 0
+    for s in shapes:
+        total += s.sides * s.doubled
+    for t in tags:
+        total += t.WORTH * t.cost + t.twice()
+    return total
+
+
+def sorts(shapes, pairs, one):
+    """Classes, truth and lengths."""
+    n = 0
+    for s in shapes:
+        if isinstance(s, Shape):
+            n += 1
+        if type(s) is Square:
+            n += 10
+        if s:
+            n += 100
+    for p in pairs:
+        n += 1000 * len(p)
+        if p:
+            n += 10000
+    return -n if isinstance(one, float) else n
+
+
+def left_alone(pairs, shapes, one):
+    """Gets what it does not use."""
+    n = 0
+    for a, b in pairs:
+        n += 1
+    for s in shapes:
+        inner = s.inner         # noqa: F841
+        n += 1
+    spare = one.label           # noqa: F841
+    return n
+
+
+class Length:
+    """Operators in a class ..."""
+
+    def __init__(self, m):
+        self.m = m
+
+    def __add__(self, other):
+        return Length(self.m + other.m)
+
+    def __radd__(self, other):
+        return Length(other - self.m)
+
+    def __mul__(self, k):
+        return Length(self.m * k)
+
+    __rmul__ = __mul__
+
+    def __eq__(self, other):
+        return self.m == other.m
+
+    def __lt__(self, other):
+        return self.m < other.m
+
+    def __len__(self):
+        return 3
+
+
+class Exact(Length):
+    """... and in one made of it: its own way to be added goes first."""
+
+    def __radd__(self, other):
+        return Length(other.m * 100.0 + self.m)
+
+
+def operators(a, b, k):
+    total = 0.0
+    for _ in range(k):
+        total += (a + b).m + (b + a).m + (2.0 * a).m
+        if a != a * 1.0:
+            total += 0.5
+        if a < a * 2.0:
+            total += len(b)
+    return total
+
+
 # --------------------------------------------------------------- lists in lists, tuples
 def eliminate(m):
     """Gaussian elimination with row swaps on a list of rows; returns the determinant."""
@@ -402,6 +539,41 @@ def add_to_rows(rows, xs, by):
     return xs[0]
 
 
+def windows(pairs, width):
+    """Memory of its own, of sizes that nothing says before, made again in each round."""
+    total = 0.0
+    for start, factor in pairs:
+        if start + width > 1000:
+            break
+        window = [0.0] * (width + start)
+        for k in range(len(window)):
+            window[k] = factor * k
+        again = list(window)
+        marks = bytearray(start)
+        marks[-1] = 7
+        again[0] += marks[-1] + len(array.array("q", [1]) * start)
+        total += again[0] - window[-1]
+    return total
+
+
+class Switch:
+    def __init__(self, level, on):
+        self.level, self.on = level, on
+
+
+def switches(panel, xs, limit):
+    """Flags that change: of an object, and of those in a list."""
+    n = 0
+    for x in xs:
+        if x.level > limit and not x.on:
+            x.on = True
+            n += 1
+        elif x.on:
+            x.on = x.level == limit
+    panel.on = n > 1 and not panel.on
+    return panel.on
+
+
 def area(corner, width=2.0, height=3.0):
     """Two defaults."""
     x, y = corner
@@ -440,6 +612,11 @@ def calls(rng):
         "inside_circle": [(20,), (1,), (300,), (0,)],
         "move": [([Particle(x, v, 1.0 + i) for i, (x, v) in enumerate(zip(fs(n), fs(n)))], 0.5, 6.0) for n in (4, 1, 0, 9)],
         "nested": [(Node(1.5, Node(2.5)), 2.0), (Node(-1.0, Node(0.5)), 0.0)],
+        "present": [([Shape(x, None, Tag(1)) for x in fs(n)], [(None, Tag(1.5))] * n, None) for n in (3, 1, 0, 4)],
+        "by_class": [([Square(x) for x in fs(n)], [Tag(1)] * n) for n in (3, 1, 0, 4)],
+        "sorts": [([Square(x) for x in fs(n)], [(Tag(1), None, 2)] * n, 2.5) for n in (3, 1, 0, 4)],
+        "left_alone": [([(Tag(1), "a")] * n, [Square(x, inner=Tag(2)) for x in fs(n)], Shape(1.0, "b")) for n in (3, 1, 0, 4)],
+        "operators": [(Length(x), Exact(y), n) for x, y, n in zip(fs(4), fs(4), (3, 1, 0, 9))],
         "eliminate": [([fs(n) for _ in range(n)],) for n in (1, 3, 4, 6)] + [([[0.0, 0.0], [0.0, 0.0]],)],
         "rows_total": [([ints(n) for n in (3, 0, 5)],), (shared_rows(),), ([],), ([[]],)],
         "bump_rows": [([ints(n) for n in (3, 1, 5)], 2), (shared_rows(), -7), ([[1]], 5)],
@@ -463,6 +640,8 @@ def calls(rng):
         "whole_or_not": [([(i, x, on and i % 2 == 0) for i, x in enumerate(fs(n))],) for n, on in ((5, True), (3, True), (4, False), (0, True), (9, True))],
         "strides": [((0, 10), 3), ((0, (1 << 63) - 1), 1 << 62), ((10, -5), -4), ((-(1 << 63), 5), 1 << 62), ((3, 3), 1), ((0, 5), 0)],
         "add_to_rows": [([ints(n) for n in (3, 1, 5)], ints(4), 2), ([ints(2)], ints(2), -1), ([], [5], 1)],
+        "windows": [([(k, x) for k, x in enumerate(fs(n), 1)], w) for n, w in ((3, 2), (1, 40), (0, 1), (5, 0))] + [([(1, 2.0), (0, 1.0)], 3)],
+        "switches": [(Switch(0.0, n > 2), [Switch(x, i % 3 == 0) for i, x in enumerate(fs(n))], 0.5) for n in (6, 2, 0, 1, 9)],
         "area": [((0.5, 1.0),), ((0.0, 0.0), 5.0), ((1.0, 2.0), 1.5, 2.5)],
         "zipped": [(ints(4), [(x, -x) for x in ints(5)], 2.5), ([], [], 0.0), (ints(2), [(1, 2), (3, 4)], -1.0)],
     }

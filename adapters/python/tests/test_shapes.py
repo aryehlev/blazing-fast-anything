@@ -9,12 +9,14 @@ their parts are the same objects have to be what Python makes of them, and most 
 qemu-aarch64, ld.lld and the AArch64 C runtime the AArch64 kernels run too.
 
 Then what a kernel takes for granted changes: helpers, methods, constants, built-in names, defaults, the classes of
-arguments. The original must run from that moment on.
+arguments. The original must run from that moment on. And something else is put in every place of the arguments: None, other
+numbers, another class, a longer tuple. Whatever a kernel decides by the kind of a thing, its glue has to have looked at.
 
 BFA_CASES (60) variations of each function; BFA_NO_QEMU=1 leaves out the AArch64 runs.
 """
 
 import array
+import contextlib
 import copy
 import ctypes
 import enum
@@ -24,6 +26,7 @@ import math
 import os
 import random
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -44,7 +47,9 @@ import bfa_replay  # noqa: E402
 import bfa_shapes as shapes  # noqa: E402
 import bfa_small  # noqa: E402
 import bfa_struct  # noqa: E402
+import kinds  # noqa: E402
 import shaped  # noqa: E402
+import sized  # noqa: E402
 from test_lowering import ARCH, CLANG_TARGETS, HOST, LANE_F, OS, Kernel, QemuKernel, build, qemu_ready  # noqa: E402
 
 CASES = int(os.environ.get("BFA_CASES", "60"))
@@ -617,6 +622,168 @@ class Boundary(unittest.TestCase):
         for x in v if type(v) in (list, tuple) else (shapes.attributes(v) or {}).values() if not isinstance(v, (bytes, bytearray, array.array)) else ():
             self.objects(x, seen)
         return list(seen.values())
+
+
+class Other:
+    """Something else, with any attributes."""
+
+    def __init__(self, **attrs):
+        self.__dict__.update(attrs)
+
+
+class Items(list):
+    pass
+
+
+class Few(tuple):
+    pass
+
+
+class Whole(int):
+    pass
+
+
+class Real(float):
+    pass
+
+
+def alternatives(v):
+    """What to put in the place of v: something of every kind, and what is nearly the same."""
+    out = [None, 0, 1, 3, True, 0.0, 1.5, math.nan, "a", b"a", (), (1, 2), (1.0, 2.0), (None, None), [], [1], [2.5], [[1]], [None],
+           Other(), len, int]
+    t = type(v)
+    if t in (tuple, list):
+        out += [v[:-1], v + v[-1:], v + t([None]), (list if t is tuple else tuple)(v), (Few if t is tuple else Items)(v)]
+    elif t in (int, bool):
+        out += [-v, v + 1, bool(v), int(v), Whole(v), v * 1.0]
+    elif t is float:
+        out += [-v, v + 1, Real(v), int(v) if math.isfinite(v) else 0]
+    elif t is array.array:
+        out += [array.array({"d": "f"}.get(v.typecode, "h"), [1, 2, 3]), v[:-1], list(v)]
+    elif t in (bytes, bytearray):
+        out += [bytearray(v) if t is bytes else bytes(v), v[:-1], list(v)]
+    elif not callable(v) and shapes.attributes(v):
+        attrs = shapes.attributes(v)
+
+        def made(cls, attrs):
+            x = object.__new__(cls)
+            for a, y in attrs.items():
+                object.__setattr__(x, a, y)
+            return x
+        out += [made(type(t.__name__, (t,), {}), attrs), Other(**attrs)]
+        out += [made(t, {a: y for a, y in attrs.items() if a != one}) for one in attrs]
+    return out
+
+
+def places(v, path=(), depth=4):
+    """The ways to every place in a value; of a list, to its first and last item."""
+    if path:
+        yield path
+    if depth and type(v) in (tuple, list):
+        for k in range(len(v)) if type(v) is tuple or not path else sorted({0, len(v) - 1} if v else ()):
+            yield from places(v[k], path + (k,), depth - 1)
+    elif depth and v is not None and not callable(v) and type(v).__module__ != "builtins" and not isinstance(v, array.array):
+        for a, x in (shapes.attributes(v) or {}).items():
+            yield from places(x, path + (a,), depth - 1)
+
+
+def put(v, path, change):
+    """v, with something else in the place that the path leads to."""
+    if not path:
+        return change(v)
+    step, rest = path[0], path[1:]
+    if isinstance(step, str):
+        object.__setattr__(v, step, put(getattr(v, step), rest, change))
+        return v
+    if type(v) is tuple:
+        return v[:step] + (put(v[step], rest, change),) + v[step + 1:]
+    v[step] = put(v[step], rest, change)
+    return v
+
+
+class Slow(BaseException):
+    pass
+
+
+@contextlib.contextmanager
+def at_most(seconds):
+    """Stop Python code that takes longer."""
+    def stop(*_):
+        raise Slow
+    was = signal.signal(signal.SIGALRM, stop)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, was)
+
+
+class Kinds(unittest.TestCase):
+    """What a kernel decides by the kinds of things, its glue looks at in every call."""
+
+    def test_small_functions(self):
+        self.small_functions(kinds)
+
+    def test_sizes(self):
+        """What says how much memory a function takes is no number to make up."""
+        lab = self.small_functions(sized)
+        self.assertEqual(set(sized.SIZES), set(sized.CASES))
+        for name, (sizes, kept) in sized.SIZES.items():
+            with self.subTest(function=name):
+                c = lab.contract(name)
+                self.assertEqual({n: (x["most"], x["huge"]) for n, x in c.get("sizes", {}).items()}, sizes)
+                self.assertEqual(c["structure"], kept)
+
+    def small_functions(self, module):
+        lab = Lab(module, {n: [copy.deepcopy(a) for a in c[0]] for n, c in module.CASES.items()}, TMP.name)
+        self.assertEqual(sorted(module.CASES), sorted(n for n, f in vars(module).items() if isinstance(f, types.FunctionType) and n != "fun"))
+        for name, (seen, others, has) in module.CASES.items():
+            with self.subTest(function=name):
+                try:
+                    native, ext, fn = lab.bound(name)
+                except ValueError as e:
+                    self.assertFalse(has, e)
+                    self.assertRegex(str(e), r"line \d+: ")        # a reason, not an error in the lowering
+                    continue
+                self.assertTrue(has)
+                for k, args in enumerate(seen + others):
+                    want = outcome(fn, copy.deepcopy(args))
+                    self.assertEqual(outcome(native, copy.deepcopy(args)), want, f"call {k}")
+                    if k < len(seen):
+                        self.assertEqual(ext.stats(), (k + 1, 0), f"call {k}")
+                self.in_every_place(native, fn, seen[0])
+        return lab
+
+    def test_other_kinds_in_every_place(self):
+        calls = shaped.calls(random.Random(SEED))
+        for name in shaped.NAMES:
+            with self.subTest(function=name):
+                native, ext, fn = LAB.bound(name)
+                before = ext.stats()[0]
+                self.in_every_place(native, fn, max(calls[name][:3], key=lambda args: len(list(places(args)))))
+                self.assertGreater(ext.stats()[0], before + 20)
+
+    def in_every_place(self, native, fn, args):
+        for path in places(args):
+            def at(k, path=path):
+                return put(copy.deepcopy(tuple(args)), path, lambda v: alternatives(v)[k])
+            holds = args
+            for step in path:
+                holds = getattr(holds, step) if isinstance(step, str) else holds[step]
+            for k in range(len(alternatives(holds))):
+                try:
+                    with at_most(0.5):
+                        want = outcome(fn, at(k))
+                except Slow:
+                    continue
+                self.reset()
+                got = outcome(native, at(k))
+                self.reset()
+                self.assertEqual(got, want, f"{fn.__name__}: at {path}, {alternatives(holds)[k]!r}")
+
+    def reset(self):
+        shaped.with_default.__defaults__[0][:] = [0, 2]
 
 
 class Color(enum.Enum):

@@ -227,6 +227,8 @@ def step(v, s):
 def exactly(v, shape):
     """`v`, if it is of the kind that the shape says."""
     kind = shape[0] if isinstance(shape, list) else shape
+    if kind in ("any", "ref"):
+        return v            # that it is there is all that matters
     want = deref(shape[1]) if kind == "object" else {"list": list, "tuple": tuple, "items": tuple, "array": array.array, "int": int,
                                                      "float": float, "bool": bool, "str": str, "bytes": bytes,
                                                      "bytearray": bytearray, "none": type(None)}.get(kind)
@@ -302,9 +304,11 @@ class Layout:
         {"is": "seq", "at": path, "box": B, "type": T, "mut": b, "names": [n]}
         {"is": "table", "at": path, "box": B, "cols": [[path in the item, type or row pool], ...], "mut": [i, f],
          "nodes": [path in the item, ...], "names": [count, whole numbers and rows, floats] (null: none of them)}
+                                                                        nodes: parts of that kind, as below
         {"is": "rows", "box": B, "type": T, "mut": b, "names": [places, numbers]}
         {"is": "ret", "type": T, "count": n, "names": [n]}              numbers of a result that is a tuple
         {"is": "node", "at": path, "names": []}                         something of that kind: nothing else of it matters
+                                                                        (of "any" kind, or "ref": something is there)
         {"is": "none", "at": path, "names": []}                         None
         {"is": "ref", "at": path, "ref": R, "names": []}                that very function, class or module
         {"is": "class", "at": path, "item": path in an item or null, "class": C, "attrs": [a, ...], "names": []}
@@ -559,7 +563,9 @@ class Layout:
             return out
         if kind == "ref":
             return deref(s[1])
-        return {"int": 0, "float": 0.0, "bool": False, "str": ""}.get(kind) if isinstance(kind, str) else None
+        if kind == "array":
+            return array.array(s[1])
+        return {"int": 0, "float": 0.0, "bool": False, "str": "", "bytes": b"", "bytearray": bytearray(), "list": [], "items": ()}.get(kind)
 
     def after(self, env, pools, result):
         """The values of the parameters a kernel changes, once the original has run on what `build` made."""

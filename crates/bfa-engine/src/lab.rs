@@ -444,7 +444,7 @@ impl Lab {
             seeds: typed.small,
             waited: Duration::ZERO,
         };
-        let c = ks.contract.clone();
+        let c = ks.contract.for_cases();
         let edge = varied(&ks.seeds, Generator::new(&c, v.seed ^ 0xED6E).near(&ks.seeds).edge_corpus(v.edge_cases));
         self.add_corpus(&mut ks, "edge", quick_first(edge));
         let lanes = varied(&ks.seeds, Generator::new(&c, v.seed ^ 0x1A7E).near(&ks.seeds).lane_corpus(v.edge_cases));
@@ -476,7 +476,7 @@ impl Lab {
         let rid = format!("rand-{g}");
         let fid = format!("fuzz-{g}");
         if !ks.corpora.contains_key(&rid) {
-            let (c, seeds) = (ks.contract.clone(), ks.seeds.clone());
+            let (c, seeds) = (ks.contract.for_cases(), ks.seeds.clone());
             let mut gen = Generator::new(&c, v.seed.wrapping_add(g as u64 * 0x9E37_79B9)).near(&seeds);
             let rand = varied(&seeds, (0..v.differential_cases).map(|_| gen.case(Mode::Random { max_len: v.max_len })));
             let mut fuzz = vec![];
@@ -766,7 +766,7 @@ impl Lab {
         let v = self.v();
         // Held-out differential: a fresh seed no generator has ever seen.
         if !ks.corpora.contains_key("heldout") {
-            let c = ks.contract.clone();
+            let c = ks.contract.for_cases();
             let mut gen = Generator::new(&c, v.seed.rotate_left(29) ^ 0xD1B5_4A32_D192_ED03).near(&ks.seeds);
             let cases = varied(&ks.seeds, (0..v.final_cases).map(|_| gen.case(Mode::Random { max_len: v.max_len * 2 })));
             self.add_corpus(ks, "heldout", quick_first(cases));
@@ -1147,8 +1147,11 @@ impl Lab {
                 t.helpers = worked_in.filter_map(|f| Some(format!("{}.{}", f["module"].as_str()?, f["name"].as_str()?))).collect();
             }
             Err(e) => {
+                // The adapter's error names the function first.
+                let why = format!("{e:#}");
+                let own = why.split_once(&format!("{}: ", t.function)).map(|(_, own)| own.to_string());
                 t.native = false;
-                t.native_reason = Some(format!("{e:#}"));
+                t.native_reason = Some(own.unwrap_or(why));
             }
         }
     }

@@ -607,6 +607,7 @@ mod tests {
             compare: ComparePolicy::default(),
             block: false,
             structure: BTreeMap::new(),
+            sizes: BTreeMap::new(),
             approved: vec![],
             source: String::new(),
             adapter: serde_json::Value::Null,

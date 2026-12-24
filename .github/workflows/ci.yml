@@ -119,6 +119,9 @@ jobs:
       - name: Kernels for objects, tuples, nested lists and arrays against Python
         if: ${{ !cancelled() }}
         run: python3 adapters/python/tests/test_shapes.py
+      - name: Every operator, built-in function and use of a sequence against Python
+        if: ${{ !cancelled() }}
+        run: python3 adapters/python/tests/test_tables.py
       - name: Every language pack by itself
         if: ${{ !cancelled() && matrix.part != 'examples' }}
         run: python3 adapters/tests/test_packs.py

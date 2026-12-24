@@ -290,6 +290,40 @@ replace. So:
 * timings are compared in two ways, by rounds and by the fastest runs, because
   the machines that people measure on are busy.
 
+### Phase 1i — number-heavy Python as people write it (done)
+
+The next test was one that BFA had not been made for: 24 programs of
+pyperformance ([COMPARISON.md](COMPARISON.md#programs-from-pyperformance)). It
+could do nothing for any of them. Seven are loops over numbers, the very thing
+that ports are for. But the numbers lie in objects, tuples and lists of lists,
+the loops call small functions and methods, and the hot function often stands in
+the script that is started. Six of the seven are 7 to 21 times as fast now:
+
+* **Arguments of any shape.** The recorded calls say what the arguments look
+  like. A second lowering for Python runs the function in the abstract with
+  that shape, works the functions, methods, properties and operators that it
+  calls in place, and leaves loops over numbers. Its kernel gets the numbers in
+  flat arrays; the glue takes the arguments apart and puts back what changed.
+* **Nothing taken for granted.** The glue compares the shape on every call, and
+  sees whether each function, constant, class and built-in name that the kernel
+  has built in is still the same. If not, the original runs.
+* **The right function.** The profile says who calls whom, and BFA ports the
+  outermost function whose kernel has the others built in.
+* **Scripts.** A function of the script that is started can be ported, if the
+  script has an `if __name__ == "__main__":`.
+* **Memory.** A made-up number for the `n` in `[0.0] * n` means gigabytes. The
+  contract names such parameters, and generated cases stay small there, or so
+  large that no memory is found at once.
+* **Tested against Python** by a systematic table of every operator, built-in
+  function and use of a sequence, with edge values of every kind, and by putting
+  other kinds of things into every place of the arguments. While this was
+  written, also by functions made at random, and the tests themselves by bugs
+  planted in the lowering and the glue, which they had to notice.
+
+What is still missing for such programs: ports of methods, lists that grow and
+shrink, lists and objects that a function makes and returns, iterators kept in
+variables, and vector code.
+
 ### Phase 2 — breadth and stronger evidence
 * More built-in edits, each with the same precondition as the present ones:
   every mention of the list is understood.
@@ -300,8 +334,8 @@ replace. So:
   Primary metric: **false-accept rate** (must be 0 on the bug corpus);
   secondary: speedup and search cost. Every new gate or generator is evaluated
   against it.
-* Richer types: str, dict/struct-of-arrays, NumPy / buffer-protocol arrays
-  (zero-copy), tuples as multi-return.
+* Richer types: str, dict, NumPy / buffer-protocol arrays (zero-copy), and
+  objects, tuples and nested lists in languages other than Python.
 * Proof backends beyond enumeration: bounded model checking of the kernel's
   assembly (lifted to an SMT model) against the lowering's IR, SMT for
   loop-free kernels. Proof results feed V5 with stated assumptions.

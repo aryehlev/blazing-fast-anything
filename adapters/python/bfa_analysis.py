@@ -431,7 +431,8 @@ def structured(lw, module, root):
         "facts": facts,
         "signature": called_with,
         "block": lw.block_args,
-        "structure": layout.structure(),
+        "structure": {**lw.kept, **{n: "all" if lw.kept.get(n) == "all" else how for n, how in layout.structure().items()}},
+        **({"sizes": lw.sizes} if lw.sizes else {}),
         "source": textwrap.dedent(lw.root.text),
         "adapter": {
             "module": module.__name__,

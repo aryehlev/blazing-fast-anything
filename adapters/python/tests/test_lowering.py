@@ -194,7 +194,8 @@ class Kernel:
     """Calls a kernel through ctypes with the kernel ABI."""
 
     CT = {"bigint": ctypes.c_int64, "f64": ctypes.c_double, "bool": ctypes.c_bool}
-    ELEM = {"bigint": ctypes.c_int64, "i64": ctypes.c_int64, "i32": ctypes.c_int32, "f64": ctypes.c_double, "u8": ctypes.c_uint8}
+    ELEM = {"bigint": ctypes.c_int64, "i64": ctypes.c_int64, "i32": ctypes.c_int32, "f64": ctypes.c_double, "u8": ctypes.c_uint8,
+            "bool": ctypes.c_bool}
 
     def __init__(self, lib, contract):
         self.c = contract
@@ -257,8 +258,8 @@ def qemu_ready():
 class QemuKernel:
     """Runs an AArch64 Linux kernel under qemu-user on a batch of cases.
 
-    The runner is generated assembly with its own _start (no C runtime): a
-    table holds each case's x0-x7 and d0-d7, a loop loads them, calls the
+    The runner is generated assembly with its own _start; the C library is there
+    for what kernels call. A table holds each case's x0-x7 and d0-d7, a loop loads them, calls the
     kernel and stores the status, and the statuses, results and mutated
     buffers are written to stdout with one write system call."""
 
@@ -302,7 +303,7 @@ class QemuKernel:
                         items = [f"\t.quad\t{hex(struct.unpack('<Q', struct.pack('<d', x))[0])}" for x in v]
                         width = 8
                     else:
-                        items = [f"\t.byte\t{x}" for x in v]
+                        items = [f"\t.byte\t{int(x)}" for x in v]
                         width = 1
                     if not v:
                         xs += ["0", "0"]
@@ -362,7 +363,7 @@ class QemuKernel:
             objs.append(src + ".o")
         lib = os.path.join(QEMU_ROOT, "lib")
         subprocess.run(["ld.lld", "-o", exe, *objs, "-dynamic-linker", "/lib/ld-linux-aarch64.so.1", "-L", lib,
-                        "-l:libm.so.6"], check=True, capture_output=True, text=True)
+                        "-l:libm.so.6", "-l:libc.so.6"], check=True, capture_output=True, text=True)
         p = subprocess.run(["qemu-aarch64", "-L", QEMU_ROOT, exe], capture_output=True, timeout=600)
         if p.returncode != 0 or len(p.stdout) != size:
             raise AssertionError(f"AArch64 runner failed (exit {p.returncode}, {len(p.stdout)}/{size} bytes): "
@@ -379,7 +380,7 @@ class QemuKernel:
             if off is not None:
                 raw = buf[off:off + 8]
                 res = {"bigint": lambda b: struct.unpack("<q", b)[0], "f64": lambda b: struct.unpack("<d", b)[0],
-                       "bool": lambda b: b[0]}[ret](raw)
+                       "bool": lambda b: bool(b[0])}[ret](raw)
             mv = []
             for moff, elem, ln in muts:
                 if moff is None:
@@ -389,7 +390,7 @@ class QemuKernel:
                 elif elem == "f64":
                     mv.append(list(struct.unpack_from(f"<{ln}d", buf, moff)))
                 else:
-                    mv.append(list(buf[moff:moff + ln]))
+                    mv.append([bool(x) if elem == "bool" else x for x in buf[moff:moff + ln]])
             out.append((st, res, mv))
         return out
 

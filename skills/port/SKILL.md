@@ -11,11 +11,15 @@ counterpart in the other languages.
 
 1. Start from a scan (`bfa:profile`). A target shows `native: true` when its
    types fit the kernel ABI: arrays of integers or floats, byte strings, and
-   integer, float or bool scalars. `lowerable: true` means BFA can lower it
-   exactly, straight to assembly (no C and no compiler in between). If the
-   time is in I/O or in callees, say so: a port will not help. In a language
-   without type annotations, the reason a function is not lowerable may be a
-   missing type comment: offer to add it.
+   integer, float or bool scalars. In Python the numbers may also be in
+   objects, tuples, lists of lists and `array`s. The project's own functions,
+   methods and properties that such a function calls become part of its
+   kernel, so port the function that BFA names, not the small ones it calls.
+   `lowerable: true` means BFA can lower it exactly, straight to assembly (no
+   C and no compiler in between). If the time is in I/O or in calls that no
+   kernel can take in, say so: a port will not help. In a language without
+   type annotations, the reason a function is not lowerable may be a missing
+   type comment: offer to add it.
 2. Call `bfa_contract` with the function to see what a kernel must preserve:
    its types, facts with their provenance, and any developer domain.
 3. Call `bfa_go` with `port: true` and the `focus`. It runs the lab search

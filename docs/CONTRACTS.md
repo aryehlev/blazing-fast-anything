@@ -58,7 +58,56 @@ float_ulps = 4
 
 With the Python adapter, domain and equal-length restrictions are **enforced
 by the boundary glue**: calls outside them run the original. They narrow where
-native code applies; they never make the program wrong.
+native code applies; they never make the program wrong. Where the kernel's
+parameters are parts of the arguments (next section), they are named as the
+contract names them (`A_height`).
+
+### Arguments that are not numbers
+
+A Python function may take objects, tuples, lists of lists and arrays, and
+call other functions of the project. Its kernel gets the numbers in them, and
+the contract is the kernel's. This is the one of an LU factorization, whose
+matrix is an object with a list of rows (some fields left out):
+
+```json
+{
+  "function": "run_benchmark.LU_factor",
+  "params": [
+    {"name": "A_data_n", "type": "bigint"},
+    {"name": "A_data_i", "type": "mut_slice<bigint>"},
+    {"name": "A_height", "type": "bigint"},
+    {"name": "A_width", "type": "bigint"},
+    {"name": "pivot", "type": "mut_slice<i32>"},
+    {"name": "array_d_rows", "type": "slice<bigint>"},
+    {"name": "array_d_f64", "type": "mut_slice<f64>"}
+  ],
+  "returns": "void",
+  "block": true,
+  "structure": {"A_data_n": "all", "A_data_i": "all", "array_d_rows": "all", "array_d_f64": "length"},
+  "adapter": {
+    "called_with": "(A: ArrayList(data: list[array('d')], height: int, width: int), pivot: array('i')) -> None"
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `block` | there are more arguments than registers, so the kernel gets the address of a block with one 8-byte word for each. `bfa contract` lists the words by their offsets |
+| `structure` | the parameters that say how the arguments hang together: `all` of their values, or only their `length`. Here every inner list or array is a row, all rows lie in one array (`array_d_f64`), `array_d_rows` says where each begins, and `A_data_i` holds the numbers of the matrix's rows. Random numbers there describe no matrix. So generated cases take the structure from calls that exist, larger and smaller ones, and vary the numbers in them |
+| `sizes` | not in this one: the parameters whose numbers decide how much memory the kernel makes (`[0.0] * n`, `bytearray(1 << bits)`), as `{"n": {"most": 64, "huge": true}}`. The original makes at least as much, so a random number there would mean gigabytes. Generated cases keep to ±`most`: 64, or 12 for an exponent. With `huge` some have a number from 2⁶² on as well: no memory is found for that, at once, and the kernel has to hand the call back |
+| `adapter.called_with` | what the workload's calls passed: the signature that `scan` shows |
+| `adapter.layout` | where in the arguments each of the kernel's parameters comes from |
+| `adapter.links` | what the kernel has built in: functions and methods with their text, constants, class attributes |
+
+Three facts come with such a contract, all of them checked by the glue on
+every call: `inferred.types` (the shape of the arguments), `inferred.layout`
+(which parts of them the kernel gets) and `inferred.helpers` (what it calls,
+as that was when it was verified).
+
+A function that BFA cannot lower itself, in any language, has no `sizes`. If
+words in its source make memory (`bytearray(`, `new `, `vec!`, `x ** n`, …),
+generated cases keep all its integers to ±64, unless the developer's domain
+says more.
 
 ## Comparison
 

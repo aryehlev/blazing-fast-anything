@@ -101,6 +101,16 @@ class LayoutGlue(Glue):
         f.call("Py_DecRef", [old])
         return o
 
+    def of_kind(self, o, shape, fail):
+        """`o` must be of the kind that the shape says. What is in it is another matter: see `parts`."""
+        kind = shape if isinstance(shape, str) else shape[0]
+        if kind == "none":
+            self.f.br("ne", o, self.ext_obj("_Py_NoneStruct"), fail)
+        elif kind == "object":
+            self.exact_type(o, self.ref(self.where["classes"] + self.where["class"][shape[1]]), fail)
+        elif kind not in ("any", "ref"):        # the kernel only has to know that these are there
+            self.exact_type(o, self.type_of(kind), fail)
+
     def attribute(self, o, name, fail):
         f = self.f
         v = f.call("PyObject_GetAttr", [o, self.ref(self.where["names"][name])], ret=I)
@@ -131,14 +141,12 @@ class LayoutGlue(Glue):
         elif kind == "table":
             self.exact_type(o, self.type_of(leaf["box"]), fail)
             self.tables.append((leaf, o, f.load("i64", o, disp=16)))
-        elif kind == "none":
-            f.br("ne", o, self.ext_obj("_Py_NoneStruct"), fail)
         elif kind == "ref":
             f.br("ne", o, self.ref(self.where["things"][leaf["ref"]]), fail)
-        elif kind == "node" and (isinstance(shape, str) or shape[0] not in ("tuple", "object")):
-            self.exact_type(o, self.type_of(shape if isinstance(shape, str) else shape[0]), fail)
+        elif kind in ("node", "none"):
+            self.of_kind(o, shape, fail)
         if (path, None) in self.classes:
-            self.exact_type(o, self.ref(self.where["classes"] + self.where["class"][shape[1]]), fail)
+            self.of_kind(o, shape, fail)
             self.from_class(self.classes[path, None], o, fail)
         if isinstance(shape, list) and shape[0] in ("tuple", "object") and any(p[:len(path)] == path for p in self.at):
             self.objects[path] = o
@@ -157,7 +165,7 @@ class LayoutGlue(Glue):
                 if k in wanted:
                     yield k, s, f.load("i64", items, disp=8 * k)
         else:
-            self.exact_type(o, self.ref(self.where["classes"] + self.where["class"][shape[1]]), fail)
+            self.of_kind(o, shape, fail)
             for name, s in shape[2].items():
                 if "." + name in wanted:
                     yield "." + name, s, self.attribute(o, name, fail)
@@ -254,7 +262,7 @@ class LayoutGlue(Glue):
                     f.store("f64" if is_f else "i64", arrays[is_f], v, at[is_f], 8, 8 * j)
                     return
                 if isinstance(shape, str) or shape[0] not in ("tuple", "object"):
-                    return self.exact_type(o, self.type_of(shape if isinstance(shape, str) else shape[0]), fail)
+                    return self.of_kind(o, shape, fail)
                 for step, sub, x in self.parts(path, shape, o, {p[len(path)] for p in wanted if len(p) > len(path)
                                                                 and p[:len(path)] == path}, fail):
                     go(path + (step,), sub, x)
