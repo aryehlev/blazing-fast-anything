@@ -439,7 +439,10 @@ as a Python literal to `_build/_kernels.py`, with the exact `kernels.json` it
 came from. The runtime uses it only while `kernels.json` is unchanged, so a
 hand edit to `kernels.json` is always seen. On macOS the imports alone
 would add a tenth to a small Python process's memory, and verification's
-memory check would rightly reject the port.
+memory check would rightly reject the port. `build.py` also leaves the runtime
+as bytecode in `__pycache__/`. Where Python may not write bytecode itself
+(`PYTHONDONTWRITEBYTECODE=1`, as in many containers), every start would
+otherwise compile the runtime again, for 4 ms and 1 MB.
 
 To change a kernel, edit `kernel.s` and run `bfa verify`. Verification
 audits the port again and reads the instructions: if `target.features` does

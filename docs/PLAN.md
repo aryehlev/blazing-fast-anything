@@ -314,6 +314,11 @@ the script that is started. Six of the seven are 7 to 21 times as fast now:
 * **Memory.** A made-up number for the `n` in `[0.0] * n` means gigabytes. The
   contract names such parameters, and generated cases stay small there, or so
   large that no memory is found at once.
+* **A start stays cheap.** This runtime does more than the first one, and CI on
+  macOS rejected a port because a program of 15 MB grew by 16%. Measured on
+  Linux, 1.1 of 1.8 MB came from compiling the runtime at every start, which
+  Python does when it may not write bytecode. Now `build.py` writes it, and a
+  test sees to it that a start compiles nothing of the runtime.
 * **Tested against Python** by a systematic table of every operator, built-in
   function and use of a sequence, with edge values of every kind, and by putting
   other kinds of things into every place of the arguments. While this was

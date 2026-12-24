@@ -312,7 +312,7 @@ pub fn write(ws: &Path, lab: &mut Lab, kernels: &[(Contract, Candidate)]) -> Res
         }
         std::fs::write(p, text)?;
     }
-    std::fs::write(dir.join(".gitignore"), "_build/\n")?;
+    std::fs::write(dir.join(".gitignore"), "_build/\n__pycache__/\n")?;
     let (mut jobs, mut notes) = (vec![], vec![]);
     let mut manifest = Manifest { version: VERSION, kernels: vec![] };
     for (contract, cand) in kernels {

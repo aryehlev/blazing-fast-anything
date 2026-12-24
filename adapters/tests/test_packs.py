@@ -242,6 +242,13 @@ JAVA_STATUS = '''var runtime = Class.forName("demo.Kernels$BfaKernels").getDecla
         System.out.println("BFA " + (found == null ? "{}" : found.getMethod("status").invoke(null)));'''
 
 
+# What Python compiles of a port when the program argv[1] starts.
+PYTHON_COMPILED = '''import runpy, sys
+seen = []
+sys.addaudithook(lambda event, args: event == "compile" and "bfa_native" in str(args[1]) and seen.append(args[1]))
+runpy.run_path(sys.argv[1], run_name="__main__")
+print("compiled", seen)
+'''
 # The runtimes of Java and C# have a few things of their own, because the platform's take tens of milliseconds to load.
 JAVA_SHA = """package bfa_native;
 import java.math.BigInteger;
@@ -553,6 +560,10 @@ class Pack:
             said, own = ([line.rpartition(" ")[0] for line in lines] for lines in (said, own))
             self.check(said == own, f"{what}: {said}, but without its kernels {own}")
         own = os.path.join(self.work, "own")
+        if self.lang == "python":   # `run` forbids it to write bytecode, but the build step has left some
+            program = RECIPES["python"][1]
+            said = run([program[0], "-c", PYTHON_COMPILED, *program[1:]], self.ported, "a start")
+            self.check(said.endswith("compiled []\n"), f"every start compiles the runtime again: {said.splitlines()[-1]}")
         if self.lang == "java":
             write(os.path.join(own, "Sha.java"), JAVA_SHA)
             shutil.copy(os.path.join(self.ported, "bfa_native", "BfaNative.java"), own)

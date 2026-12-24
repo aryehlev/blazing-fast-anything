@@ -458,6 +458,9 @@ if __name__ == "__main__":
     for needle in ["Guard-page harness", "replay", "planted bugs"] {
         assert!(context.contains(needle), "context lacks {needle:?}:\n{context}");
     }
+    // Shown for a test that passes, too: how far this platform is from the limit.
+    let memory = context.lines().find(|l| l.contains("peak memory")).unwrap_or_else(|| panic!("no peak memory:\n{context}"));
+    writeln!(std::io::stderr(), "a small Python program: {memory}").unwrap();
     let contract = p.expect(&["contract", "plate.spread"], "ready");
     assert_eq!(contract["data"]["contract"]["block"], true, "{contract}");
     for needle in ["Plate.at, flow", "`plate_cells` has the numbers of plate.cells", "arguments come in a block"] {
