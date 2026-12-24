@@ -48,7 +48,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PACKS = os.environ.get("BFA_ADAPTERS_DIR") or os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
-from pack_cases import CASES, COPIES, LIBRARIES, VALUES  # noqa: E402
+from pack_cases import CASES, COPIES, LIBRARIES, REPLACED, VALUES  # noqa: E402
 
 SHOWN = 12  # errors per language
 MACOS = sys.platform == "darwin"
@@ -545,6 +545,13 @@ class Pack:
                 said, states = self.program(what, of, {"lib": ""})
                 self.check(said == of["want"], f"{what}: {said}, but should be {of['want']}")
                 self.check([s[2] for _, s in states] == ["native"], f"{what}: the kernel does not run: {states}")
+        if self.lang in REPLACED:
+            what, of = "what a kernel relies on, replaced", REPLACED[self.lang]
+            said, _ = self.program(what, of, {"lib": ""})
+            self.check(said == of["want"], f"{what}: {said}, but should be {of['want']}")
+            own, _ = parse(run(RECIPES[self.lang][1], os.path.join(self.work, what, "app"), what, {"BFA_DISABLE": "1"}))
+            said, own = ([line.rpartition(" ")[0] for line in lines] for lines in (said, own))
+            self.check(said == own, f"{what}: {said}, but without its kernels {own}")
         own = os.path.join(self.work, "own")
         if self.lang == "java":
             write(os.path.join(own, "Sha.java"), JAVA_SHA)

@@ -81,8 +81,8 @@ module BfaRunner
       $VERBOSE = verbose
     end
 
-    # Core methods Ruby defines in Ruby (Integer#times, Float#abs, ...)
-    # cannot be checked by the glue on each call; check them here.
+    # The core methods a kernel relies on must be Ruby's own when it is
+    # bound, here as in the port (bfa_native.rb).
     def check_core(core)
       (core || []).each do |c|
         if c.include?("#")

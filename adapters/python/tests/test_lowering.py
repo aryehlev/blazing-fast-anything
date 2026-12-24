@@ -22,6 +22,7 @@ their scalar tails go wrong.
 Needs a C compiler driver (cc/clang) only as assembler and linker.
 """
 
+import builtins
 import ctypes
 import importlib
 import inspect
@@ -34,6 +35,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "common"))
@@ -557,9 +559,15 @@ def load_glue(c, name, fn, ks, tmp, bind=True, tag=""):
         spec = importlib.util.spec_from_file_location(ext_name, ext_path, loader=loader)
         ext = importlib.util.module_from_spec(spec)
         loader.exec_module(ext)
+        ext.takes = c["adapter"]
         if bind:
-            ext.bind(fn, samples.__dict__)
+            bound(ext, fn)
         return ext
+
+
+def bound(ext, fn):
+    """The native function for `fn`, as the runtime of a port makes it."""
+    return ext.bind(fn, samples.__dict__, _runtime().names(ext.takes, fn, samples.__dict__))
 
 
 BUILT = [0]
@@ -593,7 +601,7 @@ def glue_guards():
             raise AssertionError("unbound call did not raise")
         except RuntimeError:
             pass
-        ext.bind(samples.sum_squares, samples.__dict__)
+        bound(ext, samples.sum_squares)
         expect(ext.call([1, 2, 3]) == 14, "sum_squares")
         # keyword arguments and wrong arity go to Python, which decides
         expect(ext.call(xs=[3]) == 9, "keyword call")
@@ -607,21 +615,25 @@ def glue_guards():
         class MyInt(int):
             pass
         expect(ext.call([MyInt(2), True]) == 5, "int subclass / bool element")
-        try:
-            ext.bind(samples.sum_squares, [])
-            raise AssertionError("bind accepted a list as globals")
-        except TypeError:
-            pass
-        # What `bind` returns is the original to whoever asks: name, module, parameters, docstring.
+        fn, g, other = samples.reductions, samples.__dict__, built("reductions", tmp, bind=False)
+        names = _runtime().names(other.takes, fn, g)
+        for k, wrong in enumerate(((fn, []), (fn, [], names), (fn, g), (fn, g, list(names)), (fn, g, names + (1,)), (fn, g, names[1:]),
+                                   (fn, g, None))):
+            try:
+                other.bind(*wrong)
+                raise AssertionError(f"bind accepted wrong arguments: {k}")
+            except TypeError:
+                pass
         fn = samples.sum_squares
+        # What `bind` returns is the original to whoever asks: name, module, parameters, docstring.
         counts = sys.getrefcount(fn), sys.getrefcount(samples.__dict__)
         for doc in (None, "", "Squares, \u2014 summed.\n\n>>> 1\n", *["again"] * 100):
             fn.__doc__ = doc
-            f = ext.bind(fn, samples.__dict__)
+            f = bound(ext, fn)
             expect(f([1, 2, 3]) == 14 and f.__doc__ == (doc or None), f"docstring {doc!r}: {f.__doc__!r}")
         fn.__doc__ = "\ud800"
         try:
-            ext.bind(fn, samples.__dict__)
+            bound(ext, fn)
             raise AssertionError("bind accepted a docstring that is not text")
         except UnicodeEncodeError:
             pass
@@ -654,23 +666,41 @@ def glue_guards():
         for other in (4, 3.0, True, 1 << 70):
             samples.K = other
             try:
-                ext.bind(samples.int_ops, samples.__dict__)
+                bound(ext, samples.int_ops)
                 raise AssertionError(f"bind accepted K = {other!r}")
             except RuntimeError as e:
                 expect("`K` changed" in str(e), str(e))
             finally:
                 samples.K = old
-        ext.bind(samples.int_ops, samples.__dict__)
+        bound(ext, samples.int_ops)
         expect(ext.call(7, 3) == samples.int_ops(7, 3) and ext.stats() == (1, 0), "bound with its constant")
-        # A builtin the kernel relies on, shadowed by a module global.
-        ext = built("reductions", tmp)
-        samples.min = lambda xs: 1000
-        try:
-            want = samples.reductions([1, 2], [0.5])
-            expect(ext.call([1, 2], [0.5]) == want, "shadowed builtin")
-        finally:
-            del samples.min
-        expect(ext.call([1, 2], [0.5]) == samples.reductions([1, 2], [0.5]), "builtin restored")
+        # What the kernel relies on by name, replaced while the program runs: in the module, in the builtins, in `math`.
+        fake = types.SimpleNamespace(**{n: getattr(math, n) for n in ("sqrt", "fabs", "floor", "ceil", "isnan", "isinf", "isfinite")})
+        fake.sqrt = lambda x: 1000.0
+        for name, args, owner, attr, new in (
+                ("reductions", ([1, 2], [0.5]), samples, "min", lambda xs: 1000), ("reductions", ([1, 2], [0.5]), builtins, "min", lambda xs: 1000),
+                ("neg_and_abs", (3, -2.5), builtins, "abs", lambda x: 7), ("math_funcs", (2.5, 3), math, "sqrt", lambda x: 1000.0),
+                ("math_funcs", (2.5, 3), samples, "math", fake), ("math_funcs", (2.5, 3), samples, "math", None),
+                ("math_funcs", (2.5, 3), builtins, "float", lambda x: 0.5), ("math_funcs", (2.5, 3), math, "ceil", math.floor)):
+            what, fn = f"{getattr(owner, '__name__', owner)}.{attr} replaced under {name}", getattr(samples, name)
+            ext, later = built(name, tmp), built(name, tmp, bind=False)
+            there, was = attr in vars(owner), vars(owner).get(attr)
+            expect(same(ext.call(*args), fn(*args)) and ext.stats() == (1, 0), what)
+            setattr(owner, attr, new)
+            try:
+                got, want = run_python(ext.call, args), run_python(fn, args)
+                refused = None
+                try:
+                    bound(later, fn)
+                except RuntimeError as e:
+                    refused = str(e)
+                shadowed = same(later.call(*args), want[1]) if refused is None else False
+            finally:
+                setattr(owner, attr, was) if there else delattr(owner, attr)
+            expect(got[0] == want[0] and (same(got[1], want[1]) if got[0] else type(got[1]) is type(want[1])), f"{what}: {got}, not {want}")
+            expect(ext.stats() == (2, 1), f"{what}: {ext.stats()}")
+            expect(shadowed if owner is samples and attr == "min" else refused is not None and "is not Python's own" in refused, f"{what}: bound, {refused}")
+            expect(same(ext.call(*args), fn(*args)) and ext.stats() == (3, 1), f"{what}, and put back: {ext.stats()}")
         # Domain and equal lengths declared by the developer.
 
         def tweak(c):

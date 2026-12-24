@@ -222,9 +222,11 @@ generates must:
 1. accept only argument representations it can convert exactly, and run the
    original for anything else;
 2. enforce the contract's developer domain if it advertises `domain_guards`;
-3. re-check any runtime-guarded inferred facts (Python: module constants and
-   builtin names the function reads, and the functions, methods and classes
-   that a kernel has built in);
+3. re-check any runtime-guarded inferred facts. For Python these are the
+   module constants the function reads, the builtins and functions of `math`
+   it calls, and the functions, methods and classes that a kernel has built
+   in. A program can replace any of them while it runs, and tests that compare
+   the kernel with the original do not see a check that is missing;
 4. on `BFA_FALLBACK`, run the original with the untouched arguments
    (mutable arguments are copied in and written back only on `BFA_OK`, and
    there only the items that are different: everything else stays the same
@@ -252,7 +254,10 @@ program can use several ported projects. It then calls
    text the kernel was verified for;
 4. loads `_build/<ext>`, built by `bfa_native/build.py`, which assembles
    `kernel.s` and `glue.s` and links them;
-5. binds the original function for fallback;
+5. binds the original function for fallback, together with the names the glue
+   has to look up on every call: which namespace, which name, and what Python
+   itself has there. Has the program replaced one of those already, the
+   original stays;
 6. replaces the global name with the native entry point.
 
 A kernel with other functions built in needs one step more, which has to wait

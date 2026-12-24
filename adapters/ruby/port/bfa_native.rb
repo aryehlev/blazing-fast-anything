@@ -152,8 +152,8 @@ module BfaNative
       need.empty? ? [] : need - features(glue)
     end
 
-    # Core methods Ruby defines in Ruby (Integer#times, Float#abs, ...) are
-    # checked here; the glue re-checks the C-defined ones on every call.
+    # The core methods a kernel relies on must be Ruby's own when it is
+    # bound; the glue compares them with these on every call.
     def redefined(core)
       (core || []).filter_map do |c|
         um = if c.include?("#")

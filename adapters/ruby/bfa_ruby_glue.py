@@ -24,10 +24,10 @@ the same (-1 with more parameters than registers). It
 
 1. declines keyword arguments;
 2. re-checks, on every call, the module constants the kernel compiled in
-   (by identity) and that the C-defined core methods it relies on (Integer#+,
-   Array#[], Math.sqrt, ...) are still Ruby's own; core methods Ruby defines
-   in Ruby (Integer#times, Float#abs, ...) are checked when the kernel is
-   bound (bfa_native.rb);
+   (by identity) and that the core methods it relies on are still Ruby's
+   own: Integer#+, Array#[], Math.sqrt and others written in C with one
+   lookup, those Ruby defines in Ruby (Integer#times, Float#abs, `loop`, ...)
+   by comparing them with what was found when the kernel was bound;
 3. checks every argument's exact class (Integer must be a fixnum, Float,
    true/false, String, Array of exactly Integer or Float) and the declared
    input domain, copying arrays into native buffers;
@@ -79,8 +79,8 @@ def core_entries(core):
 
 
 def const_specs(adapter):
-    """[(ruby name, kind, value)] for the constants the kernel compiled in."""
-    out = []
+    """[(ruby name, kind, value)] for the constants the kernel compiled in, and the core modules it names."""
+    out = [(cls, "module", CLASSES[cls]) for cls in sorted({c.split(".")[0] for c in adapter.get("core") or [] if "#" not in c})]
     names = adapter.get("const_names") or {}
     for py in sorted(adapter.get("consts") or {}):
         v = adapter["consts"][py]
@@ -120,9 +120,10 @@ class Glue:
         n, k = max(1, len(self.consts)), max(1, len(self.core))
         m.zeros("consts", 8 * n)
         m.zeros("const_ids", 8 * n)
-        m.zeros("core_klass", 8 * k)
-        m.zeros("core_ids", 8 * k)
-        m.zeros("core_check", 8 * k)
+        for name in ("core_klass", "core_ids", "core_names", "core_of", "core_known"):
+            m.zeros(name, 8 * k)
+        for name in ("id_unbind", "id_source_location"):
+            m.zeros(name, 8)
         m.zeros("scratch", 128)
         if target.os == "macos":
             m.zeros("sysctl_buf", SYSCTL_BUF)
@@ -216,6 +217,33 @@ class Glue:
         f = self.f
         f.call("rb_exc_raise", [f.call("rb_exc_new_cstr", [self.var(exc_var), self.cstr(msg)], ret=I)])
 
+    def own_method(self, j, self_, fb):
+        """Branch to `fb` unless core method `j` is Ruby's own."""
+        f = self.f
+        at, ok = 8 * j, f.label()
+        mid, name = self.get("core_ids", at), self.get("core_names", at)
+        if self.core[j][0] == "rb_mKernel":   # called on self, whose class may have its own
+            f.bri("eq", G.int32(f, f.call("rb_obj_respond_to", [self_, mid, f.li(1)], ret=I)), 0, fb)
+            m = f.call("rb_obj_method", [self_, name], ret=I)
+            m = f.call("rb_funcallv", [m, self.get("id_unbind"), f.li(0), f.li(0)], ret=I)
+        else:
+            klass = self.get("core_klass", at)
+            f.bri("ne", G.int32(f, f.call("rb_method_basic_definition_p", [klass, mid], ret=I)), 0, ok)
+            f.bri("eq", G.int32(f, f.call("rb_method_boundp", [klass, mid, f.li(0)], ret=I)), 0, fb)
+            m = f.call("rb_obj_method", [self.get("core_of", at), name], ret=I)
+        f.br("eq", f.call("rb_equal", [m, self.get("core_known", at)], ret=I), self.get("qtrue"), ok)
+        # Another one than before. Ruby itself puts methods written in Ruby in the place of some (Array#each, ...)
+        # when its JIT is switched on.
+        where = f.call("rb_funcallv", [m, self.get("id_source_location"), f.li(0), f.li(0)], ret=I)
+        f.br("eq", where, self.get("qnil"), fb)
+        file = f.slot(8)
+        f.store("i64", file, f.call("rb_ary_entry", [where, f.li(0)], ret=I))
+        own = b"<internal:"
+        same = f.call("strncmp", [f.call("rb_string_value_cstr", [file], ret=I), self.cstr(own.decode()), f.li(len(own))], ret=I)
+        f.bri("ne", G.int32(f, same), 0, fb)
+        self.put("core_known", m, at)
+        f.place(ok)
+
     # -- the method
     def gen_call(self):
         c = self.c
@@ -242,12 +270,7 @@ class Glue:
                 v = f.call("rb_const_get", [owner, cid], ret=I)
                 f.br("ne", v, self.get("consts", 8 * i), fb)
         for j, _ in enumerate(self.core):
-            skip = f.label()
-            f.bri("eq", self.get("core_check", 8 * j), 0, skip)
-            b = f.call("rb_method_basic_definition_p", [self.get("core_klass", 8 * j), self.get("core_ids", 8 * j)],
-                       ret=I)
-            f.bri("eq", G.int32(f, b), 0, fb)
-            f.place(skip)
+            self.own_method(j, self_, fb)
         # buffers, released on every exit
         bufs = []
         info = []
@@ -406,6 +429,22 @@ class Glue:
         kw = G.int32(f, f.call("rb_keyword_given_p", [], ret=I))
         f.ret(f.call("rb_funcall_passing_block_kw", [self_, self.get("orig_id"), argc, argv, kw], ret=I))
 
+    def one_of(self, cls):
+        """An object of a core class, to look its methods up on."""
+        f = self.f
+        one = f.li(3)   # the Integer 1
+        if cls == "rb_cInteger":
+            return one
+        if cls == "rb_cFloat":
+            return f.call("rb_float_new", [f.lf(1.0)], ret=I)
+        if cls in ("rb_cArray", "rb_mKernel"):
+            return f.call("rb_ary_new_capa", [f.li(0)], ret=I)
+        if cls == "rb_cString":
+            return f.call("rb_str_new", [self.data("scratch"), f.li(0)], ret=I)
+        if cls == "rb_cRange":
+            return f.call("rb_range_new", [one, one, f.li(0)], ret=I)
+        raise Unsupported(f"methods of {cls}")
+
     def frees(self, bufs):
         f = self.f
         for buf, stack in bufs:
@@ -428,7 +467,9 @@ class Glue:
             f.place(ok)
             v = f.call("rb_const_get", [owner, cid], ret=I)
             good = f.label()
-            if kind == "int":
+            if kind == "module":
+                f.br("eq", v, self.var(value), good)
+            elif kind == "int":
                 f.bri("eq", v, (value << 1) | 1, good)
             else:
                 self.is_float(v, bad)
@@ -439,15 +480,21 @@ class Glue:
                                             f"verified with ({value!r})")
             f.place(good)
             self.put("consts", v, 8 * i)
-        for j, (cls, single, meth) in enumerate(self.core):
+        for name in ("unbind", "source_location"):
+            self.put("id_" + name, f.call("rb_intern", [self.cstr(name)], ret=I))
+        for j, (cls, single, meth) in enumerate(self.core):   # Ruby's own, which bfa_native.rb has just checked
             klass = self.var(cls)
-            if single:
-                klass = f.call("rb_singleton_class", [klass], ret=I)
-            self.put("core_klass", klass, 8 * j)
+            self.put("core_klass", f.call("rb_singleton_class", [klass], ret=I) if single else klass, 8 * j)
             mid = f.call("rb_intern", [self.cstr(meth)], ret=I)
             self.put("core_ids", mid, 8 * j)
-            # 0: defined in Ruby (bfa_native.rb checked it at bind); 1: C, re-checked on every call
-            self.put("core_check", G.int32(f, f.call("rb_method_basic_definition_p", [klass, mid], ret=I)), 8 * j)
+            name = f.call("rb_id2sym", [mid], ret=I)
+            self.put("core_names", name, 8 * j)
+            of = klass if single else self.one_of(cls)
+            self.put("core_of", of, 8 * j)
+            known = f.call("rb_obj_method", [of, name], ret=I)
+            if cls == "rb_mKernel":
+                known = f.call("rb_funcallv", [known, self.get("id_unbind"), f.li(0), f.li(0)], ret=I)
+            self.put("core_known", known, 8 * j)
         self.put("orig_id", f.call("rb_intern", [self.cstr("__bfa_orig_" + self.name)], ret=I))
         fn = f.addr(("func", "bfa_glue_call"))
         public, done = f.label(), f.label()
@@ -539,7 +586,7 @@ class Glue:
         f.bri("ne", f.alui("and", f.call("rb_ll2inum", [f.li(1 << 62)], ret=I), 1), 0, bad)
         # the VALUEs this glue keeps, kept alive (and in place) for the GC
         slots = [("owner", 0)] + [("consts", 8 * i) for i in range(len(self.consts))] + \
-                [("core_klass", 8 * j) for j in range(len(self.core))]
+                [(name, 8 * j) for j in range(len(self.core)) for name in ("core_klass", "core_names", "core_of", "core_known")]
         for name, disp in slots:
             f.call("rb_gc_register_address", [f.alui("add", self.data(name), disp)])
         mod = f.call("rb_define_module", [self.cstr("BfaGlue_" + self.ext)], ret=I)

@@ -2141,3 +2141,322 @@ for (f in names(st)) cat("BFA", f, max(0, st[[f]]$calls), max(0, st[[f]]$fallbac
 '''},
     "want": ["xs r 18 18 ", "NA NaN NaN ", 'argument "r" is missing, with no default ', "18 ", "18 native "],
 }
+
+
+# What a kernel takes for granted by a name, replaced while the program runs, and put back. Each line the program
+# prints is what was replaced, the function's result and whether its kernel ran; all but the last must be what the
+# program prints with its kernels switched off.
+REPLACED = {}
+
+REPLACED["python"] = {
+    "library": {"kernels.py": """\
+import math
+
+
+def probe(xs: list[float], n: int) -> float:
+    s = 0.0
+    for i in range(n):
+        s += abs(xs[i])
+    for x in xs:
+        s += math.sqrt(max(x, 0.0))
+    return float(math.floor(s))
+"""},
+    "app": {"main.py": """\
+import builtins
+import math
+import sys
+import types
+
+sys.path.insert(0, "../lib")
+import kernels
+
+bfa = sys.modules.get("bfa_native")
+
+
+def counts():
+    s = bfa.status().get("kernels.probe", {}) if bfa else {}
+    return s.get("calls", 0) - s.get("fallbacks", 0)
+
+
+def say(what):
+    ran = counts()
+    got = kernels.probe([1.0, -4.0, 9.0], 2)
+    print(what, got, "kernel" if counts() > ran else "own")
+
+
+say("first")
+other = types.SimpleNamespace(sqrt=lambda x: 50.0, floor=lambda x: 7)
+for owner, name, new in ((builtins, "range", lambda n: [0]), (builtins, "abs", lambda x: 100.0), (builtins, "max", lambda a, b: 4.0),
+                         (builtins, "float", int), (kernels, "abs", lambda x: 200.0), (math, "sqrt", lambda x: 10.0), (math, "floor", lambda x: 8),
+                         (kernels, "math", other)):
+    kept = vars(owner).get(name)
+    setattr(owner, name, new)
+    say(f"{owner.__name__}.{name}")
+    if kept is None:
+        delattr(owner, name)
+    else:
+        setattr(owner, name, kept)
+say("last")
+if bfa:
+    for f, s in bfa.status().items():
+        print("BFA", f, s["calls"], s["fallbacks"], s["state"])
+"""},
+    "want": ["first 9.0 kernel", "builtins.range 5.0 own", "builtins.abs 204.0 own", "builtins.max 11.0 own", "builtins.float 9 own",
+             "kernels.abs 404.0 own", "math.sqrt 35.0 own", "math.floor 8.0 own", "kernels.math 7.0 own", "last 9.0 kernel"],
+}
+
+REPLACED["ruby"] = {
+    "library": {"kernels.rb": """\
+module Kernels
+  #: (Array[Float], Integer) -> Float
+  def self.probe(xs, n)
+    s = 0.0
+    n.times { |i| s += xs[i].abs }
+    xs.each { |x| s += Math.sqrt(x) }
+    s += 1.0 if n.even?
+    s += xs.first
+    loop do
+      s += 1000.0
+      break if s > 2000.0
+    end
+    s
+  end
+end
+"""},
+    "app": {"main.rb": """\
+require_relative "../lib/kernels"
+
+def counts
+  s = defined?(BfaNative) && BfaNative.status["Kernels.probe"] || {}
+  s["calls"].to_i - s["fallbacks"].to_i
+end
+
+def say(what)
+  ran = counts
+  got = Kernels.probe([1.0, 4.0, 9.0], 2)
+  puts "#{what} #{got} #{counts > ran ? "kernel" : "own"}"
+end
+
+say "first"
+changes = [[Integer, :times, proc { |&b| b.call(0) }], [Float, :abs, proc { 100.0 }], [Array, :each, proc { |&b| b.call(self[0]) }],
+           [Integer, :even?, proc { false }], [Array, :first, proc { 50.0 }], [Float, :+, proc { |x| self - -x - 0.25 }],
+           [Math.singleton_class, :sqrt, proc { |x| 10.0 }], [Kernel, :loop, proc { |&b| b.call }]]
+for cls, name, new in changes
+  kept = cls.instance_method(name)
+  cls.define_method(name, &new)
+  say "#{cls}##{name}"
+  cls.define_method(name, kept)
+end
+say "put back"
+Kernels.define_singleton_method(:loop) { |&b| 3.times(&b) }
+say "Kernels.loop"
+Kernels.singleton_class.remove_method(:loop)
+Kernels.const_set(:Math, Module.new { def self.sqrt(x) = 30.0 })
+say "Kernels::Math"
+Kernels.send(:remove_const, :Math)
+# Puts methods written in Ruby, but Ruby's own, in the place of some.
+RubyVM::YJIT.enable if defined?(RubyVM::YJIT) && RubyVM::YJIT.respond_to?(:enable)
+say "last"
+BfaNative.status.each { |f, s| puts "BFA #{f} #{s["calls"].to_i} #{s["fallbacks"].to_i} #{s["state"]}" } if defined?(BfaNative)
+"""},
+    "want": ["first 2013.0 kernel", "Integer#times 2009.0 own", "Float#abs 2208.0 own", "Array#each 2008.0 own", "Integer#even? 2012.0 own",
+             "Array#first 2062.0 own", "Float#+ 2010.75 own", "#<Class:Math>#sqrt 2037.0 own", "Kernel#loop 1013.0 own", "put back 2013.0 kernel",
+             "Kernels.loop 2013.0 own", "Kernels::Math 2097.0 own", "last 2013.0 kernel"],
+}
+
+REPLACED["lua"] = {
+    "library": {"kernels.lua": """\
+local M = {}
+
+---@param xs number[]
+---@param n integer
+---@return number
+function M.probe(xs, n)
+  local s = 0.0
+  for i = 1, n do
+    s = s + math.abs(xs[i])
+  end
+  for _, x in ipairs(xs) do
+    s = s + math.sqrt(math.max(x, 0.0))
+  end
+  return s
+end
+
+return M
+"""},
+    "app": {"main.lua": """\
+local kernels = dofile("../lib/kernels.lua")
+local bfa = package.loaded.bfa_native
+
+local function counts()
+  local s = bfa and select(2, next(bfa.status())) or {}
+  return (s.calls or 0) - (s.fallbacks or 0)
+end
+
+local function say(what)
+  local ran = counts()
+  local got = kernels.probe({1.0, -4.0, 9.0}, 2)
+  print(what .. " " .. got .. " " .. (counts() > ran and "kernel" or "own"))
+end
+
+say("first")
+local changes = {
+  {"math.abs", math, "abs", function() return 100.0 end}, {"math.sqrt", math, "sqrt", function() return 10.0 end},
+  {"math.max", math, "max", function() return 4.0 end}, {"ipairs", _G, "ipairs", (function(own) return function(xs) return own({xs[1]}) end end)(ipairs)},
+  {"math", _G, "math", {abs = math.abs, max = math.max, sqrt = function() return 50.0 end}},
+}
+for _, c in ipairs(changes) do
+  local what, owner, name, new = table.unpack(c)
+  local kept = owner[name]
+  owner[name] = new
+  say(what)
+  owner[name] = kept
+end
+say("last")
+if bfa then
+  for f, s in pairs(bfa.status()) do
+    print("BFA " .. f .. " " .. (s.calls or 0) .. " " .. (s.fallbacks or 0) .. " " .. s.state)
+  end
+end
+"""},
+    "want": ["first 9.0 kernel", "math.abs 204.0 own", "math.sqrt 35.0 own", "math.max 11.0 own", "ipairs 6.0 own", "math 155.0 own",
+             "last 9.0 kernel"],
+}
+
+REPLACED["javascript"] = {
+    "library": {"kernels.js": """\
+/**
+ * @param {Float64Array} xs
+ * @param {number} n
+ * @returns {number}
+ */
+function probe(xs, n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) s += Math.abs(xs[i]);
+  for (let i = 0; i < xs.length; i++) s += Math.sqrt(Math.abs(xs[i]));
+  return Math.floor(s);
+}
+
+module.exports = { probe };
+"""},
+    "app": {"main.js": """\
+const { probe } = require('../lib/kernels.js');
+const file = Object.keys(require.cache).find((f) => f.endsWith('bfa_native.js'));
+const bfa = file && require(file);
+
+function counts() {
+  const [s] = bfa ? Object.values(bfa.status()) : [];
+  return s ? (s.calls || 0) - (s.fallbacks || 0) : 0;
+}
+
+function say(what) {
+  const ran = counts();
+  const got = probe(Float64Array.of(1, -4, 9), 2);
+  console.log(what, got, counts() > ran ? 'kernel' : 'own');
+}
+
+say('first');
+const { abs, floor } = Math;
+const changes = [
+  ['Math.abs', Math, 'abs', () => 100], ['Math.sqrt', Math, 'sqrt', () => 10], ['Math.floor', Math, 'floor', (x) => x + 0.5],
+  ['Math', globalThis, 'Math', { abs, floor, sqrt: () => 50 }],
+];
+for (const [what, owner, name, to] of changes) {
+  const kept = owner[name];
+  owner[name] = to;
+  say(what);
+  owner[name] = kept;
+}
+say('last');
+for (const [f, s] of Object.entries(bfa ? bfa.status() : {})) {
+  console.log('BFA', f, s.calls || 0, s.fallbacks || 0, s.state);
+}
+"""},
+    "want": ["first 11 kernel", "Math.abs 230 own", "Math.sqrt 35 own", "Math.floor 11.5 own", "Math 155 own", "last 11 kernel"],
+}
+
+REPLACED["php"] = {
+    "library": {"kernels.php": """\
+<?php
+
+namespace Demo;
+
+/** @param list<float> $xs */
+function probe(array $xs, int $n): float
+{
+    $s = 0.0;
+    for ($i = 0; $i < $n; $i++) {
+        $s += abs($xs[$i]);
+    }
+    foreach ($xs as $x) {
+        $s += sqrt(max($x, 0.0));
+    }
+    return $s;
+}
+"""},
+    "app": {"main.php": """\
+<?php
+
+require __DIR__ . '/../lib/kernels.php';
+
+function counts(): int
+{
+    $s = class_exists('BfaNative', false) ? current(BfaNative::status()) : [];
+    return ($s['calls'] ?? 0) - ($s['fallbacks'] ?? 0);
+}
+
+if (($argv[1] ?? '') === '') {
+    // PHP looks a function of the namespace up when it is first called: each in a program of its own.
+    foreach (['nothing', 'abs', 'sqrt', 'max'] as $name) {
+        echo shell_exec(PHP_BINARY . ' ' . escapeshellarg(__FILE__) . ' ' . $name);
+    }
+    exit;
+}
+if ($argv[1] !== 'nothing') {
+    eval("namespace Demo; function $argv[1](...\\$xs) { return 100.0; }");
+}
+$ran = counts();
+$got = Demo\\probe([1.0, -4.0, 9.0], 2);
+echo $argv[1], ' ', $got, ' ', counts() > $ran ? 'kernel' : 'own', "\\n";
+"""},
+    "want": ["nothing 9 kernel", "abs 204 own", "sqrt 305 own", "max 35 own"],
+}
+
+REPLACED["r"] = {
+    "library": {"kernels.R": """\
+probe <- function(xs, n) {
+  stopifnot(is.double(xs), is.integer(n), length(n) == 1L)
+  s <- 0
+  for (i in seq_len(n)) s <- s + abs(xs[i])
+  for (x in xs) s <- s + sqrt(max(x, 0))
+  floor(s)
+}
+"""},
+    "app": {"main.R": """\
+source("../lib/kernels.R")
+state <- getOption("bfa.native")
+counts <- function() {
+  s <- if (is.null(state)) list() else state$status_of()[[1L]]
+  max(0, s$calls) - max(0, s$fallbacks)
+}
+say <- function(what) {
+  ran <- counts()
+  got <- probe(c(1, -4, 9), 2L)
+  cat(paste(what, got, if (counts() > ran) "kernel" else "own"), "\\n", sep = "")
+}
+say("first")
+changes <- list(abs = function(x) 100, sqrt = function(x) 10, max = function(...) 4, floor = function(x) x + 0.5,
+                seq_len = function(n) 1L)
+for (name in names(changes)) {
+  assign(name, changes[[name]], globalenv())
+  say(name)
+  rm(list = name, envir = globalenv())
+}
+say("last")
+if (!is.null(state)) {
+  st <- state$status_of()
+  for (f in names(st)) cat("BFA", f, max(0, st[[f]]$calls), max(0, st[[f]]$fallbacks), st[[f]]$state, "\\n")
+}
+"""},
+    "want": ["first 9 kernel", "abs 204 own", "sqrt 35 own", "max 11 own", "floor 9.5 own", "seq_len 5 own", "last 9 kernel"],
+}

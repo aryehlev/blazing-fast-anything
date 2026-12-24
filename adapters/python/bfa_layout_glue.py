@@ -814,14 +814,7 @@ class LayoutGlue(Glue):
         f.bri("eq", f.load("i64", self.data("ready")), 0, again)
         top = f.label()
         f.place(top)
-        if links["names"]:
-            at = f.alui("add", refs, 8 * where["guards"])
-
-            def same(k):
-                p = f.alu("add", at, f.alui("mul", k, 24))
-                f.br("ne", f.call("PyDict_GetItem", [f.load("i64", p), f.load("i64", p, disp=8)], ret=I),
-                     f.load("i64", p, disp=16), again)
-            self.loop(f.li(len(links["names"])), same)
+        self.guarded(refs, where["guards"], again)
         for k in range(len(links["functions"])):
             at = where["functions"] + 4 * k
             fn = self.ref(at)
@@ -919,11 +912,12 @@ class LayoutGlue(Glue):
 
 
 def links_at(links):
-    """Where `prepare` puts each object in its answer: see port/__init__.py. {kind: position or {what: position}}, and the
-    count of them all."""
-    out, k = {}, 0
-    out["guards"] = k
-    k += 3 * len(links["names"])            # (a module's globals, a name, what it means or none)
+    """Where `prepare` puts each object in its answer: see port/_links.py. {kind: position or {what: position}}, how many
+    names there are to compare, and the count of all objects."""
+    out = {}
+    # (a namespace, a name, what it means there or none): a builtin's name has no meaning in the module, but in the builtins
+    out["guards"] = sum(1 + x["builtin"] for x in links["names"]) + sum(len(x["keywords"]) for x in links["functions"])
+    k = 3 * out["guards"]
     out["functions"] = k
     k += 4 * len(links["functions"])        # (function, its code, its defaults and those of its keywords, or none)
     out["classes"] = k

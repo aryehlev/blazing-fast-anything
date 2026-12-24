@@ -77,6 +77,9 @@ INTRINSICS = {len: "len", abs: "abs", min: "min", max: "max", sum: "sum", range:
                                                     "acosh", "atanh", "exp", "expm1")}}
 
 
+OWN = {f.__module__.partition(".")[0] for f in INTRINSICS}          # Python's own modules, whose functions kernels know
+
+
 def folded(op, x, y):
     """x op y for two constants, unless it raises, is no int64, or differs between machines."""
     if op == "Pow" and not (type(x) is type(y) is int and 0 <= y <= 64) or op == "LShift" and not 0 <= y <= 64:
@@ -132,7 +135,7 @@ class Fn:
         if not isinstance(node, ast.FunctionDef):
             raise Unsupported(f"{self.name} is not an ordinary function")
         if node.decorator_list and not (len(node.decorator_list) == 1 and isinstance(node.decorator_list[0], ast.Name)
-                                        and node.decorator_list[0].id in ("staticmethod", "property")):
+                                        and node.decorator_list[0].id in ("staticmethod", "classmethod", "property")):
             raise Unsupported(f"{self.name}() is decorated")
         if obj.__closure__:
             raise Unsupported(f"{self.name}() uses variables of the function it is written in")
@@ -624,6 +627,14 @@ class StructLowerer(Lowerer):
         order = {id(fn.obj): k for k, fn in enumerate(self.used_fns)}
         classes, names, places = {}, {}, []
 
+        def found(x):
+            """The name of a class, function or module, by which it can be found."""
+            ref = shapes.ref_of(x, self.names)
+            with contextlib.suppress(ImportError, AttributeError):
+                if shapes.deref(ref) is x:
+                    return ref
+            return None
+
         def thing(x):
             """What a name stood for, as JSON."""
             if type(x) in (int, float):
@@ -640,22 +651,26 @@ class StructLowerer(Lowerer):
                 return [type(x).__name__, thing(x.__func__)]
             if type(x) is property:
                 return ["property", thing(x.fget)]
+            if isinstance(x, types.BuiltinFunctionType) or type(x) is type and x.__module__ in OWN:
+                own = [str(x.__module__).partition(".")[0], x.__name__]
+                if own[0] in OWN and runtime().genuine(x, *own):
+                    return ["own", *own]
             if isinstance(x, (type, types.FunctionType, types.BuiltinFunctionType, types.ModuleType, types.WrapperDescriptorType)):
-                ref = shapes.ref_of(x, self.names)
-                try:
-                    if shapes.deref(ref) is x:
-                        return ["ref", ref]
-                except (ImportError, AttributeError):
-                    pass
+                ref = found(x)
+                if ref is not None and isinstance(x, type):
+                    return ["class", ref, shapes.ref_of(type(x), self.names),
+                            [[shapes.ref_of(c, self.names), found(c) is not None] for c in x.__mro__]]
+                if ref is not None:
+                    return ["module" if isinstance(x, types.ModuleType) else "ref", ref]
                 if not isinstance(x, types.FunctionType):
-                    raise Unsupported(f"`{ref}` cannot be found by its name")
+                    raise Unsupported(f"`{shapes.ref_of(x, self.names)}` cannot be found by its name")
             return ["a", shapes.ref_of(type(x), self.names)]        # not used, but not of a kind that would matter
 
         def class_of(cls):
-            ref = shapes.ref_of(cls, self.names)
-            if thing(cls) != ["ref", ref]:
-                raise Unsupported(f"the class {ref} cannot be found by its name")
-            return classes.setdefault(ref, {"ref": ref, "attributes": {}})
+            ref = found(cls)
+            if ref is None:
+                raise Unsupported(f"the class {shapes.ref_of(cls, self.names)} cannot be found by its name")
+            return classes.setdefault(ref, {"ref": ref, "is": thing(cls), "attributes": {}})
         for kind, *what in self.found.values():
             if kind == "class":
                 class_of(what[0])
@@ -1084,6 +1099,18 @@ class StructLowerer(Lowerer):
         self.note("attribute", cls, name, MISSING)
         return False, None
 
+    def of_class(self, cls, name, node):
+        """What `cls.name` is, as in `class_value`, if that is not for the class of the class to say."""
+        meta = type(cls)
+        if meta is not type:
+            if meta.__getattribute__ is not type.__getattribute__ or meta.__setattr__ is not type.__setattr__ \
+                    or hasattr(meta, "__getattr__"):
+                self.fail(node, f"{meta.__name__}, the class of {cls.__name__}, has its own way to look up attributes")
+            has, x = self.class_value(meta, name, node)
+            if has and (hasattr(type(x), "__set__") or hasattr(type(x), "__delete__")):
+                self.fail(node, f"{cls.__name__}.{name} is a {type(x).__name__} of {meta.__name__}")
+        return self.class_value(cls, name, node)
+
     def unbound(self, x, node, what):
         """The value that a class has for its objects."""
         if isinstance(x, (types.FunctionType, classmethod)):
@@ -1142,13 +1169,15 @@ class StructLowerer(Lowerer):
         if ty[0] == "static":
             obj = v
             if isinstance(obj, types.ModuleType):
+                if type(obj) is not types.ModuleType:
+                    self.fail(node, f"the module {obj.__name__} is a {type(obj).__name__}")
                 if name not in obj.__dict__:
                     self.fail(node, f"`{ast.unparse(node)}` does not exist")
                 x = obj.__dict__[name]
                 self.note("module", obj, name, x)
                 return self.python_value(x, node, f"{obj.__name__}.{name}")
             if isinstance(obj, type):
-                has, x = self.class_value(obj, name, node)
+                has, x = self.of_class(obj, name, node)
                 if has:
                     return self.python_value(x, node, f"{obj.__name__}.{name}")
         self.fail(node, f"`{ast.unparse(node)}`: attribute of {self.say(ty)}")
@@ -2759,7 +2788,7 @@ class StructLowerer(Lowerer):
                     return self.static(x.__func__), self.static(cls)
                 return self.static(x), base
         elif ty[0] == "static" and isinstance(v, type):
-            has, x = self.class_value(v, name, node)
+            has, x = self.of_class(v, name, node)
             if has and isinstance(x, classmethod):
                 return self.static(x.__func__), base
         elif ty[0] != "static":

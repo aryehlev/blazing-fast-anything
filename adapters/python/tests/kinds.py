@@ -3,6 +3,7 @@
 A kernel is made from what the recorded calls passed. In CASES these come first; then come calls with something else, for
 which the kernel has to do what Python does, or leave it to Python. A function may also have no kernel, for a reason."""
 
+from abc import ABC
 from array import array
 
 nan = float("nan")
@@ -50,6 +51,46 @@ class V:
     def __iadd__(self, other):
         self.x += other.x
         return self
+
+
+class Asked(type):
+    """A class of classes that answers for them."""
+
+    @property
+    def K(cls):
+        return 100
+
+    def two(cls):
+        return 200
+
+
+class Answered(P, metaclass=Asked):
+    K = 4
+    M = 5
+
+
+class Own(type):
+    def __getattribute__(cls, name):
+        return 7 if name == "M" else type.__getattribute__(cls, name)
+
+
+class Hidden(P, metaclass=Own):
+    M = 6
+
+
+class Base(ABC):
+    M = 8
+
+    def __init__(self, x):
+        self.x = x
+
+    @classmethod
+    def many(cls):
+        return cls.M * 2
+
+
+class Derived(Base):
+    M = 9
 
 
 class A:
@@ -578,6 +619,41 @@ def least_of_mixed(xs, k):
     return min(v), max(v)
 
 
+def class_answers(p, k):
+    """A property in the class of a class goes before what the class has."""
+    t = p.x
+    for _ in range(k):
+        t += Answered.K
+    return t
+
+
+def class_has_it(p, k):
+    """A method there comes after it."""
+    t = p.x
+    for _ in range(k):
+        t += Answered.M + Answered.two(p)
+    return t
+
+
+def class_hides(p, k):
+    t = p.x
+    for _ in range(k):
+        t += Hidden.M
+    return t
+
+
+def abstract(p, k):
+    """Abstract classes are like others, but for making objects."""
+    t = p.x
+    for _ in range(k):
+        t += Base.M * 100 + Derived.many() + p.many()
+    return t
+
+
+def makes_abstract(p, k):
+    return Derived(p.x).x * k
+
+
 p, q, twin = P(1.5), P(2.5), N(nan)
 FLOATS = [1.0, 2.0, 3.0]
 # name: (recorded calls, other calls, whether it has a kernel)
@@ -635,4 +711,9 @@ CASES = {
     "bytes_of_bytes": ([(P(b"abcd"), 1), (P(b"abc"), 2)], [(P(b"abcd"), 4), (P(b""), 0)], True),
     "swapped": ([(P([1, 2], [3, 4]), 1)], [], False),
     "least_of_mixed": ([([1.5, 2.5, -3.0], 2), ([4.0, 5.5], 5)], [], False),
+    "class_answers": ([(P(1.0), 3)], [], False),
+    "class_has_it": ([(P(1.0), 3)], [(S(1.0), 3), (P(1), 3)], True),
+    "class_hides": ([(P(1.0), 3)], [], False),
+    "abstract": ([(Derived(1.0), 3)], [(Derived(nan), 3), (Base(1.0), 3), (P(1.0), 3)], True),
+    "makes_abstract": ([(P(1.0), 3)], [], False),
 }

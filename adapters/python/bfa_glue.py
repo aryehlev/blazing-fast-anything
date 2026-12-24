@@ -15,9 +15,10 @@ stays) if they differ, e.g. on a free-threaded or ref-tracing build.
    fit (e.g. an int beyond int64);
 3. enforces the developer-declared input domain (ranges, lengths, NaN/inf),
    so the native path only ever sees inputs inside the verified envelope;
-4. re-checks the module constants and builtin names the kernel relies on
-   (`bind` too: a kernel is for the values it was verified with, in one
-   copy of its module);
+4. re-checks what the kernel relies on: that the names of builtins and of
+   `math` with its functions still mean what they did when the kernel was
+   bound, and the values of module constants (`bind` too: a kernel is for
+   the values it was verified with, in one copy of its module);
 5. calls the kernel and converts the result back;
 6. otherwise — or when the kernel returns BFA_FALLBACK — calls the original
    Python function with the untouched arguments (vectorcall, kwargs preserved).
@@ -25,10 +26,11 @@ stays) if they differ, e.g. on a free-threaded or ref-tracing build.
 Mutable sequences are copied in and written back only on BFA_OK, so fallback
 is transactional.
 
-`bind(original, module_globals)` returns the function to install: `call`
-under the original's name, module, signature and docstring, so that it is
-pickled (sent to a worker process, say), inspected and wrapped as the
-original was.
+`bind(original, module_globals, names)` returns the function to install:
+`call` under the original's name, module, signature and docstring, so that it
+is pickled (sent to a worker process, say), inspected and wrapped as the
+original was. `names` comes from `names` in port/__init__.py, which also makes
+sure that the builtins are Python's own.
 
 On macOS the module also has `sysctl(name: bytes) -> bytes | None`, the raw
 value of sysctlbyname(3): the port runtime reads the CPU's extensions with it,
@@ -69,12 +71,15 @@ class Glue:
         self.adapter = contract.get("adapter") or {}
         self.name = self.adapter.get("qualname") or contract["function"].rsplit(".", 1)[-1]
         self.consts = sorted(self.adapter.get("consts", {}))
-        self.builtins = self.adapter.get("builtins", [])
+        # names whose meaning `call` compares: a builtin's in the module (none) and in the builtins, `math`, its functions
+        self.guards = 2 * len(self.adapter.get("builtins", [])) + sum(1 + len(x) for x in self.adapter.get("math", {}).values())
         self.domain = contract.get("domain") or {}
         m = self.m
         m.zeros("original", 8)
         m.zeros("globals", 8)
         m.zeros("consts", 8 * max(1, len(self.consts)))
+        m.zeros("names", 8)
+        m.zeros("taken", 8 * max(1, 3 * self.guards + len(self.consts)))
         m.zeros("doc", 8)
         m.zeros("calls", 8)
         m.zeros("fallbacks", 8)
@@ -188,6 +193,16 @@ class Glue:
         f.jmp(top)
         f.place(end)
 
+    def guarded(self, at, n, changed):
+        """Goes to `changed` unless n names mean what they did: at `at` is (namespace, name, what it has there or 0) for each."""
+        f = self.f
+
+        def same(k):
+            p = f.alu("add", at, f.alui("mul", k, 24))
+            f.br("ne", f.call("PyDict_GetItem", [f.load("i64", p), f.load("i64", p, disp=8)], ret=I), f.load("i64", p, disp=16), changed)
+        if n:
+            self.loop(f.li(n), same)
+
     def none(self):
         f = self.f
         o = self.ext_obj("_Py_NoneStruct")
@@ -210,20 +225,18 @@ class Glue:
         self.bump("calls")
         f.bri("ne", kwnames, 0, fb)
         f.bri("ne", nargs, len(params), fb)
-        # constants and builtins the kernel relies on
+        # what the kernel relies on
         g = f.load("i64", self.data("globals"))
         f.bri("eq", g, 0, fb)
+        self.guarded(self.data("taken"), self.guards, fb)
         consts = self.adapter.get("consts", {})
         for i, name in enumerate(self.consts):
-            v = f.call("PyDict_GetItemString", [g, self.cstr(name)], ret=I)
+            v = f.call("PyDict_GetItem", [g, f.load("i64", self.data("taken"), disp=8 * (3 * self.guards + i))], ret=I)
             same = f.label()
             f.br("eq", v, f.load("i64", self.data("consts"), disp=8 * i), same)  # as bind() found it
             f.bri("eq", v, 0, fb)
             self.is_constant(v, consts[name], fb)
             f.place(same)
-        for b in self.builtins:
-            # a module global shadowing the builtin changes what the name means
-            f.bri("ne", f.call("PyDict_GetItemString", [g, self.cstr(b)], ret=I), 0, fb)
         # buffers released on every exit
         bufs = []   # (vreg, stack slot or None)
         ovf = f.slot(8)
@@ -425,10 +438,12 @@ class Glue:
         f = self.f = self.m.func("bfa_glue_bind", [I, I, I], ret=I)
         _self, args, nargs = f.params
         bad = f.label()
-        f.bri("ne", nargs, 2, bad)
-        orig = f.load("i64", args)
-        g = f.load("i64", args, disp=8)
+        f.bri("ne", nargs, 3, bad)
+        orig, g, names = (f.load("i64", args, disp=8 * k) for k in range(3))
+        count = 3 * self.guards + len(self.consts)
         self.exact_type(g, self.ext_obj("PyDict_Type"), bad)
+        self.exact_type(names, self.ext_obj("PyTuple_Type"), bad)
+        f.bri("ne", f.load("i64", names, disp=16), count, bad)
         free, bound = f.label(), f.load("i64", self.data("globals"))
         f.bri("eq", bound, 0, free)
         f.br("eq", bound, g, free)
@@ -445,13 +460,22 @@ class Glue:
             self.raise_("PyExc_RuntimeError", f"`{name}` changed since the kernel was verified")
             f.place(ok)
             found.append(v)
-        f.ret(self.installed(orig, g, [("original", 0, orig), ("globals", 0, g)] + [("consts", 8 * i, v) for i, v in enumerate(found)]))
-        f.place(bad)
-        self.raise_("PyExc_TypeError", "bind(original, module_globals): expected a function and a dict")
+        nothing = self.ext_obj("_Py_NotImplementedStruct")
 
-    def installed(self, orig, g, kept):
+        def take(k):
+            v, some = f.copy(f.call("PyTuple_GetItem", [names, k], ret=I)), f.label()
+            f.br("ne", v, nothing, some)
+            f.li(0, d=v)
+            f.place(some)
+            f.store("i64", self.data("taken"), v, k, 8)
+        kept = [("original", 0, orig), ("globals", 0, g), ("names", 0, names)] + [("consts", 8 * i, v) for i, v in enumerate(found)]
+        f.ret(self.installed(orig, g, kept, lambda: self.loop(f.li(count), take)))
+        f.place(bad)
+        self.raise_("PyExc_TypeError", "bind(original, module_globals, names): expected a function, a dict and a tuple")
+
+    def installed(self, orig, g, kept, first=lambda: None):
         """The function to install for the original: a new object, with `kept` (what this extension refers to from now on:
-        [(data, offset, object)]) in place."""
+        [(data, offset, object)]) in place. `first` writes what is done before that, when nothing can fail any more."""
         f = self.f
         fail, readable = f.label(), f.label()
         text = self.docstring(orig, fail)
@@ -462,6 +486,7 @@ class Glue:
         f.ret(f.li(0))
         f.place(readable)
         f.store("i64", self.data("method"), utf8, disp=24)  # ml_doc
+        first()
         for name, disp, v in kept + [("doc", 0, text)]:
             if v is not text:  # that one is ours already
                 f.call("Py_IncRef", [v])
@@ -587,7 +612,7 @@ class Glue:
         doc = f"Native BFA kernel for {self.c['function']} (falls back to the original)."
         methods = []
         table = [("call", "bfa_glue_call", METH_FASTCALL | METH_KEYWORDS, doc),
-                 ("bind", "bfa_glue_bind", METH_FASTCALL, "bind(original, module_globals) -> the native function"),
+                 ("bind", "bfa_glue_bind", METH_FASTCALL, "the function to install for the original: see bfa_native/__init__.py"),
                  ("stats", "bfa_glue_stats", METH_NOARGS, "(calls, fallbacks)")]
         if self.t.os == "macos":
             table.append(("sysctl", "bfa_glue_sysctl", METH_O, "sysctl(name: bytes) -> bytes | None"))

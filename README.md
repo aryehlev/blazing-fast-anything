@@ -498,7 +498,11 @@ How a language notices the edit decides what else turns a kernel off:
 | C# | its IL is what your SDK's compiler makes of the verified text, in Release or Debug | another compiler version, coverage tools, Native AOT, hot reload |
 | C, C++ | the source file is the one `python3 bfa_native/build.py` last saw (`__TIMESTAMP__`), and the function's text is the verified one | every kernel in an edited file until `build.py` runs again; builds that redefine `__TIMESTAMP__` |
 
-Constants the function reads are compared as values in every language.
+Constants the function reads are compared as values in every language. Where a
+program can replace what the language itself provides, such as `math.sqrt` in
+Python or `Float#abs` in Ruby, that is compared too, on every call. While
+something else is in its place the original runs, and the kernel again
+afterwards.
 
 ### What a program sees of a ported function
 
@@ -861,8 +865,8 @@ function with a vector loop, assembles it for Linux and macOS, and runs it
 on the same cases when the CPU has AVX2. Where `qemu-aarch64`, `ld.lld`
 and the AArch64 C runtime are installed, it also runs the AArch64 kernels
 through a freestanding assembly runner. It also checks the glue's guards:
-changed constants, shadowed builtins, domains, aliasing and reference
-counts.
+changed constants, replaced builtins and functions of `math`, domains,
+aliasing and reference counts.
 
 `test_shapes.py` does the same for the functions in `shaped.py`, which take
 objects, tuples and nested lists. A kernel is made for the kinds of things

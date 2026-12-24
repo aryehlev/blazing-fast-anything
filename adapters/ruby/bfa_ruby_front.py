@@ -283,8 +283,25 @@ def const_value(x, own, top):
 # ------------------------------------------------------------- translation
 INT_ONLY = {m: ("Integer",) for m in ("even?", "odd?", "succ", "pred")}
 FLOAT_ONLY = {m: ("Float",) for m in ("nan?",)}
+KINDS = {"bigint": "Integer", "f64": "Float", "slice<bigint>": "Integer", "slice<f64>": "Float"}
 INT_OPS = {"+": "+", "-": "-", "*": "*", "**": "**", "&": "&", "|": "|", "^": "^", "<<": "<<", ">>": ">>"}
 CMP_OPS = {"<", "<=", ">", ">=", "==", "!="}
+
+
+def body_of(node):
+    return node[3] if node[0] == "def" else node[5]
+
+
+def more_than_read(node):
+    """The identifiers that are more than a variable read somewhere: assigned, or a parameter of a block."""
+    out, stack = set(), [node]
+    while stack:
+        x = stack.pop()
+        if tok(x):
+            out.add(tok(x)[1])
+        elif isinstance(x, list) and not is_node(x, "var_ref"):
+            stack.extend(x)
+    return out
 
 
 class Translator:
@@ -294,6 +311,7 @@ class Translator:
         self.consts = consts           # ruby name -> value
         self.used_consts = {}          # python name -> value
         self.core = set()              # ("Integer#+", ...) core methods relied on
+        self.unsure = more_than_read(body_of(d["node"]))
         self.out = []                  # (indent, text, ruby line)
         self.lines = lines
         self.counter = 0
@@ -649,6 +667,24 @@ class Translator:
         n = self.local_of(x)
         return n is not None and self.types.get(n) == "bool"
 
+    def kind(self, x):
+        """"Integer" or "Float" for a value that is surely one, else None."""
+        while is_node(x, "paren") and len(stmts_of(x[1])) == 1:
+            x = stmts_of(x[1])[0]
+        if tok(x):
+            return {"@int": "Integer", "@float": "Float"}.get(tok(x)[0])
+        n = self.local_of(x[1] if is_node(x, "aref") else x)
+        if n is not None:
+            return KINDS.get(self.types[n]) if n in self.params and n not in self.unsure else None
+        if is_node(x, "unary") and x[1] in ("-@", "+@"):
+            return self.kind(x[2])
+        if is_node(x, "binary") and x[2] in ("+", "-", "*", "/"):
+            both = {self.kind(x[1]), self.kind(x[3])}
+            return "Float" if "Float" in both else "Integer" if both == {"Integer"} else None
+        if is_node(x, "call") and tok(x[3]) and tok(x[3])[1] in ("abs", "magnitude"):
+            return self.kind(x[1])
+        return None
+
     def local_of(self, x):
         if is_node(x, "var_ref", "vcall") and tok(x[1]) and tok(x[1])[0] == "@ident":
             return tok(x[1])[1]
@@ -699,10 +735,10 @@ class Translator:
                     self.fail(x, "`!` on a value that may not be a boolean (Ruby: only nil and false are false)")
                 return f"(not {self.expr(x[2])})"
             if op == "-@":
-                self.numeric("-@")
+                self.numeric("-@", of=x[2])
                 return f"(-{self.expr(x[2])})"
             if op == "+@":
-                self.numeric("+@")
+                self.numeric("+@", of=x[2])
                 return f"(+{self.expr(x[2])})"
             if op == "~":
                 self.numeric("~", classes=("Integer",))
@@ -746,18 +782,20 @@ class Translator:
             self.fail(node, "one index")
         return f"_bfa_int({self.expr(vals[0])})"
 
-    def numeric(self, *methods, classes=("Integer", "Float")):
-        self.core.update(f"{c}#{m}" for c in classes for m in methods)
+    def numeric(self, *methods, classes=("Integer", "Float"), of=None):
+        """The kernel relies on these methods, called on the value `of`."""
+        kind = self.kind(of) if len(classes) > 1 else None
+        self.core.update(f"{c}#{m}" for c in ((kind,) if kind else classes) for m in methods)
 
     def binop(self, op, left, right, node):
         a = self.expr(left) if not isinstance(left, str) else left
         b = self.expr(right)
         if op in CMP_OPS:
-            self.numeric(*(("==", "!=") if op == "!=" else (op,)))
+            self.numeric(*(("==", "!=") if op == "!=" else (op,)), of=left)
         elif op in ("&", "|", "^", "<<", ">>"):
             self.numeric(op, classes=("Integer",))
         elif op in ("+", "-", "*", "/", "%", "**"):
-            self.numeric(op)
+            self.numeric(op, of=left)
         if op in CMP_OPS:
             return f"({a} {op} {b})"
         if op in ("&&", "and", "||", "or"):
@@ -862,16 +900,16 @@ class Translator:
             "succ": lambda: f"(_bfa_int({v}) + 1)", "pred": lambda: f"(_bfa_int({v}) - 1)",
         }
         if m in simple and not args:
-            self.numeric(m, classes=INT_ONLY.get(m, FLOAT_ONLY.get(m, ("Integer", "Float"))))
+            self.numeric(m, classes=INT_ONLY.get(m, FLOAT_ONLY.get(m, ("Integer", "Float"))), of=recv)
             return simple[m]()
         if m == "fdiv" and len(args) == 1:
-            self.numeric("fdiv")
+            self.numeric("fdiv", of=recv)
             return f"_bfa_fdiv(float({v}), float({self.expr(args[0])}))"
         if m == "div" and len(args) == 1:
             self.numeric("div", classes=("Integer",))
             return f"_bfa_div(_bfa_int({v}), _bfa_int({self.expr(args[0])}))"
         if m == "modulo" and len(args) == 1:
-            self.numeric("modulo")
+            self.numeric("modulo", of=recv)
             return f"_bfa_imod({v}, {self.expr(args[0])})"
         self.fail(x, f"`.{m}` is not supported")
 
@@ -899,8 +937,7 @@ def translate(d, src_lines, consts):
     names = [tok(p)[1] for p in (params_node[1] or [])]
     types, ret = signature(src_lines, d["line"], names)
     tr = Translator(d, names, types, consts, src_lines)
-    body = node[3] if node[0] == "def" else node[5]
-    stmts = stmts_of(body)
+    stmts = stmts_of(body_of(node))
     tr.body(stmts, 1, ret != "void")
     if ret == "void":
         # A void method's value must be nil: Ruby returns the last expression.

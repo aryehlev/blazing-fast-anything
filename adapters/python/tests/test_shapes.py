@@ -16,10 +16,12 @@ BFA_CASES (60) variations of each function; BFA_NO_QEMU=1 leaves out the AArch64
 """
 
 import array
+import builtins
 import contextlib
 import copy
 import ctypes
 import enum
+import functools
 import gc
 import json
 import math
@@ -33,6 +35,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "common"))
@@ -149,7 +152,7 @@ class Lab:
         """(the native function, its extension, the original), as an installed port has them."""
         c, impl = self.native(name)
         fn = getattr(self.module, name)
-        native, ext = self.adapter._impl(c["function"], impl, c["adapter"].get("links"))
+        native, ext = self.adapter._impl(c["function"], impl, c["adapter"])
         return native, ext, fn
 
 
@@ -470,6 +473,10 @@ class Boundary(unittest.TestCase):
 
         def halves(n):
             return 1
+
+        def squares():
+            return [square(1.5), square(-20.0)], 0.5
+        square, same_name = shaped.Square, type("Shape", (), {"__module__": "shaped"})
         cases = [
             ("smooth", grid, shaped.Grid, "at", at), ("smooth", grid, shaped.Grid, "mix", staticmethod(other)),
             ("smooth", grid, shaped.Grid, "size", property(lambda self: 7)), ("smooth", grid, shaped, "STEP", 0.5),
@@ -484,18 +491,26 @@ class Boundary(unittest.TestCase):
             ("path_length", points, shaped.path_length, "__defaults__", (False,)),
             ("butterflies", lambda: (4, array.array("d", [1.0, 2.0, 3.0, 4.0]), 1), shaped, "halves", halves),
             ("butterflies", lambda: (4, array.array("d", [1.0, 2.0, 3.0, 4.0]), 1), shaped.halves, "__code__", halves.__code__),
+            ("by_name", squares, builtins, "abs", lambda x: 1.0), ("by_name", squares, shaped, "abs", lambda x: 1.0),
+            ("by_name", squares, math, "sqrt", lambda x: 1.0), ("by_name", squares, shaped, "math", types.SimpleNamespace(sqrt=float)),
+            ("by_name", squares, shaped, "Shape", shaped.Tag), ("by_name", squares, shaped, "Shape", same_name),
+            ("by_name", squares, shaped, "Shape", mock.MagicMock()), ("by_name", squares, shaped, "one_way", shaped.other_way),
+            ("by_name", squares, shaped.clamp, "__kwdefaults__", {"low": -4.0, "high": 5.0}),
+            ("by_name", squares, shaped.clamp.__kwdefaults__, "low", -5.0), ("by_name", squares, shaped.clamp.__kwdefaults__, "high", 0),
         ]
         for name, make, owner, attr, new in cases:
-            with self.subTest(function=name, changed=f"{getattr(owner, '__name__', owner)}.{attr}"):
+            with self.subTest(function=name, changed=f"{getattr(owner, '__name__', owner)}.{attr}", to=new):
                 self.made[name] = LAB.bound(name)       # one that has not seen a change yet
                 self.alike(name, make, 0)
-                was = vars(owner).get(attr, owner) if attr != "__defaults__" and attr != "__code__" else getattr(owner, attr)
-                setattr(owner, attr, new)
+                there = owner if isinstance(owner, dict) else vars(owner)
+                was = there.get(attr, owner) if attr not in ("__defaults__", "__kwdefaults__", "__code__") else getattr(owner, attr)
+                put = owner.__setitem__ if isinstance(owner, dict) else functools.partial(setattr, owner)
+                put(attr, new)
                 try:
                     self.alike(name, make)
                     self.alike(name, make)
                 finally:
-                    delattr(owner, attr) if was is owner else setattr(owner, attr, was)
+                    delattr(owner, attr) if was is owner else put(attr, was)
                 self.alike(name, make, 0)
                 self.alike(name, make, 0)
 

@@ -40,9 +40,9 @@ def decode(j):
 
 class Calls:
     """Calls whose arguments are the kernel's parameters."""
-    links = None
 
     def __init__(self, contract, cases=()):
+        self.takes = contract["adapter"]        # what the kernel takes for granted: see `bind` in port/__init__.py
         types = [p["type"] for p in contract["params"]]
         self.changing = [i for i, t in enumerate(types) if t.startswith("mut_slice")]
         self.cases = [[bytearray(decode(a)) if t == "mut_slice<u8>" else decode(a) for a, t in zip(case, types)] for case in cases]
@@ -77,8 +77,8 @@ class BuiltCalls(Calls):
     """Calls whose arguments are made of the kernel's parameters."""
 
     def __init__(self, contract, cases=()):
-        self.layout = shapes.Layout(contract["adapter"]["layout"])
-        self.links = contract["adapter"]["links"]
+        self.takes = contract["adapter"]
+        self.layout = shapes.Layout(self.takes["layout"])
         self.types = [t for _, t in self.layout.flat()]
         self.changing = any(t.startswith("mut_") for t in self.types)
         self.places = [p for p in self.layout.spec["shapes"] if p.startswith("@")]

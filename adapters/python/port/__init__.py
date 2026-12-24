@@ -40,6 +40,9 @@ _bound = {}
 originals = {}          # native function -> the function it stands for
 
 
+_BUILTIN = type([].append)
+
+
 _ARCH = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
 _OS = {"linux": "linux", "darwin": "macos"}
 # macOS reports CPU features through sysctl, under other names: (cpuinfo name, macOS name).
@@ -192,15 +195,40 @@ def _load(name, path):
     return mod
 
 
-def bind(ext, original, g, links=None):
-    """The native function for `original`, a function of the module with the globals `g`. `links`: what else the kernel
-    takes for granted, if there is anything."""
-    if links:
+def genuine(x, module, name):
+    """Whether `x` is what Python itself has under a name in one of its modules, and not what a program has put there."""
+    return type(x) in (_BUILTIN, type) and x.__name__ == name and str(x.__module__).partition(".")[0] == module
+
+
+def names(k, original, g):
+    """What the names in a function meant when its kernel was verified, for the glue to compare on every call: (namespace,
+    name, what it has there or NotImplemented for nothing) for each, in one flat tuple, and then the names of its constants,
+    whose values the glue knows."""
+    own, out = original.__builtins__, []
+    for name in map(sys.intern, k.get("builtins") or ()):
+        if not genuine(own.get(name), "builtins", name):
+            raise RuntimeError(f"`{name}` is not Python's own")
+        out += [g, name, NotImplemented, own, name, own[name]]
+    for name, used in (k.get("math") or {}).items():
+        module = g.get(name)
+        space = module.__dict__ if type(module) is type(sys) else {}
+        out += [g, sys.intern(name), module]
+        for x in map(sys.intern, used):
+            if not genuine(space.get(x), "math", x):
+                raise RuntimeError(f"`{name}.{x}` is not Python's own")
+            out += [space, x, space[x]]
+    return tuple(out + [sys.intern(name) for name in sorted(k.get("consts") or ())])
+
+
+def bind(ext, original, g, k):
+    """The native function for `original`, a function of the module with the globals `g`. `k` says what its kernel takes for
+    granted besides the arguments: `links`, or names of builtins, functions of `math` and constants."""
+    if k.get("links"):
         from . import _links
 
-        native = ext.bind(original, g, _links.finder(links, g, ext, original))
+        native = ext.bind(original, g, _links.finder(k["links"], g, ext, original))
     else:
-        native = ext.bind(original, g)
+        native = ext.bind(original, g, names(k, original, g))
     originals[native] = original
     return native
 
@@ -258,8 +286,8 @@ def install(module_file, g):
             _status[fn] = {"state": "unsupported-cpu", "missing": missing}
             continue
         try:
-            native = bind(ext, original, g, k.get("links"))
-        except RuntimeError as e:  # a module constant the kernel has built in
+            native = bind(ext, original, g, k)
+        except RuntimeError as e:  # a constant or a builtin the kernel has built in
             _status[fn] = {"state": f"{e}: runs as Python"}
             continue
         except Exception as e:  # noqa: BLE001

@@ -9,7 +9,7 @@ pointers. If anything is different from what was verified, the answer is None, a
 import builtins
 import sys
 
-from . import originals, unedited
+from . import genuine, originals, unedited
 
 
 class Changed(Exception):
@@ -37,6 +37,11 @@ def finder(links, g, ext, original):
             x = getattr(x, a)
         return x
 
+    def named(x):
+        """The name that a class or function has for itself, whatever else it is known by."""
+        home = getattr(x, "__module__", None) or "builtins"
+        return f"{module if home == g['__name__'] else home}:{x.__qualname__}"
+
     def looked_up(cls, name):
         for c in cls.__mro__:
             if name in c.__dict__:
@@ -46,6 +51,7 @@ def finder(links, g, ext, original):
     def find():
         live = [None] * (len(functions) + 1)
         live[0] = original
+        guards, classes = [], []        # (a namespace, a name, what it means there or NotImplemented); classes
 
         def check(x, what):
             """x, if it is what the kernel was verified with."""
@@ -55,7 +61,8 @@ def finder(links, g, ext, original):
                 own = originals.get(x, x)       # it may have a kernel itself
                 if live[k] is None:
                     f = functions[k - 1]
-                    if not unedited(own, f["text"], f["owner"], f["imports"]) or own.__globals__ is not globals_of(f["module"]):
+                    if not unedited(own, f["text"], f["owner"], f["imports"]) or own.__globals__ is not globals_of(f["module"]) \
+                            or own.__builtins__ is not builtins.__dict__:
                         raise Changed(f["name"])
                     given, words = own.__defaults__ or (), own.__kwdefaults__ or {}
                     if len(given) != len(f["defaults"]) or words.keys() != f["keywords"].keys():
@@ -64,10 +71,18 @@ def finder(links, g, ext, original):
                     for y, w in zip(given, f["defaults"]):
                         check(y, w)
                     for name, w in f["keywords"].items():
-                        check(words[name], w)
+                        guards.extend((words, sys.intern(name), check(words[name], w)))
                 same = live[k] is own
             elif kind == "ref":
-                same = x is at(what[1])
+                same = x is at(what[1]) and named(x) == what[1]
+            elif kind == "own":
+                same = genuine(x, what[1], what[2])
+            elif kind == "module":
+                same = type(x) is type(sys) and x is sys.modules[what[1]]
+            elif kind == "class":       # what it is made of decides `isinstance`
+                bases = x.__mro__
+                same = x is at(what[1]) and named(type(x)) == what[2] and len(bases) == len(what[3]) \
+                    and all(named(c) == ref and (not there or c is at(ref)) for c, (ref, there) in zip(bases, what[3]))
             elif kind == "a":
                 same = type(x) is at(what[1]) if what[1].partition(":")[0] != "builtins" else type(x).__name__ == what[1][9:]
             elif kind == "none":
@@ -88,20 +103,21 @@ def finder(links, g, ext, original):
                 raise Changed(what)
             return x
 
-        guards, classes = [], []
+        if original.__builtins__ is not builtins.__dict__:
+            raise Changed("the builtins")
         for n in links["names"]:
-            space, name = globals_of(n["module"]), n["name"]
+            space, name = globals_of(n["module"]), sys.intern(n["name"])
             if n["builtin"]:
-                check(builtins.__dict__[name], n["is"])
                 if name in space:
                     raise Changed(name)
-                guards += [space, name, NotImplemented]
-            else:
-                guards += [space, name, check(space[name], n["is"])]
+                guards.extend((space, name, NotImplemented))
+                space = builtins.__dict__
+            guards.extend((space, name, check(space[name], n["is"])))
         for c in links["classes"]:
-            cls = at(c["ref"])
-            if not isinstance(cls, type) or cls.__getattribute__ is not object.__getattribute__ \
-                    or cls.__setattr__ is not object.__setattr__ or looked_up(cls, "__getattr__") is not None:
+            cls = check(at(c["ref"]), c["is"])
+            plain = type if issubclass(cls, type) else object
+            if cls.__getattribute__ is not plain.__getattribute__ or cls.__setattr__ is not plain.__setattr__ \
+                    or looked_up(cls, "__getattr__") is not None:
                 raise Changed(c["ref"])
             for name, what in c["attributes"].items():
                 there = [x.__dict__[name] for x in cls.__mro__ if name in x.__dict__]

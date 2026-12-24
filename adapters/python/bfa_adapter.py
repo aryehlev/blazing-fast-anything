@@ -325,14 +325,14 @@ class Adapter(bfa_edits.Edits):
             out.append(e if e is not None and bfa_replay.replayable(e) else None)
         return {"cases": out}
 
-    def _impl(self, function, impl, links=None):
+    def _impl(self, function, impl, takes):
         if impl["kind"] == "reference":
             return self._original(function), None
         key = (function, impl["lib"])
         if key not in self.impls:
             runtime = bfa_struct.runtime()      # as a port does it
             ext = runtime._load(impl["ext"], impl["lib"])
-            self.impls[key] = (runtime.bind(ext, self._original(function), self._resolve(function)[0].__dict__, links), ext)
+            self.impls[key] = (runtime.bind(ext, self._original(function), self._resolve(function)[0].__dict__, takes), ext)
         return self.impls[key]
 
     def load_corpus(self, id, contract, cases, **_):
@@ -346,7 +346,7 @@ class Adapter(bfa_edits.Edits):
 
     def execute(self, function, impl, corpus, timeout_ms=2000, budget_ms=None, made_up=False, **_):
         calls = self.corpora[corpus]
-        fn, ext = self._impl(function, impl, calls.links)
+        fn, ext = self._impl(function, impl, calls.takes)
         out = []
         end = time.monotonic() + budget_ms / 1000.0 if budget_ms else math.inf
         if made_up:
@@ -392,7 +392,7 @@ class Adapter(bfa_edits.Edits):
     def bench(self, function, impl, corpus, inner=1, **_):
         """Time one pass over the corpus `inner` times; returns total ns."""
         calls = self.corpora[corpus]
-        fn, _ext = self._impl(function, impl, calls.links)
+        fn, _ext = self._impl(function, impl, calls.takes)
         cases = range(len(calls.cases))
         gc_was = gc.isenabled()
         gc.disable()

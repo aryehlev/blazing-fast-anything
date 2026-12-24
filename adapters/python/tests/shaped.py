@@ -580,6 +580,29 @@ def area(corner, width=2.0, height=3.0):
     return (width - x) * (height - y)
 
 
+# --------------------------------------------------------------- names
+def clamp(x, *, low=-4.0, high=4.0):
+    return low if x < low else high if x > high else x
+
+
+def one_way(x):
+    return x
+
+
+def other_way(x):
+    return -x
+
+
+def by_name(shapes, x):
+    """What is not one of its arguments it finds by a name, which a program can give to something else."""
+    t = 0.0
+    for s in shapes:
+        t += clamp(abs(s.width) * x) + math.sqrt(s.sides)
+        if isinstance(s, Shape):
+            t += 1.0 if one_way is other_way else 2.0
+    return t
+
+
 # --------------------------------------------------------------- calls
 def calls(rng):
     """{function: [its arguments, ...]}."""
@@ -644,6 +667,7 @@ def calls(rng):
         "switches": [(Switch(0.0, n > 2), [Switch(x, i % 3 == 0) for i, x in enumerate(fs(n))], 0.5) for n in (6, 2, 0, 1, 9)],
         "area": [((0.5, 1.0),), ((0.0, 0.0), 5.0), ((1.0, 2.0), 1.5, 2.5)],
         "zipped": [(ints(4), [(x, -x) for x in ints(5)], 2.5), ([], [], 0.0), (ints(2), [(1, 2), (3, 4)], -1.0)],
+        "by_name": [([Square(x) for x in fs(n)], 0.5) for n in (3, 1, 0, 4)],
     }
 
 

@@ -312,8 +312,12 @@ obligations in `docs/ADAPTER_PROTOCOL.md`:
 1. take only argument representations it converts exactly, and run the
    original for anything else;
 2. enforce the developer domain and equal-length groups (`domain_guards`);
-3. re-check guarded facts on every call (Ruby: constants, and that core
-   methods the kernel relies on are still the built-in ones);
+3. re-check guarded facts on every call: constants, and that whatever the
+   kernel relies on by its name is still the language's own (`abs` and
+   `math.sqrt` in Python, `Integer#times` in Ruby, `Math.sqrt` in JavaScript,
+   `ipairs` in Lua, `sqrt` in R). Comparing the kernel with the original shows
+   nothing of a check that is missing, so `REPLACED` in `pack_cases.py` has a
+   case for it;
 4. on `BFA_FALLBACK`, run the original with untouched arguments: a kernel
    may have written part of a mutable argument before it falls back, so
    mutable arguments are copied in and written back only on `BFA_OK`;
@@ -490,9 +494,10 @@ installs the runtime and runs the same flow on Linux and macOS.
 small project of `pack_cases.py`, then compares its output with an unported
 copy's after the port, after each edit of a function or constant (before and
 after the port's build step), with the edits undone, and ported again. Then
-one program uses two ported libraries with the same names in them. Add a case
-for every bug: a project in a few files, the functions that must run their
-kernels, the ones that must be declined and why.
+one program uses two ported libraries with the same names in them, and one
+replaces every builtin and library function that a kernel relies on, and puts
+it back. Add a case for every bug: a project in a few files, the functions that
+must run their kernels, the ones that must be declined and why.
 
 ```sh
 python3 adapters/tests/test_packs.py lua           # seconds, no Rust build

@@ -265,6 +265,7 @@ def analyze(module, qualname, root, types=None, returns=None):
     locals_ = _local_names(fn) - pnames
     consts = {}
     used_builtins = set()
+    used_math = {}          # what the module calls `math` -> the functions of it
     impure = []
     for node in _body_nodes(fn):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
@@ -288,9 +289,10 @@ def analyze(module, qualname, root, types=None, returns=None):
                 impure.append(f"unknown name `{n}`")
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             base = node.value.id
-            if base in module.__dict__ and module.__dict__[base] is math:
+            if base not in pnames and base not in locals_ and module.__dict__.get(base) is math:
                 if node.attr not in PURE_MATH:
                     impure.append(f"uses math.{node.attr}")
+                used_math.setdefault(base, set()).add(node.attr)
             elif base in pnames and isinstance(node.ctx, ast.Load):
                 pass
             elif base not in pnames and base not in locals_:
@@ -327,6 +329,16 @@ def analyze(module, qualname, root, types=None, returns=None):
             "text": f"No type hint says it, but every call of the workloads passed {seen}. The boundary glue checks "
                     "this on every call; the reference runs for anything else.",
         })
+    own = sorted(used_builtins - {"True", "False", "None"})
+    if own or used_math:
+        called = [f"`{n}`" for n in own] + [f"`{m}.{n}`" for m in sorted(used_math) for n in sorted(used_math[m])]
+        facts.append({
+            "id": "inferred.names",
+            "provenance": "inferred",
+            "guarded": True,
+            "text": f"These are Python's own (re-checked on every call by the boundary glue; the reference runs if one is "
+                    f"replaced): {', '.join(called)}.",
+        })
     for name, value in sorted(consts.items()):
         facts.append({
             "id": f"inferred.const.{name}",
@@ -349,7 +361,8 @@ def analyze(module, qualname, root, types=None, returns=None):
             "file": os.path.relpath(module.__file__, root),
             "kinds": kinds,
             "consts": {k: _const_json(v) for k, v in consts.items()},
-            "builtins": sorted(used_builtins - {"True", "False", "None"}),
+            "builtins": own,
+            "math": {m: sorted(x) for m, x in sorted(used_math.items())},
             **imports_of(fn_obj),
         },
     }
