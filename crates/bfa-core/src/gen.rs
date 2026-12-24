@@ -5,8 +5,12 @@
 //! outside the i64 range, which exercises the adapter's fallback path.
 //! Developer-approved domains (contract facts with `developer` provenance) are
 //! always respected; everything else is fair game.
+//!
+//! Where a contract has a `structure` (the kernel of a function that takes
+//! objects or lists of lists), numbers made up from nothing are no arguments at
+//! all. There every case is a variation of one that exists ([`Generator::near`]).
 
-use crate::contract::{Contract, ParamDomain};
+use crate::contract::{Contract, Fixed, ParamDomain};
 use crate::rng::Rng;
 use crate::types::{Scalar, Ty};
 use crate::value::Value;
@@ -31,6 +35,7 @@ const SPECIAL_FLOATS: [f64; 12] = [0.0, -0.0, 1.0, -1.0, 0.5, f64::INFINITY, f64
 pub struct Generator<'a> {
     c: &'a Contract,
     pub rng: Rng,
+    seeds: &'a [Case],
 }
 
 fn int_bounds(s: Scalar, d: Option<&ParamDomain>) -> (Option<i128>, Option<i128>) {
@@ -79,7 +84,59 @@ fn float_allowed(v: f64, d: Option<&ParamDomain>) -> bool {
 
 impl<'a> Generator<'a> {
     pub fn new(c: &'a Contract, seed: u64) -> Self {
-        Generator { c, rng: Rng::new(seed) }
+        Generator { c, rng: Rng::new(seed), seeds: &[] }
+    }
+
+    /// Makes cases near these, which are whole calls of the function, instead of from nothing.
+    pub fn near(mut self, seeds: &'a [Case]) -> Self {
+        self.seeds = seeds;
+        self
+    }
+
+    fn fixed(&self, i: usize) -> Option<Fixed> {
+        self.c.structure.get(&self.c.params[i].name).copied()
+    }
+
+    /// Other contents for a sequence of `n` values: for whole numbers, which are often indices, mostly some that it holds.
+    fn contents(&mut self, i: usize, old: &Value, n: usize, mode: Mode) -> Value {
+        let p = &self.c.params[i];
+        match old {
+            Value::List(items) if p.ty.elem().is_int() && !items.is_empty() && self.rng.chance(0.7) => {
+                Value::List((0..n).map(|_| self.rng.pick(items).clone()).collect())
+            }
+            _ => self.seq(p.ty.elem(), self.domain(&p.name), n, mode),
+        }
+    }
+
+    /// A variation of one of the seeds. In half of the cases only the contents of sequences and the floats are others: the
+    /// sizes still go together. In the rest, one parameter changes as well, or any of them.
+    fn variation(&mut self, mode: Mode) -> Case {
+        let c = self.c;
+        let mut case = self.rng.pick(self.seeds).clone();
+        let how = self.rng.below(8);
+        let one = self.rng.below(c.params.len().max(1) as u64) as usize;
+        for (i, p) in c.params.iter().enumerate() {
+            let (d, fixed) = (self.domain(&p.name), self.fixed(i));
+            let free = fixed.is_none() && (how == 7 && self.rng.chance(0.5) || (4..7).contains(&how) && i == one);
+            match p.ty {
+                _ if fixed == Some(Fixed::All) => {}
+                Ty::Scalar(s) if free || s.is_float() && self.rng.chance(0.5) => {
+                    let edges = self.edge_scalars(s, d);
+                    case[i] = if self.rng.chance(0.2) && !edges.is_empty() { self.rng.pick(&edges).clone() } else { self.scalar(s, d, false) };
+                }
+                Ty::Slice(_) | Ty::MutSlice(_) if free || self.rng.chance(if p.ty.elem().is_int() { 0.3 } else { 0.7 }) => {
+                    let n = match (&case[i], free) {
+                        (_, true) => self.len_for(d, Mode::Random { max_len: 64 }),
+                        (Value::List(v), _) => v.len(),
+                        (Value::Bytes(v), _) => v.len(),
+                        _ => continue,
+                    };
+                    case[i] = self.contents(i, &case[i].clone(), n, mode);
+                }
+                _ => {}
+            }
+        }
+        case
     }
 
     fn domain(&self, param: &str) -> Option<&'a ParamDomain> {
@@ -212,6 +269,9 @@ impl<'a> Generator<'a> {
 
     /// One input case.
     pub fn case(&mut self, mode: Mode) -> Case {
+        if !self.seeds.is_empty() {
+            return self.variation(mode);
+        }
         let c = self.c;
         // Decide shared lengths: developer groups always; otherwise slices
         // usually share a length (most multi-sequence kernels need it).
@@ -315,6 +375,9 @@ impl<'a> Generator<'a> {
     /// Deterministic edge-case corpus: a typical case, then each parameter
     /// swept through its edge values and boundary lengths.
     pub fn edge_corpus(&mut self, limit: usize) -> Vec<Case> {
+        if !self.seeds.is_empty() {
+            return spread(self.edges_near(), limit);
+        }
         let c = self.c;
         let base = self.case(Mode::Random { max_len: 8 });
         let mut out: Vec<Case> = vec![base.clone()];
@@ -358,10 +421,47 @@ impl<'a> Generator<'a> {
                 }
             }
         }
-        if out.len() > limit {
-            // Keep a deterministic spread rather than a prefix.
-            let step = out.len() as f64 / limit as f64;
-            out = (0..limit).map(|k| out[(k as f64 * step) as usize].clone()).collect();
+        spread(out, limit)
+    }
+
+    /// The seeds, and in some of them each parameter with its edge values: at one position of a sequence, and at all.
+    fn edges_near(&mut self) -> Vec<Case> {
+        let c = self.c;
+        let mut out: Vec<Case> = self.seeds.to_vec();
+        for (i, p) in c.params.iter().enumerate() {
+            let (d, fixed) = (self.domain(&p.name), self.fixed(i));
+            if fixed == Some(Fixed::All) {
+                continue;
+            }
+            for e in self.edge_scalars(p.ty.elem(), d) {
+                for _ in 0..2 {
+                    let mut case = self.rng.pick(self.seeds).clone();
+                    match &mut case[i] {
+                        Value::List(items) if self.rng.chance(0.3) => items.fill(e.clone()),
+                        Value::List(items) if !items.is_empty() => {
+                            let k = self.rng.below(items.len() as u64) as usize;
+                            items[k] = e.clone();
+                        }
+                        Value::Bytes(b) if !b.is_empty() => {
+                            let k = self.rng.below(b.len() as u64) as usize;
+                            b[k] = e.as_i128().unwrap_or(0) as u8;
+                        }
+                        Value::List(_) | Value::Bytes(_) => continue,
+                        slot => *slot = e.clone(),
+                    }
+                    out.push(case);
+                }
+            }
+            if p.ty.is_seq() && fixed.is_none() {
+                for n in [0, 1, 2, 3, 7, 8, 17, 64] {
+                    if d.and_then(|d| d.min_len).is_some_and(|m| n < m) || d.and_then(|d| d.max_len).is_some_and(|m| n > m) {
+                        continue;
+                    }
+                    let mut case = self.rng.pick(self.seeds).clone();
+                    case[i] = self.contents(i, &case[i].clone(), n, Mode::Random { max_len: n });
+                    out.push(case);
+                }
+            }
         }
         out
     }
@@ -378,6 +478,9 @@ impl<'a> Generator<'a> {
         let seqs: Vec<usize> = (0..c.params.len()).filter(|&i| c.params[i].ty.is_seq()).collect();
         if seqs.is_empty() {
             return vec![];
+        }
+        if !self.seeds.is_empty() {
+            return self.lanes_near(&seqs, limit);
         }
         let mut groups: Vec<Vec<usize>> = vec![];
         for &i in &seqs {
@@ -437,6 +540,30 @@ impl<'a> Generator<'a> {
         lengths
     }
 
+    /// The same near the seeds: each special value at every one of the first positions of a sequence, whose length stays.
+    fn lanes_near(&mut self, seqs: &[usize], limit: usize) -> Vec<Case> {
+        let c = self.c;
+        let mut planted = vec![];
+        for &i in seqs {
+            let p = &c.params[i];
+            if self.fixed(i) == Some(Fixed::All) {
+                continue;
+            }
+            for v in self.lane_specials(p.ty.elem(), self.domain(&p.name)) {
+                for pos in 0..LANE_LEN {
+                    let mut case = self.rng.pick(self.seeds).clone();
+                    match &mut case[i] {
+                        Value::List(items) if pos < items.len() => items[pos] = v.clone(),
+                        Value::Bytes(b) if pos < b.len() => b[pos] = v.as_i128().unwrap_or(0) as u8,
+                        _ => continue,
+                    }
+                    planted.push(case);
+                }
+            }
+        }
+        spread(planted, limit)
+    }
+
     /// The edge values a vector lane can mishandle on its own: NaN (unordered
     /// in every comparison), signed zeros, infinities, extremes, a subnormal;
     /// for integers zero, -1 and the int64 limits (and one past them).
@@ -475,9 +602,16 @@ impl<'a> Generator<'a> {
         }
         let i = self.rng.below(c.params.len() as u64) as usize;
         let p = &c.params[i];
-        let d = self.domain(&p.name);
+        let (d, fixed) = (self.domain(&p.name), self.fixed(i));
         let edges = self.edge_scalars(p.ty.elem(), d);
         match (&mut out[i], p.ty) {
+            _ if fixed == Some(Fixed::All) => return out,
+            (Value::List(items), _) if fixed == Some(Fixed::Length) => {
+                if !items.is_empty() {
+                    let k = self.rng.below(items.len() as u64) as usize;
+                    items[k] = if self.rng.chance(0.5) && !edges.is_empty() { self.rng.pick(&edges).clone() } else { self.scalar(p.ty.elem(), d, false) };
+                }
+            }
             (slot, Ty::Scalar(_)) => {
                 *slot = if self.rng.chance(0.5) && !edges.is_empty() { self.rng.pick(&edges).clone() } else { self.scalar(p.ty.elem(), d, false) };
             }
@@ -520,6 +654,15 @@ impl<'a> Generator<'a> {
         }
         out
     }
+}
+
+/// At most `limit` of the cases: a deterministic spread rather than a prefix.
+fn spread(cases: Vec<Case>, limit: usize) -> Vec<Case> {
+    if cases.len() <= limit {
+        return cases;
+    }
+    let step = cases.len() as f64 / limit as f64;
+    (0..limit).map(|k| cases[(k as f64 * step) as usize].clone()).collect()
 }
 
 fn r_chance(r: &mut Rng, p: f64) -> bool {
@@ -613,6 +756,40 @@ pub fn mutate_value(v: &Value, r: &mut Rng) -> Value {
                 Value::Tuple(it)
             }
         }
+        Value::Array { code, items } => {
+            // Its numbers have to fit the type code: others that it holds, or 0.
+            let mut it = items.clone();
+            let at = |r: &mut Rng, n: usize| r.below(n as u64) as usize;
+            match r.below(6) {
+                0 if !it.is_empty() => {
+                    it.remove(at(r, it.len()));
+                }
+                1 if !it.is_empty() => {
+                    let i = at(r, it.len());
+                    it.insert(i, it[i].clone());
+                }
+                2 => it.truncate(it.len() / 2),
+                3 if !it.is_empty() => {
+                    let (i, j) = (at(r, it.len()), at(r, it.len()));
+                    it[i] = it[j].clone();
+                }
+                _ if !it.is_empty() => {
+                    let i = at(r, it.len());
+                    it[i] = if matches!(it[i], Value::Float(_)) { mutate_value(&it[i], r) } else { Value::int(0) };
+                }
+                _ => {}
+            }
+            Value::Array { code: code.clone(), items: it }
+        }
+        Value::New { ty, attrs } => {
+            let mut attrs = attrs.clone();
+            if !attrs.is_empty() {
+                let i = r.below(attrs.len() as u64) as usize;
+                attrs[i].1 = mutate_value(&attrs[i].1, r);
+            }
+            Value::New { ty: ty.clone(), attrs }
+        }
+        Value::Shared { id, value } => Value::Shared { id: *id, value: Box::new(mutate_value(value, r)) },
         Value::Dict(kv) => {
             let mut kv = kv.clone();
             if !kv.is_empty() {
@@ -739,12 +916,52 @@ mod tests {
             domain: BTreeMap::new(),
             equal_len: vec![],
             compare: ComparePolicy::default(),
+            block: false,
+            structure: BTreeMap::new(),
             approved: vec![],
             source: String::new(),
             adapter: serde_json::Value::Null,
         };
         c.normalize();
         c
+    }
+
+    #[test]
+    fn variations_keep_the_structure() {
+        let slice = |s| Ty::Slice(s);
+        let mut c = contract(vec![
+            ("n", Ty::Scalar(Scalar::BigInt)),
+            ("t", Ty::Scalar(Scalar::F64)),
+            ("rows", slice(Scalar::BigInt)),
+            ("data", Ty::MutSlice(Scalar::F64)),
+            ("free", slice(Scalar::BigInt)),
+        ]);
+        c.structure = [("rows".to_string(), Fixed::All), ("data".to_string(), Fixed::Length)].into();
+        let ints = |xs: &[i128]| Value::List(xs.iter().map(|x| Value::int(*x)).collect());
+        let seeds: Vec<Case> = (2..5)
+            .map(|n| vec![Value::int(n), Value::Float(0.5), ints(&[0, n, n, n]), Value::List(vec![Value::Float(1.0); 2 * n as usize]), ints(&[3, 4])])
+            .collect();
+        let mut g = Generator::new(&c, 7).near(&seeds);
+        let mut cases = g.corpus(400, Mode::Random { max_len: 64 });
+        cases.extend(g.edge_corpus(4000));
+        cases.extend(g.lane_corpus(4000));
+        for k in 0..400 {
+            let m = g.mutate(&cases[k]);
+            cases.push(m);
+        }
+        let len = |v: &Value| match v {
+            Value::List(v) => v.len(),
+            _ => panic!("{v:?}"),
+        };
+        for case in &cases {
+            let seed = seeds.iter().find(|s| s[2] == case[2]).expect("a seed's rows");
+            assert_eq!(len(&case[3]), len(&seed[3]));
+        }
+        // Everything that may change does, and most sizes still go together.
+        let together = cases.iter().filter(|c| seeds.iter().any(|s| s[2] == c[2] && s[0] == c[0])).count();
+        assert!(together * 2 > cases.len() && together < cases.len(), "{together} of {}", cases.len());
+        assert!(cases.iter().any(|c| len(&c[4]) == 0) && cases.iter().any(|c| matches!(&c[1], Value::Float(f) if f.is_nan())));
+        assert!(cases.iter().any(|c| matches!(&c[3], Value::List(v) if v.iter().any(|x| matches!(x, Value::Float(f) if f.is_infinite())))));
     }
 
     #[test]

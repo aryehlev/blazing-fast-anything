@@ -91,10 +91,11 @@ pub fn only_adds_hooks(old: &str, new: &str) -> bool {
     let (old, new) = (strip_hook(old), strip_hook(new));
     new == old || (!old.is_empty() && !old.ends_with('\n') && new.strip_suffix('\n') == Some(old.as_str()))
 }
-/// Manifest version 4: kernels and glue are assembly, and `function.txt` says
-/// which text of the function each kernel stands for. What the runtime files
-/// and the glue ask of each other belongs to the version too.
-pub const VERSION: u32 = 4;
+/// Manifest version 5: kernels and glue are assembly, `function.txt` says
+/// which text of the function each kernel stands for, and `contract.json` what
+/// else it takes for granted. What the runtime files and the glue ask of each
+/// other belongs to the version too.
+pub const VERSION: u32 = 5;
 /// The runtime files of `bfa_native/` the adapter ships (unchanged), and the
 /// one that builds the kernels.
 fn runtime_files(files: &serde_json::Value) -> (Vec<(String, String)>, String) {
@@ -166,16 +167,26 @@ fn module_and_file(c: &Contract) -> Result<(String, String, String)> {
     Ok((module, qualname, file))
 }
 
+/// Is this Python's `if __name__ == "__main__":`? What is below it runs only in the script that is started
+/// (bfa_capture.py uses the same rule).
+fn starts_program(line: &str) -> bool {
+    let words: String = line.split_whitespace().collect();
+    line.starts_with("if")
+        && ["if", "if("].iter().any(|open| {
+            ["\"", "'"].iter().any(|q| {
+                let close = if open.len() > 2 { ")" } else { "" };
+                words.starts_with(&format!("{open}__name__=={q}__main__{q}{close}:"))
+            })
+        })
+}
+
 /// Insert the hook block into a module's source (idempotent).
 pub fn add_hook(text: &str, hook: &str) -> String {
     if text.contains(HOOK_BEGIN) {
         return text.to_string();
     }
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let main = lines.iter().rposition(|l| {
-        let t = l.trim_end();
-        t == "if __name__ == \"__main__\":" || t == "if __name__ == '__main__':"
-    });
+    let main = lines.iter().rposition(|l| starts_program(l));
     let mut out = String::new();
     match main {
         Some(i) => {
@@ -611,6 +622,27 @@ mod tests {
         assert_eq!(add_hook(&out, "# --- bfa:native y\n"), out);
         let t2 = "def f():\n    pass";
         assert!(add_hook(t2, "# --- bfa:native x\n").ends_with("# --- bfa:native x\n"));
+    }
+
+    #[test]
+    fn the_line_that_starts_a_program_is_found_however_it_is_written() {
+        for line in [
+            "if __name__ == \"__main__\":\n",
+            "if __name__=='__main__': main()\n",
+            "if (__name__ == \"__main__\"):  # start\n",
+            "if(__name__==\"__main__\"):\r\n",
+            "if  __name__  ==  '__main__' :\n",
+        ] {
+            assert!(starts_program(line), "{line:?}");
+            let text = format!("def f():\n    pass\n\n{line}    f()\n");
+            let out = add_hook(&text, "# --- bfa:native x\n# --- end bfa:native ---\n");
+            assert!(out.ends_with(&format!("# --- end bfa:native ---\n\n{line}    f()\n")), "{out}");
+        }
+        for line in
+            ["    if __name__ == \"__main__\":\n", "# if __name__ == \"__main__\":\n", "if __name__ == \"__mp_main__\":\n", "if name == \"__main__\":\n"]
+        {
+            assert!(!starts_program(line), "{line:?}");
+        }
     }
 
     #[test]

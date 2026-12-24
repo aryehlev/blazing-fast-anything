@@ -24,7 +24,7 @@
 
 use crate::adapter::{adapter_command, Adapter, RpcError};
 use crate::config::{Config, Workload};
-use crate::lab::{case_elems, case_to_replay, finish_contract, quick_first, Lab, GENERATED_ELEMS, PATIENCE, PROBE_ELEMS};
+use crate::lab::{case_elems, cases_to_replay, finish_contract, quick_first, typed_calls, Lab, GENERATED_ELEMS, PATIENCE, PROBE_ELEMS};
 use crate::model::{now, Attempt, Evidence, NativeEvidence, Session, Strategy};
 use crate::port;
 use crate::proc::{self, RunOut};
@@ -539,11 +539,14 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                 // contract: boundaries real workloads rarely reach.
                 let mut typed = vec![];
                 let contract = orig_rep.call("inspect", json!({"function": function}), 120).ok().and_then(|raw| finish_contract(cfg, function, raw).ok());
+                let mut small = vec![];
                 if let Some(c) = &contract {
-                    let mut g = Generator::new(c, cfg.proof.seed ^ 0x7E57);
+                    let mut call = |method: &str, params: J| orig_rep.call(method, params, 300);
+                    small = typed_calls(c, seeds.clone(), cfg.proof.seed, &mut call)?.small;
+                    let mut g = Generator::new(c, cfg.proof.seed ^ 0x7E57).near(&small);
                     let mut v = g.edge_corpus(cfg.native.lab.edge_cases.min(400));
                     v.extend(g.corpus(200, Mode::Random { max_len: cfg.native.lab.max_len }));
-                    typed = quick_first(v).iter().map(|case| case_to_replay(c, case)).collect();
+                    typed = cases_to_replay(c, quick_first(v), &mut call)?;
                 }
                 let of_kind = |kind: &'static str, cases: Vec<Vec<J>>| cases.into_iter().map(|c| (kind, c)).collect::<Vec<_>>();
                 let (mut kinds, mut all): (Vec<&str>, Vec<Vec<J>>) = take_turns(vec![
@@ -666,7 +669,7 @@ pub fn verify(store: &Store, cfg: &Config, session: &mut Session, attempt: &mut 
                         }
                         // Survived the replay: is the replay thin, or is the mutant equivalent?
                         if probe.is_none() {
-                            let mut cases = probe_cases(cfg, function, contract.as_ref(), &seeds);
+                            let mut cases = probe_cases(cfg, function, contract.as_ref(), &seeds, &small, &mut orig_rep)?;
                             let pid = format!("{id}-probe");
                             let po = orig_rep.reference(function, &pid, &mut cases, &mut vec![], cfg)?;
                             probe = Some((pid, cases, po));
@@ -927,14 +930,21 @@ fn try_mutant(
 /// A much larger corpus used only to tell equivalent mutants from a thin
 /// replay: contract-typed random and edge cases, or heavy fuzzing of the
 /// captured calls when there is no contract.
-fn probe_cases(cfg: &Config, function: &str, contract: Option<&bfa_core::Contract>, seeds: &[Vec<Value>]) -> Vec<Vec<J>> {
+fn probe_cases(
+    cfg: &Config,
+    function: &str,
+    contract: Option<&bfa_core::Contract>,
+    seeds: &[Vec<Value>],
+    small: &[Vec<Value>],
+    rep: &mut Replayer,
+) -> Result<Vec<Vec<J>>> {
     let (mut typed, mut mutated) = (vec![], vec![]);
     let mut rng = Rng::derive(cfg.proof.seed ^ 0x9B0B, function);
     if let Some(c) = contract {
-        let mut g = Generator::new(c, cfg.proof.seed ^ 0x9B0B);
+        let mut g = Generator::new(c, cfg.proof.seed ^ 0x9B0B).near(small);
         let mut v = g.edge_corpus(cfg.native.lab.edge_cases);
         v.extend(g.corpus(cfg.native.lab.differential_cases.max(1000), Mode::Random { max_len: cfg.native.lab.max_len }));
-        typed.extend(quick_first(v).iter().map(|case| case_to_replay(c, case)));
+        typed = cases_to_replay(c, quick_first(v), &mut |method, params| rep.call(method, params, 300))?;
     }
     if !seeds.is_empty() {
         let mut budget = PROBE_ELEMS;
@@ -950,7 +960,7 @@ fn probe_cases(cfg: &Config, function: &str, contract: Option<&bfa_core::Contrac
             }
         }
     }
-    take_turns(vec![typed, mutated])
+    Ok(take_turns(vec![typed, mutated]))
 }
 
 fn to_status(c: &Check) -> Status {

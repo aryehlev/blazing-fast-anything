@@ -160,6 +160,16 @@ fn num_str(n: Num) -> String {
     }
 }
 
+/// What of a parameter belongs to the structure of the arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fixed {
+    /// Its value, or all of its values.
+    All,
+    /// How many values it has.
+    Length,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Contract {
     /// Fully qualified source function, e.g. `kernels.sum_squares`.
@@ -178,6 +188,15 @@ pub struct Contract {
     pub equal_len: Vec<Vec<String>>,
     #[serde(default)]
     pub compare: ComparePolicy,
+    /// The arguments come in memory, not in registers: the kernel's only argument is the address of a block with one
+    /// 8-byte word for each. For functions with more arguments than a kernel's registers hold.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub block: bool,
+    /// Parameters that say how the arguments hang together, where the source language passes objects or lists of lists
+    /// and the kernel gets their numbers: where each row lies, how many items there are. Made-up values there belong to
+    /// no arguments of the function at all, so tests keep them as they are in calls that exist.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub structure: BTreeMap<String, Fixed>,
     /// Inferred fact ids the developer has approved candidates to rely on.
     #[serde(default)]
     pub approved: Vec<String>,
@@ -382,9 +401,12 @@ impl Contract {
         v
     }
 
-    /// Whether every argument fits in a register on `arch`, as the ABI requires.
+    /// Whether a kernel can get its arguments on `arch`: each in a register, or all of them in a block.
     pub fn abi_fits(&self, arch: &str) -> Result<(), String> {
         let regs = AbiRegs::of(arch).ok_or_else(|| format!("no kernel ABI for {arch}"))?;
+        if self.block {
+            return Ok(());
+        }
         let args = self.abi_args();
         for (class, have, what) in [(ArgClass::Int, regs.int.len(), "integer/pointer"), (ArgClass::Float, regs.float.len(), "floating-point")] {
             let n = args.iter().filter(|a| a.class == class).count();
@@ -404,10 +426,18 @@ impl Contract {
         let Some(regs) = AbiRegs::of(arch) else { return format!("no kernel ABI for {arch}") };
         let mut t = String::new();
         let mangled = if os == "macos" { format!(" (Mach-O symbol `_{}`)", self.symbol) } else { String::new() };
-        let _ = writeln!(t, "Kernel ABI v1 on {arch} ({}); every argument travels in a register.", regs.convention);
+        let how = if self.block { "the arguments come in a block of 8-byte words" } else { "every argument travels in a register" };
+        let _ = writeln!(t, "Kernel ABI v1 on {arch} ({}); {how}.", regs.convention);
         let _ = writeln!(t, "symbol  `{}`{mangled}: global, exported", self.symbol);
+        if self.block {
+            let _ = writeln!(t, "{:<7} args: address of the block, which is read-only; its words, by their byte offsets:", regs.int[0]);
+        }
         let (mut ni, mut nf) = (0, 0);
-        for a in self.abi_args() {
+        for (k, a) in self.abi_args().into_iter().enumerate() {
+            if self.block {
+                let _ = writeln!(t, "{:<7} {}: {}", format!("+{}", 8 * k), a.name, a.what.replace("the register", "the word"));
+                continue;
+            }
             let reg = match a.class {
                 ArgClass::Int => {
                     ni += 1;
@@ -471,6 +501,8 @@ mod tests {
             domain: BTreeMap::new(),
             equal_len: vec![],
             compare: ComparePolicy::default(),
+            block: false,
+            structure: BTreeMap::new(),
             approved: vec![],
             source: String::new(),
             adapter: serde_json::Value::Null,
@@ -495,6 +527,25 @@ mod tests {
         assert!(wide.abi_fits("aarch64").unwrap_err().contains("has 8"));
         wide.params.pop();
         assert!(wide.abi_fits("aarch64").is_ok() && wide.abi_fits("x86_64").is_err());
+        // More than registers hold: a block, the same on every machine.
+        wide.block = true;
+        assert!(wide.abi_fits("x86_64").is_ok());
+        let x = wide.abi("x86_64", "linux");
+        assert!(x.contains("in a block of 8-byte words") && x.contains("rdi     args: address of the block"), "{x}");
+        assert!(x.contains("+0      s0: address") && x.contains("+8      s0_len:") && x.contains("+48     out: where"), "{x}");
+    }
+
+    #[test]
+    fn what_most_contracts_do_not_say_leaves_no_trace() {
+        // Contracts are stored in ports and compared as text.
+        let mut c = sample();
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(!text.contains("block") && !text.contains("structure"), "{text}");
+        c.block = true;
+        c.structure.insert("xs".into(), Fixed::Length);
+        let back: Contract = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
+        assert!(serde_json::to_string(&c).unwrap().contains(r#""structure":{"xs":"length"}"#));
     }
 
     #[test]

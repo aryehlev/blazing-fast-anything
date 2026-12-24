@@ -445,6 +445,14 @@ class Glue:
             self.raise_("PyExc_RuntimeError", f"`{name}` changed since the kernel was verified")
             f.place(ok)
             found.append(v)
+        f.ret(self.installed(orig, g, [("original", 0, orig), ("globals", 0, g)] + [("consts", 8 * i, v) for i, v in enumerate(found)]))
+        f.place(bad)
+        self.raise_("PyExc_TypeError", "bind(original, module_globals): expected a function and a dict")
+
+    def installed(self, orig, g, kept):
+        """The function to install for the original: a new object, with `kept` (what this extension refers to from now on:
+        [(data, offset, object)]) in place."""
+        f = self.f
         fail, readable = f.label(), f.label()
         text = self.docstring(orig, fail)
         utf8 = f.call("PyUnicode_AsUTF8AndSize", [text, f.li(0)], ret=I)
@@ -454,8 +462,7 @@ class Glue:
         f.ret(f.li(0))
         f.place(readable)
         f.store("i64", self.data("method"), utf8, disp=24)  # ml_doc
-        for name, disp, v in [("original", 0, orig), ("globals", 0, g), ("doc", 0, text)] + [
-                ("consts", 8 * i, v) for i, v in enumerate(found)]:
+        for name, disp, v in kept + [("doc", 0, text)]:
             if v is not text:  # that one is ours already
                 f.call("Py_IncRef", [v])
             slot = self.data(name)
@@ -463,15 +470,14 @@ class Glue:
             f.store("i64", slot, v, disp=disp)
             f.call("Py_DecRef", [old])  # accepts NULL
         module = f.call("PyDict_GetItemString", [g, self.cstr("__name__")], ret=I)
-        f.ret(f.call("PyCFunction_NewEx", [self.data("method"), f.li(0), module], ret=I))
-        f.place(bad)
-        self.raise_("PyExc_TypeError", "bind(original, module_globals): expected a function and a dict")
+        return f.call("PyCFunction_NewEx", [self.data("method"), f.li(0), module], ret=I)
 
     def docstring(self, orig, fail):
         """A new str: the line inspect.signature reads, and the docstring the original has now
         (`python -OO` leaves it out)."""
         f = self.f
-        line = f"{self.name}({', '.join(p['name'] for p in self.c['params'])})\n--\n\n"
+        params = self.adapter.get("signature") or ", ".join(p["name"] for p in self.c["params"])
+        line = f"{self.name}({params})\n--\n\n"
         joined = f.label()
         doc = f.call("PyObject_GetAttrString", [orig, self.cstr("__doc__")], ret=I)
         f.bri("eq", doc, 0, fail)
@@ -562,12 +568,19 @@ class Glue:
         f.call("Py_DecRef", [n])
         f.call("Py_DecRef", [lst])
         f.bri("eq", good, 0, bad)
+        self.probe(bad)
         f.ret(f.call("PyModule_Create2", [self.data("moddef"), f.li(3)], ret=I))
         f.place(bad)
         self.raise_("PyExc_ImportError", "BFA glue: this Python's object layout differs from the one the "
                                          "assembly glue reads (free-threaded or debug build?)")
         f.place(fail)
         f.ret(f.li(0))
+
+    def probe(self, bad):
+        """More of the running interpreter to look at when the module is loaded."""
+
+    def more_methods(self):
+        return []
 
     def gen_tables(self):
         m = self.m
@@ -578,6 +591,7 @@ class Glue:
                  ("stats", "bfa_glue_stats", METH_NOARGS, "(calls, fallbacks)")]
         if self.t.os == "macos":
             table.append(("sysctl", "bfa_glue_sysctl", METH_O, "sysctl(name: bytes) -> bytes | None"))
+        table += self.more_methods()
         for name, func, flags, d in table:
             methods += [("addr", ("data", m.cstring(name))), ("addr", ("func", func)), ("long", flags),
                         ("long", 0), ("addr", ("data", m.cstring(d)))]
@@ -593,15 +607,22 @@ class Glue:
                            ("addr", ("data", "methods")), ("quad", 0), ("quad", 0), ("quad", 0), ("quad", 0)])
 
 
+    def write(self):
+        self.gen_call()
+        self.gen_bind()
+        self.gen_stats()
+        if self.t.os == "macos":
+            self.gen_sysctl()
+        self.gen_init()
+        self.gen_tables()
+        for fn in self.m.funcs:
+            A.optimize(fn)
+        return self.m.emit()
+
+
 def generate(contract, ext_name, target):
-    g = Glue(contract, ext_name, target)
-    g.gen_call()
-    g.gen_bind()
-    g.gen_stats()
-    if target.os == "macos":
-        g.gen_sysctl()
-    g.gen_init()
-    g.gen_tables()
-    for fn in g.m.funcs:
-        A.optimize(fn)
-    return g.m.emit()
+    if (contract.get("adapter") or {}).get("layout"):
+        import bfa_layout_glue
+
+        return bfa_layout_glue.generate(contract, ext_name, target)
+    return Glue(contract, ext_name, target).write()

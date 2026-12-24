@@ -8,7 +8,7 @@
 //!   an input, crashes the harness instead of corrupting the host; empty
 //!   sequences are passed as NULL, as the ABI allows;
 //! * the result is written into a buffer of exactly its size, also against a
-//!   guard page;
+//!   guard page; so is the block of arguments of a kernel that gets one;
 //! * the kernel is called through an assembly trampoline that puts canaries
 //!   in every callee-saved register, then checks that the kernel preserved
 //!   them, the stack pointer and the floating-point control state.
@@ -527,25 +527,21 @@ fn guard_run(dir: &Path) -> Result<String, (i32, String)> {
     let n = r.u32().map_err(err)?;
     let mut fallbacks = 0u64;
     for k in 0..n {
-        let mut ints: Vec<u64> = vec![];
-        let mut floats: Vec<f64> = vec![];
+        // Every argument in ABI order, as the 8 bytes that hold it.
+        let mut args: Vec<(ArgClass, u64)> = vec![];
         let mut bufs = vec![];
         for p in &c.params {
             match p.ty {
                 Ty::Scalar(s) => {
                     let raw = r.u64().map_err(err)?;
-                    match ArgClass::of(s) {
-                        ArgClass::Float if s == Scalar::F32 => floats.push(f64::from_bits(raw & 0xffff_ffff)),
-                        ArgClass::Float => floats.push(f64::from_bits(raw)),
-                        ArgClass::Int => ints.push(raw),
-                    }
+                    args.push((ArgClass::of(s), if s == Scalar::F32 { raw & 0xffff_ffff } else { raw }));
                 }
                 Ty::Slice(s) | Ty::MutSlice(s) => {
                     let len = r.u64().map_err(err)? as usize;
                     let bytes = r.take(len * s.abi_size()).map_err(err)?;
                     let b = GuardBuf::new(bytes, !p.ty.is_mut()).map_err(err)?;
-                    ints.push(b.data as u64);
-                    ints.push(len as u64);
+                    args.push((ArgClass::Int, b.data as u64));
+                    args.push((ArgClass::Int, len as u64));
                     bufs.push(b);
                 }
             }
@@ -553,11 +549,20 @@ fn guard_run(dir: &Path) -> Result<String, (i32, String)> {
         let out = match c.returns {
             RetTy::Scalar(s) => {
                 let b = GuardBuf::new(&vec![0u8; s.abi_size()], false).map_err(err)?;
-                ints.push(b.data as u64);
+                args.push((ArgClass::Int, b.data as u64));
                 Some(b)
             }
             _ => None,
         };
+        if c.block {
+            let words: Vec<u8> = args.iter().flat_map(|(_, w)| w.to_le_bytes()).collect();
+            let b = GuardBuf::new(&words, true).map_err(err)?;
+            args = vec![(ArgClass::Int, b.data as u64)];
+            bufs.push(b);
+        }
+        let of = |class: ArgClass| args.iter().filter(move |a| a.0 == class).map(|a| a.1);
+        let mut ints: Vec<u64> = of(ArgClass::Int).collect();
+        let mut floats: Vec<f64> = of(ArgClass::Float).map(f64::from_bits).collect();
         debug_assert!(ints.len() <= regs.int.len() && floats.len() <= regs.float.len());
         ints.resize(8, 0);
         floats.resize(8, 0.0);
@@ -600,6 +605,8 @@ mod tests {
             domain: BTreeMap::new(),
             equal_len: vec![],
             compare: ComparePolicy::default(),
+            block: false,
+            structure: BTreeMap::new(),
             approved: vec![],
             source: String::new(),
             adapter: serde_json::Value::Null,

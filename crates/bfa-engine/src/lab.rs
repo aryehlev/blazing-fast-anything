@@ -85,6 +85,10 @@ pub struct KernelSession {
     pub failures: Vec<String>,
     pub profile_share: Option<f64>,
     pub captured: Vec<Case>,
+    /// What generated cases start from, where the kernel's parameters are not the function's own.
+    seeds: Vec<Case>,
+    /// How long the original ran for generated cases.
+    waited: Duration,
 }
 
 /// A shared progress sink.
@@ -120,10 +124,58 @@ struct V {
 pub const PATIENCE: u64 = 4;
 /// About how long the rounds of one benchmark may take.
 const BENCH_NS: f64 = 20e9;
+/// How long the original should take for the calls of a benchmark: some of them do where all take longer.
+const PASS_NS: f64 = 0.2e9;
+/// Once the original has run this long for the corpora, those of the first generation do for the next ones too.
+const LONG: Duration = Duration::from_secs(4);
 /// The failure of a kernel that is right and of no use.
 const HANDS_BACK: &str = "hands every call like the workload's back to the original";
 /// Corpora that enumerate a function's whole domain.
 const EXHAUSTIVE: &str = "exhaustive-";
+/// Corpora of generated cases, by how their names start.
+const MADE_UP: [&str; 5] = ["edge", "lanes", "rand-", "fuzz-", "heldout"];
+/// The outcome of values that make no arguments of the function: whatever runs them, they show nothing.
+const NOT_A_CASE: &str = "BFA:NotACase";
+/// Small calls to make from the captured ones.
+const SMALL_CALLS: usize = 48;
+/// Elements of a corpus that varies whole calls.
+const VARIED_ELEMS: usize = 1 << 20;
+
+/// Calls of a function as its kernel sees them.
+#[derive(Default)]
+pub struct TypedCalls {
+    pub calls: Vec<Case>,
+    /// Smaller calls made of these, for generated cases to start from.
+    pub small: Vec<Case>,
+}
+
+/// Does the kernel take other parameters than the function: the numbers in its objects, tuples and nested lists?
+fn has_layout(c: &Contract) -> bool {
+    c.adapter.get("layout").is_some_and(J::is_object)
+}
+
+type Caller<'a> = &'a mut dyn FnMut(&str, J) -> Result<J>;
+
+/// The captured calls that a kernel for the contract could get, with its parameters.
+pub fn typed_calls(c: &Contract, captured: Vec<Case>, seed: u64, call: Caller) -> Result<TypedCalls> {
+    if !has_layout(c) {
+        return Ok(TypedCalls { calls: captured.into_iter().filter(|x| case_fits(c, x)).collect(), small: vec![] });
+    }
+    let cases: Vec<Vec<J>> = captured.iter().map(|c| c.iter().map(Value::to_json).collect()).collect();
+    let r = call("flatten", json!({"contract": c, "cases": cases, "count": SMALL_CALLS, "seed": seed}))?;
+    let typed = |key: &str| -> Vec<Case> {
+        let of = |case: &J| case.as_array()?.iter().map(|v| Value::from_json(v).ok()).collect::<Option<Case>>();
+        r[key].as_array().into_iter().flatten().filter_map(of).filter(|x| case_fits(c, x)).collect()
+    };
+    let (calls, mut small) = (typed("cases"), typed("small"));
+    if small.is_empty() {
+        // The smallest that there are.
+        small = calls.clone();
+        small.sort_by_key(case_elems);
+        small.truncate(8);
+    }
+    Ok(TypedCalls { calls, small })
+}
 
 /// Generated inputs in the order of their largest integer argument. Such an
 /// argument often bounds a loop, and the original's time for a corpus is
@@ -251,6 +303,8 @@ impl Lab {
         let mut params = json!({"function": ks.contract.function, "impl": imp, "corpus": id, "timeout_ms": each});
         if let Some(l) = limit {
             params["budget_ms"] = json!(l.as_millis() as u64);
+            // There are enough made-up cases: one that takes long is not worth its time.
+            params["made_up"] = json!(MADE_UP.iter().any(|m| id.starts_with(m)));
         }
         let r = self.call("execute", params, 60 + n.saturating_mul(each) / 1000)?;
         r["outcomes"]
@@ -266,13 +320,25 @@ impl Lab {
             return Ok(r.clone());
         }
         let limit = self.cfg.proof.corpus_timeout.0 * if id.starts_with(EXHAUSTIVE) { 6 } else { 1 };
-        let mut r = match self.run_impl(ks, id, json!({"kind": "reference"}), Some(limit)) {
+        let start = Instant::now();
+        let outcomes = self.run_impl(ks, id, json!({"kind": "reference"}), Some(limit));
+        if MADE_UP.iter().any(|m| id.starts_with(m)) {
+            ks.waited += start.elapsed();
+        }
+        let mut r = match outcomes {
             Ok(r) => r,
             Err(e) => {
                 self.adapter.restart()?;
                 bail!("reference implementation failed on corpus {id}: {e}");
             }
         };
+        let nothing = |o: &Outcome| o.error.as_deref() == Some(NOT_A_CASE);
+        if r.iter().any(nothing) {
+            let mut real = r.iter().map(|o| !nothing(o));
+            ks.corpora.get_mut(id).unwrap().retain(|_| real.next().unwrap_or(false));
+            r.retain(|o| !nothing(o));
+            ks.loaded.remove(id);
+        }
         let unfinished = r.iter().filter(|o| o.timeout).count();
         if unfinished > 0 {
             let mut done = r.iter().map(|o| !o.timeout);
@@ -359,7 +425,13 @@ impl Lab {
     // ------------------------------------------------------------ session
     pub fn start_kernel(&mut self, function: &str, profile_share: Option<f64>, captured: Vec<Case>) -> Result<KernelSession> {
         let contract = self.contract(function)?;
-        let c_for_fit = contract.clone();
+        let v = self.v();
+        let recorded = captured.len();
+        let typed = typed_calls(&contract, captured, v.seed, &mut |method, params| self.call_ok(method, params, 300))?;
+        if has_layout(&contract) && typed.small.is_empty() {
+            // Made-up numbers alone are hardly ever the arguments of such a function: a kernel would pass on nothing.
+            bail!("none of the {recorded} recorded calls can be made again, and a kernel for its arguments is tested with variations of them");
+        }
         let mut ks = KernelSession {
             contract,
             corpora: HashMap::new(),
@@ -368,21 +440,24 @@ impl Lab {
             unfinished: HashMap::new(),
             failures: vec![],
             profile_share,
-            captured: vec![],
+            captured: within_budget(typed.calls, case_elems, CAPTURED_ELEMS),
+            seeds: typed.small,
+            waited: Duration::ZERO,
         };
-        let v = self.v();
         let c = ks.contract.clone();
-        let edge = quick_first(Generator::new(&c, v.seed ^ 0xED6E).edge_corpus(v.edge_cases));
-        self.add_corpus(&mut ks, "edge", edge);
-        let lanes = Generator::new(&c, v.seed ^ 0x1A7E).lane_corpus(v.edge_cases);
+        let edge = varied(&ks.seeds, Generator::new(&c, v.seed ^ 0xED6E).near(&ks.seeds).edge_corpus(v.edge_cases));
+        self.add_corpus(&mut ks, "edge", quick_first(edge));
+        let lanes = varied(&ks.seeds, Generator::new(&c, v.seed ^ 0x1A7E).near(&ks.seeds).lane_corpus(v.edge_cases));
         if !lanes.is_empty() {
             self.add_corpus(&mut ks, "lanes", quick_first(lanes));
         }
-        ks.captured = within_budget(captured.into_iter().filter(|c| case_fits(&c_for_fit, c)), case_elems, CAPTURED_ELEMS);
-        // A few captured calls may be the small ones: large arrays are not captured.
-        let enough = if c.params.iter().any(|p| p.ty.is_seq()) { 4 } else { 1 };
+        // A few captured calls may be the small ones: large arrays are not captured. Made-up ones are no better where
+        // they would be variations of these.
+        let enough = if ks.seeds.is_empty() && c.params.iter().any(|p| p.ty.is_seq()) { 4 } else { 1 };
         let bench: Vec<Case> = if self.cfg.native.bench.use_captured && ks.captured.len() >= enough {
             ks.captured.clone()
+        } else if !ks.seeds.is_empty() {
+            ks.seeds.clone()
         } else {
             Generator::new(&c, v.seed ^ 0xBE7C).corpus(self.cfg.native.bench.corpus_cases, Mode::Bench { len: self.cfg.native.bench.len })
         };
@@ -396,12 +471,14 @@ impl Lab {
 
     fn ensure_generation_corpora(&mut self, ks: &mut KernelSession, g: usize) -> Vec<String> {
         let v = self.v();
+        // New cases for every generation, but no hour of the original's time: the winner gets fresh ones in the end anyway.
+        let g = if ks.waited > LONG { 0 } else { g };
         let rid = format!("rand-{g}");
         let fid = format!("fuzz-{g}");
         if !ks.corpora.contains_key(&rid) {
-            let c = ks.contract.clone();
-            let mut gen = Generator::new(&c, v.seed.wrapping_add(g as u64 * 0x9E37_79B9));
-            let rand = gen.corpus(v.differential_cases, Mode::Random { max_len: v.max_len });
+            let (c, seeds) = (ks.contract.clone(), ks.seeds.clone());
+            let mut gen = Generator::new(&c, v.seed.wrapping_add(g as u64 * 0x9E37_79B9)).near(&seeds);
+            let rand = varied(&seeds, (0..v.differential_cases).map(|_| gen.case(Mode::Random { max_len: v.max_len })));
             let mut fuzz = vec![];
             for k in 0..v.fuzz_cases {
                 let base = if k % 2 == 0 && !ks.corpora["edge"].is_empty() {
@@ -415,6 +492,7 @@ impl Lab {
                 }
                 fuzz.push(m);
             }
+            let fuzz = varied(&seeds, fuzz);
             self.add_corpus(ks, &rid, quick_first(rand));
             self.add_corpus(ks, &fid, quick_first(fuzz));
         }
@@ -605,7 +683,18 @@ impl Lab {
                 }
             }
         };
-        let t1 = once(self, &reference, 1)?;
+        let mut t1 = once(self, &reference, 1)?;
+        let calls = ks.corpora["bench"].len();
+        if t1 > 2.0 * PASS_NS && calls > 1 {
+            // Some of the calls, of all sizes. (Every kernel is tested with all of them: they are the captured ones.)
+            let keep = ((calls as f64 * PASS_NS / t1) as usize).clamp(1, calls);
+            let mut cases = ks.corpora["bench"].clone();
+            cases.sort_by_key(case_elems);
+            let some = (0..keep).map(|k| cases[(2 * k + 1) * calls / (2 * keep)].clone()).collect();
+            self.add_corpus(ks, "bench", some);
+            self.ensure(ks, "bench").map_err(|e| anyhow!("{e}"))?;
+            t1 = once(self, &reference, 1)?;
+        }
         let target_ns = self.cfg.native.bench.sample_ms as f64 * 1e6;
         let inner = ((target_ns / t1.max(1.0)).ceil() as u64).clamp(1, 100_000);
         // The warm-up says how long a round takes: slow ones are repeated less.
@@ -678,7 +767,8 @@ impl Lab {
         // Held-out differential: a fresh seed no generator has ever seen.
         if !ks.corpora.contains_key("heldout") {
             let c = ks.contract.clone();
-            let cases = Generator::new(&c, v.seed.rotate_left(29) ^ 0xD1B5_4A32_D192_ED03).corpus(v.final_cases, Mode::Random { max_len: v.max_len * 2 });
+            let mut gen = Generator::new(&c, v.seed.rotate_left(29) ^ 0xD1B5_4A32_D192_ED03).near(&ks.seeds);
+            let cases = varied(&ks.seeds, (0..v.final_cases).map(|_| gen.case(Mode::Random { max_len: v.max_len * 2 })));
             self.add_corpus(ks, "heldout", quick_first(cases));
         }
         let t = Instant::now();
@@ -1047,10 +1137,14 @@ impl Lab {
         match self.contract(&t.function) {
             Ok(c) => {
                 t.native = true;
-                t.signature = Some(c.summary());
+                // Of a function whose arguments are taken apart, what it is called with.
+                let own = c.adapter.get("called_with").and_then(J::as_str);
+                t.signature = Some(own.map_or_else(|| c.summary(), |s| format!("{}{s}", c.function)));
                 t.lowerable = c.adapter.get("lowerable").and_then(J::as_bool).unwrap_or(false);
                 t.ported = crate::port::is_ported(&self.root, &c, &self.tc.arch, &self.tc.os);
                 t.native_reason = c.adapter.get("lower_error").and_then(J::as_str).map(str::to_string);
+                let worked_in = c.adapter.get("links").and_then(|l| l["functions"].as_array()).into_iter().flatten();
+                t.helpers = worked_in.filter_map(|f| Some(format!("{}.{}", f["module"].as_str()?, f["name"].as_str()?))).collect();
             }
             Err(e) => {
                 t.native = false;
@@ -1094,15 +1188,26 @@ pub fn finish_contract(cfg: &Config, function: &str, raw: J) -> Result<Contract>
     Ok(c)
 }
 
-/// A typed case as replay arguments (in-place byte buffers are bytearrays).
-pub fn case_to_replay(c: &Contract, case: &Case) -> Vec<J> {
-    case.iter()
-        .zip(&c.params)
-        .map(|(v, p)| match (v, p.ty) {
-            (Value::Bytes(b), Ty::MutSlice(_)) => Value::ByteArray(b.clone()).to_json(),
-            _ => v.to_json(),
-        })
-        .collect()
+/// Typed cases as arguments of the function, for its replay. Where the kernel takes other parameters, the adapter makes
+/// them, of the cases that are any.
+pub fn cases_to_replay(c: &Contract, cases: Vec<Case>, call: Caller) -> Result<Vec<Vec<J>>> {
+    if has_layout(c) {
+        let cases: Vec<Vec<J>> = cases.iter().map(|x| x.iter().map(Value::to_json).collect()).collect();
+        let mut r = call("unflatten", json!({"contract": c, "cases": cases}))?;
+        let J::Array(made) = r["cases"].take() else { return Ok(vec![]) };
+        return Ok(made.into_iter().filter_map(|x| if let J::Array(args) = x { Some(args) } else { None }).collect());
+    }
+    // In-place byte buffers are bytearrays.
+    let argument = |(v, p): (&Value, &bfa_core::Param)| match (v, p.ty) {
+        (Value::Bytes(b), Ty::MutSlice(_)) => Value::ByteArray(b.clone()).to_json(),
+        _ => v.to_json(),
+    };
+    Ok(cases.iter().map(|case| case.iter().zip(&c.params).map(argument).collect()).collect())
+}
+
+/// Generated cases, as many as the time for them allows if they are variations of whole calls.
+fn varied(seeds: &[Case], cases: impl IntoIterator<Item = Case>) -> Vec<Case> {
+    within_budget(cases, case_elems, if seeds.is_empty() { usize::MAX } else { VARIED_ELEMS })
 }
 
 /// Elements of captured calls the lab keeps per kernel, over all arguments.
@@ -1124,8 +1229,10 @@ pub const PROBE_ELEMS: usize = 1 << 19;
 pub fn case_elems(case: &Case) -> usize {
     fn n(v: &Value) -> usize {
         match v {
-            Value::List(xs) | Value::Tuple(xs) => 1 + xs.iter().map(n).sum::<usize>(),
+            Value::List(xs) | Value::Tuple(xs) | Value::Array { items: xs, .. } => 1 + xs.iter().map(n).sum::<usize>(),
             Value::Bytes(b) | Value::ByteArray(b) => 1 + b.len() / 8,
+            Value::New { attrs, .. } => 1 + attrs.iter().map(|(_, v)| n(v)).sum::<usize>(),
+            Value::Shared { value, .. } => n(value),
             _ => 1,
         }
     }

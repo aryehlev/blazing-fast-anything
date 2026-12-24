@@ -75,6 +75,12 @@ pub struct Profiled {
     #[serde(default)]
     pub outside: f64,
     pub portable: bool,
+    /// Why no port can replace it, where the adapter says so.
+    #[serde(default)]
+    pub why: Option<String>,
+    /// The part of its time that each of its callers in the project caused, where the adapter says so.
+    #[serde(default)]
+    pub callers: std::collections::BTreeMap<String, f64>,
     pub workload: String,
 }
 
@@ -105,6 +111,15 @@ pub struct Target {
     /// of the workloads passed, or none when they passed different ones.
     #[serde(default)]
     pub types: std::collections::BTreeMap<String, Option<String>>,
+    /// Functions of the project that its kernel has worked in.
+    #[serde(default)]
+    pub helpers: Vec<String>,
+    /// The targets whose kernels leave nothing to gain here (see `choose`).
+    #[serde(default)]
+    pub within: Vec<String>,
+    /// What the targets are ordered by.
+    #[serde(default)]
+    pub worth: f64,
     /// The project has a kernel for the function as it is now.
     #[serde(default)]
     pub ported: bool,

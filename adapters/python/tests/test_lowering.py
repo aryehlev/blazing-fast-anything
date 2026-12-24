@@ -194,7 +194,7 @@ class Kernel:
     """Calls a kernel through ctypes with the kernel ABI."""
 
     CT = {"bigint": ctypes.c_int64, "f64": ctypes.c_double, "bool": ctypes.c_bool}
-    ELEM = {"bigint": ctypes.c_int64, "f64": ctypes.c_double, "u8": ctypes.c_uint8}
+    ELEM = {"bigint": ctypes.c_int64, "i64": ctypes.c_int64, "i32": ctypes.c_int32, "f64": ctypes.c_double, "u8": ctypes.c_uint8}
 
     def __init__(self, lib, contract):
         self.c = contract
@@ -209,7 +209,7 @@ class Kernel:
                 argt += [ctypes.c_void_p, ctypes.c_size_t]
         if contract["returns"] != "void":
             argt.append(ctypes.c_void_p)
-        self.fn.argtypes = argt
+        self.fn.argtypes = [ctypes.c_void_p] if contract.get("block") else argt
 
     def __call__(self, args):
         """(status, result, mutated sequences) or None when an argument does not fit the ABI."""
@@ -235,6 +235,11 @@ class Kernel:
         if ret != "void":
             out = (self.CT[ret])()
             cargs.append(ctypes.cast(ctypes.byref(out), ctypes.c_void_p))
+        if self.c.get("block"):         # one array has them all
+            words = [struct.unpack("<Q", struct.pack("<d", v))[0] if isinstance(v, float) else (v or 0) & ((1 << 64) - 1)
+                     for v in (x.value if isinstance(x, ctypes.c_void_p) else x for x in cargs)]
+            block = (ctypes.c_uint64 * len(words))(*words)
+            cargs = [ctypes.addressof(block)]
         st = self.fn(*cargs)
         res = out.value if out is not None else None
         muts = [list(arr[:n]) for t, arr, n in bufs if t.startswith("mut")]
@@ -282,12 +287,17 @@ class QemuKernel:
                     xs.append(str(int(v)))
                 elif t == "f64":
                     ds.append(hex(struct.unpack("<Q", struct.pack("<d", v))[0]))
+                    if c.get("block"):
+                        xs.append(ds.pop())
                 else:
                     elem = t[t.index("<") + 1:-1]
-                    if elem == "bigint":
+                    if elem in ("bigint", "i64"):
                         ok &= all(-(1 << 63) <= x < (1 << 63) for x in v)
                         items = [f"\t.quad\t{x & ((1 << 64) - 1)}" for x in v]
                         width = 8
+                    elif elem == "i32":
+                        items = [f"\t.long\t{x & 0xFFFFFFFF}" for x in v]
+                        width = 4
                     elif elem == "f64":
                         items = [f"\t.quad\t{hex(struct.unpack('<Q', struct.pack('<d', x))[0])}" for x in v]
                         width = 8
@@ -317,6 +327,9 @@ class QemuKernel:
                 size += 8
                 xs.append(f"O{k}")
             fits.append(ok)
+            if c.get("block"):
+                data += [f"\t.p2align\t3\nB{k}:", *(f"\t.quad\t{x}" for x in xs)]
+                xs = [f"B{k}"]
             rows.append((xs + ["0"] * (8 - len(xs)), ds + ["0"] * (8 - len(ds))))
             layout.append((out, muts))
         if any(len(x) > 8 for x, _ in rows):
@@ -371,8 +384,8 @@ class QemuKernel:
             for moff, elem, ln in muts:
                 if moff is None:
                     mv.append([])
-                elif elem == "bigint":
-                    mv.append(list(struct.unpack_from(f"<{ln}q", buf, moff)))
+                elif elem in ("bigint", "i64", "i32"):
+                    mv.append(list(struct.unpack_from(f"<{ln}{'i' if elem == 'i32' else 'q'}", buf, moff)))
                 elif elem == "f64":
                     mv.append(list(struct.unpack_from(f"<{ln}d", buf, moff)))
                 else:

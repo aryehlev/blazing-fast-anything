@@ -9,7 +9,13 @@
 //! * str: JSON strings
 //! * lists: JSON arrays; tuples `{"t": [...]}`; dicts `{"d": [[k, v], ...]}`;
 //!   sets `{"set": [...]}` / frozensets `{"fset": [...]}`
-//! * plain objects `{"o": "module.Type", "a": [["attr", v], ...]}`
+//! * arrays of numbers with a type code `{"arr": "d", "v": [...]}`
+//! * objects that can be made again from their attributes
+//!   `{"new": "module:Type", "a": [["attr", v], ...]}`, others
+//!   `{"o": "module.Type", "a": [["attr", v], ...]}`
+//! * a mutable value that occurs again in the same case `{"id": n, "v": v}`,
+//!   and there `{"ref": n}`: a change made through one place shows in the other
+//! * functions, classes and modules by name `{"at": "module:name"}`
 //! * anything else `{"r": "<repr>", "ty": "module.Type"}` (compared by repr,
 //!   never decoded back into an argument)
 
@@ -35,6 +41,23 @@ pub enum Value {
         items: Vec<Value>,
         frozen: bool,
     },
+    Array {
+        code: String,
+        items: Vec<Value>,
+    },
+    /// An object that an adapter can make again.
+    New {
+        ty: String,
+        attrs: Vec<(String, Value)>,
+    },
+    /// A value that occurs again, as a `Ref` to its number.
+    Shared {
+        id: u64,
+        value: Box<Value>,
+    },
+    Ref(u64),
+    /// A function, class or module.
+    Named(String),
     Object {
         ty: String,
         attrs: Vec<(String, Value)>,
@@ -78,10 +101,18 @@ impl Value {
                     json!({ "set": a })
                 }
             }
-            Value::Object { ty, attrs } => json!({
-                "o": ty,
-                "a": attrs.iter().map(|(k, v)| json!([k, v.to_json()])).collect::<Vec<_>>()
-            }),
+            Value::Array { code, items } => json!({ "arr": code, "v": items.iter().map(Value::to_json).collect::<Vec<_>>() }),
+            Value::Shared { id, value } => json!({ "id": id, "v": value.to_json() }),
+            Value::Ref(id) => json!({ "ref": id }),
+            Value::Named(name) => json!({ "at": name }),
+            Value::New { ty, attrs } | Value::Object { ty, attrs } => {
+                let a: Vec<J> = attrs.iter().map(|(k, v)| json!([k, v.to_json()])).collect();
+                if matches!(self, Value::New { .. }) {
+                    json!({ "new": ty, "a": a })
+                } else {
+                    json!({ "o": ty, "a": a })
+                }
+            }
             Value::Opaque { ty, repr } => json!({ "r": repr, "ty": ty }),
         }
     }
@@ -93,6 +124,8 @@ impl Value {
             Value::Object { .. } | Value::Opaque { .. } => false,
             Value::List(v) | Value::Tuple(v) | Value::Set { items: v, .. } => v.iter().all(Value::replayable),
             Value::Dict(kv) => kv.iter().all(|(k, v)| k.replayable() && v.replayable()),
+            Value::New { attrs, .. } => attrs.iter().all(|(_, v)| v.replayable()),
+            Value::Shared { value, .. } => value.replayable(),
             _ => true,
         }
     }
@@ -112,11 +145,12 @@ impl Value {
             }
             Value::List(v) => format!("[{}]", v.iter().map(Value::canonical).collect::<Vec<_>>().join(",")),
             Value::Tuple(v) => format!("({})", v.iter().map(Value::canonical).collect::<Vec<_>>().join(",")),
-            Value::Object { ty, attrs } => {
+            Value::New { ty, attrs } | Value::Object { ty, attrs } => {
                 let mut a: Vec<String> = attrs.iter().map(|(k, v)| format!("{k}={}", v.canonical())).collect();
                 a.sort();
                 format!("{ty}({})", a.join(","))
             }
+            Value::Shared { id, value } => format!("#{id}={}", value.canonical()),
             other => other.to_json().to_string(),
         }
     }
@@ -187,9 +221,13 @@ impl Value {
                     body
                 }
             }
-            Value::Object { ty, attrs } => {
+            Value::Array { code, items } => format!("array('{code}', {})", Value::List(items.clone()).render(max_items)),
+            Value::Shared { value, .. } => value.render(max_items),
+            Value::Ref(id) => format!("<value #{id} again>"),
+            Value::Named(name) => name.rsplit(':').next().unwrap_or(name).to_string(),
+            Value::New { ty, attrs } | Value::Object { ty, attrs } => {
                 let shown: Vec<String> = attrs.iter().take(max_items).map(|(k, v)| format!("{k}={}", v.render(max_items))).collect();
-                format!("{ty}({})", shown.join(", "))
+                format!("{}({})", ty.rsplit(':').next().unwrap_or(ty), shown.join(", "))
             }
             Value::Opaque { ty, repr } => {
                 let r: String = repr.chars().take(80).collect();
@@ -264,7 +302,20 @@ fn decode_tagged(m: &Map<String, J>) -> Result<Value> {
         }
         return Ok(Value::Dict(kv));
     }
-    if let Some(ty) = m.get("o").and_then(J::as_str) {
+    if let Some(code) = m.get("arr").and_then(J::as_str) {
+        return Ok(Value::Array { code: code.to_string(), items: list(m.get("v").unwrap_or(&J::Null))? });
+    }
+    if let Some(id) = m.get("id").and_then(J::as_u64) {
+        return Ok(Value::Shared { id, value: Box::new(Value::from_json(m.get("v").unwrap_or(&J::Null))?) });
+    }
+    if let Some(id) = m.get("ref").and_then(J::as_u64) {
+        return Ok(Value::Ref(id));
+    }
+    if let Some(name) = m.get("at").and_then(J::as_str) {
+        return Ok(Value::Named(name.to_string()));
+    }
+    let new = m.get("new").and_then(J::as_str);
+    if let Some(ty) = new.or_else(|| m.get("o").and_then(J::as_str)) {
         let mut attrs = vec![];
         for p in m.get("a").and_then(J::as_array).cloned().unwrap_or_default() {
             match p.as_array().map(Vec::as_slice) {
@@ -272,7 +323,8 @@ fn decode_tagged(m: &Map<String, J>) -> Result<Value> {
                 _ => bail!("object attributes must be [name, value] pairs"),
             }
         }
-        return Ok(Value::Object { ty: ty.to_string(), attrs });
+        let ty = ty.to_string();
+        return Ok(if new.is_some() { Value::New { ty, attrs } } else { Value::Object { ty, attrs } });
     }
     if let Some(r) = m.get("r").and_then(J::as_str) {
         let ty = m.get("ty").and_then(J::as_str).unwrap_or("?").to_string();
@@ -414,7 +466,12 @@ pub fn values_equal(a: &Value, b: &Value, p: &ComparePolicy) -> bool {
             x.iter().all(|(k, v)| index.get(&k.canonical()).is_some_and(|w| values_equal(v, w, p)))
         }
         (Value::Set { .. }, Value::Set { .. }) => a.canonical() == b.canonical(),
-        (Value::Object { ty: t1, attrs: a1 }, Value::Object { ty: t2, attrs: a2 }) => {
+        (Value::Array { code: c1, items: x }, Value::Array { code: c2, items: y }) => {
+            c1 == c2 && x.len() == y.len() && x.iter().zip(y).all(|(u, v)| values_equal(u, v, p))
+        }
+        // Numbered in the order in which they are met: the same numbers are the same places.
+        (Value::Shared { id: i, value: x }, Value::Shared { id: j, value: y }) => i == j && values_equal(x, y, p),
+        (Value::New { ty: t1, attrs: a1 }, Value::New { ty: t2, attrs: a2 }) | (Value::Object { ty: t1, attrs: a1 }, Value::Object { ty: t2, attrs: a2 }) => {
             t1 == t2
                 && values_equal(
                     &Value::Dict(a1.iter().map(|(k, v)| (Value::Str(k.clone()), v.clone())).collect()),
@@ -479,6 +536,11 @@ mod tests {
             Value::Dict(vec![(Value::Str("k".into()), Value::List(vec![]))]),
             Value::Set { items: vec![Value::int(3), Value::int(1)], frozen: true },
             Value::Object { ty: "m.Point".into(), attrs: vec![("x".into(), Value::int(1))] },
+            Value::New { ty: "m:Point".into(), attrs: vec![("x".into(), Value::Float(1.5)), ("next".into(), Value::Ref(2))] },
+            Value::Array { code: "d".into(), items: vec![Value::Float(-0.0)] },
+            Value::Shared { id: 7, value: Box::new(Value::List(vec![Value::int(1)])) },
+            Value::Ref(7),
+            Value::Named("m:Point".into()),
             Value::Opaque { ty: "m.Thing".into(), repr: "<Thing>".into() },
         ];
         for v in vals {
@@ -515,6 +577,25 @@ mod tests {
         let p = ComparePolicy::default();
         assert!(!values_equal(&Value::int(1), &Value::Float(1.0), &p));
         assert!(!values_equal(&Value::int(1), &Value::Bool(true), &p));
+    }
+
+    #[test]
+    fn objects_arrays_and_shared_values() {
+        let p = ComparePolicy::default();
+        let shared = |id: u64, x: i128| Value::Shared { id, value: Box::new(Value::List(vec![Value::int(x)])) };
+        let object = |next: Value| Value::New { ty: "m:Node".into(), attrs: vec![("v".into(), Value::int(1)), ("next".into(), next)] };
+        assert!(values_equal(&object(shared(1, 5)), &object(shared(1, 5)), &p));
+        assert!(!values_equal(&object(shared(1, 5)), &object(shared(1, 6)), &p));
+        // The same list twice is not two equal lists.
+        let twice = Value::Tuple(vec![shared(1, 5), Value::Ref(1)]);
+        let two = Value::Tuple(vec![Value::List(vec![Value::int(5)]), Value::List(vec![Value::int(5)])]);
+        assert!(values_equal(&twice, &twice.clone(), &p) && !values_equal(&twice, &two, &p));
+        let array = |code: &str| Value::Array { code: code.into(), items: vec![Value::int(1)] };
+        assert!(values_equal(&array("i"), &array("i"), &p) && !values_equal(&array("i"), &array("q"), &p));
+        assert!(!values_equal(&array("i"), &Value::List(vec![Value::int(1)]), &p));
+        assert!(twice.replayable() && object(array("d")).replayable() && Value::Named("m:f".into()).replayable());
+        assert!(!object(Value::Opaque { ty: "t".into(), repr: "r".into() }).replayable());
+        assert_eq!(object(array("i")).render(4), "Node(v=1, next=array('i', [1] (len 1)))");
     }
 
     #[test]

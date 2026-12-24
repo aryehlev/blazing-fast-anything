@@ -567,7 +567,7 @@ def optimize(f):
             prev = out[-1]
             pd = _defs_uses(prev)[0]
             if (len(pd) == 1 and pd[0] is s and defs.get(s.n) == 1 and uses.get(s.n) == 1
-                    and prev[0] != "divmod" and s.cls == d.cls and s.wide == d.wide):
+                    and prev[0] not in ("divmod", "slot") and s.cls == d.cls and s.wide == d.wide):
                 out[-1] = _redirect(prev, s, d)
                 continue
         out.append(ins)

@@ -8,12 +8,16 @@ function is reported unsupported with a reason rather than guessed at.
 
 import ast
 import builtins
+import functools
 import inspect
+import json
 import math
 import os
 import re
 import sys
 import textwrap
+
+import bfa_shapes as shapes
 
 # Builtins a kernel may call. Each is pure and has well-defined semantics the
 # lowering (or an AI candidate) can reproduce exactly.
@@ -33,39 +37,59 @@ class NoReturnType(Unsupported):
     """Its hints do not say what it returns."""
 
 
-def type_of(v):
-    """The hint that describes a value exactly, or None: what a kernel could take."""
-    t = type(v)
-    if t in (int, float, bool, bytes, bytearray):
-        return t.__name__
-    if t is list:
-        items = set(map(type, v))
-        if len(items) == 1 and items <= {int, float}:
-            return f"list[{items.pop().__name__}]"
-        return None if items else "list"
-    return None
+_HINTS = {"int": "int", "float": "float", "bool": "bool", "bytes": "bytes", "bytearray": "bytearray", "list": ["list", None],
+          "list[int]": ["list", "int"], "list[float]": ["list", "float"]}
 
 
-def same_type(a, b):
-    """The type of a parameter that got a value of type `a` and one of type `b` (an empty list goes with any list)."""
-    if a == b or b == "list" and a and a.startswith("list["):
-        return a
-    return b if a == "list" and b and b.startswith("list[") else None
+def hint_of(shape):
+    """What calls passed, as the engine keeps it: the type hint that says it, else the shape as JSON; None if there is
+    nothing that a kernel could rely on."""
+    for hint, s in _HINTS.items():
+        if s == shape:
+            return hint
+    return shapes.dumps(shape) if shapes.usable(shape) else None
+
+
+def shape_of(hint):
+    """The shape that `hint_of` says."""
+    if hint is None:
+        return shapes.ANY
+    return _HINTS[hint] if hint in _HINTS else json.loads(hint)
+
+
+def is_hint(text):
+    """Whether it is a hint that the lowering of numbers and flat lists knows."""
+    return text in _HINTS and text != "list"
+
+
+def _hints(fn_obj):
+    """[(parameter, its type hint if a kernel can use it, else None)], or None without the source."""
+    try:
+        fn = ast.parse(textwrap.dedent(inspect.getsource(fn_obj))).body[0]
+        params = fn.args.posonlyargs + fn.args.args
+    except (OSError, TypeError, SyntaxError, AttributeError, IndexError):
+        return None
+    out = []
+    for a in params:
+        try:
+            out.append((a.arg, _ann_to_type(a.annotation)[1]))
+        except Unsupported:
+            out.append((a.arg, None))
+    return out
 
 
 def untyped(fn_obj):
     """The parameters of a function whose hints a kernel cannot use, as (position, name)."""
-    try:
-        fn = ast.parse(textwrap.dedent(inspect.getsource(fn_obj))).body[0]
-        params = fn.args.args
-    except (OSError, TypeError, SyntaxError, AttributeError, IndexError):
-        return []
-    out = []
-    for i, a in enumerate(params):
-        try:
-            _ann_to_type(a.annotation)
-        except Unsupported:
-            out.append((i, a.arg))
+    return [(i, name) for i, (name, hint) in enumerate(_hints(fn_obj) or ()) if hint is None]
+
+
+def argument_shapes(fn_obj, types):
+    """{parameter: shape}, from its hint or what the workloads passed; None if neither says anything of one of them."""
+    out = {}
+    for name, hint in _hints(fn_obj) or [("", None)]:
+        if hint is None and name not in (types or {}):
+            return None
+        out[name] = shape_of(hint or types[name])
     return out
 
 
@@ -210,8 +234,11 @@ def analyze(module, qualname, root, types=None, returns=None):
         try:
             t, kind = _ann_to_type(arg.annotation)
         except Unsupported as e:
-            if not (types or {}).get(arg.arg):
+            seen = (types or {}).get(arg.arg)
+            if not seen:
                 raise Unsupported(f"{e} on `{arg.arg}`" if arg.annotation is None else str(e))
+            if not is_hint(seen):
+                raise Unsupported(f"`{arg.arg}` is {shapes.text(shape_of(seen))}")
             observed[arg.arg] = types[arg.arg]
             t, kind = _ann_to_type(ast.parse(types[arg.arg], mode="eval").body)
         params.append({"name": arg.arg, "type": t})
@@ -323,8 +350,118 @@ def analyze(module, qualname, root, types=None, returns=None):
             "kinds": kinds,
             "consts": {k: _const_json(v) for k, v in consts.items()},
             "builtins": sorted(used_builtins - {"True", "False", "None"}),
+            **imports_of(fn_obj),
         },
     }
+
+
+def imports_of(fn_obj):
+    """{"imports": names in the function that its file imports}: CPython compiles calls of what they have in another way, and
+    the runtime of a port compares code (port/__init__.py)."""
+    code = fn_obj.__code__
+    names = sorted(imported(code.co_filename) & set(code.co_names))
+    return {"imports": names} if names else {}
+
+
+@functools.lru_cache(maxsize=None)
+def imported(path):
+    """The names that a file imports for all of it."""
+    try:
+        with open(path, "rb") as fh:
+            todo = [ast.parse(fh.read())]
+    except (OSError, SyntaxError, ValueError):
+        return frozenset()
+    out = set()
+    while todo:
+        n = todo.pop()
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            out.update((a.asname or a.name).partition(".")[0] for a in n.names)
+        elif not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.expr)):
+            todo.extend(ast.iter_child_nodes(n))
+    return frozenset(out)
+
+
+def structured(lw, module, root):
+    """The contract of a function that `bfa_struct` lowered: its kernel takes parts of the arguments (see bfa_shapes)."""
+    fn_obj, spec = lw.root.obj, lw.layout
+    if fn_obj is not getattr(module, lw.root.name, None):
+        raise Unsupported(f"`{module.__name__}.{lw.root.name}` is another function")
+    if fn_obj.__globals__ is not module.__dict__:
+        raise Unsupported(f"defined in another module, as {fn_obj.__module__}.{fn_obj.__qualname__}")
+    if vars(fn_obj):
+        raise Unsupported(f"it has attributes, which a native function cannot have: {', '.join(vars(fn_obj))}")
+    layout = shapes.Layout(spec)
+    params = [{"name": n, "type": t} for n, t in layout.flat()]
+    returns = lw.returns()
+    links = lw.links()
+    seen = "; ".join(f"`{p}`: {shapes.text(s)}" for p, s in spec["shapes"].items())
+    taken = ", ".join(f"{p}: {shapes.text(spec['shapes'][p])}" for p in spec["params"])
+    helpers = [f["name"] for f in links["functions"]]
+    facts = language_facts(params, returns)
+    facts += [{
+        "id": "inferred.types",
+        "provenance": "inferred",
+        "guarded": True,
+        "text": f"What the calls of the workloads passed, or the type hints say: {seen}. The boundary glue checks on every call "
+                "what the kernel uses of it; the reference runs for anything else.",
+    }, {
+        "id": "inferred.layout",
+        "provenance": "inferred",
+        "guarded": True,
+        "text": "The kernel's parameters are parts of the function's arguments, which the glue takes apart and, on BFA_OK, "
+                "updates: " + "; ".join(layout.about()) + ".",
+    }]
+    if helpers:
+        facts.append({
+            "id": "inferred.helpers",
+            "provenance": "inferred",
+            "guarded": True,
+            "text": f"The kernel has what it calls built in, as that was when it was verified: {', '.join(helpers)}. The "
+                    "reference runs if any of it changes.",
+        })
+    fid = f"{module.__name__}.{lw.root.name}"
+    returned = shapes.text(spec["ret"]) if spec["ret"] else {"void": "None", "bigint": "int", "f64": "float"}.get(returns, returns)
+    called_with = f"({taken}) -> {returned}"
+    return {
+        "function": fid,
+        "language": "python",
+        "symbol": lw.symbol,
+        "params": params,
+        "returns": returns,
+        "facts": facts,
+        "signature": called_with,
+        "block": lw.block_args,
+        "structure": layout.structure(),
+        "source": textwrap.dedent(lw.root.text),
+        "adapter": {
+            "module": module.__name__,
+            "qualname": lw.root.name,
+            "file": os.path.relpath(module.__file__, root),
+            "signature": _signature(fn_obj),
+            "called_with": called_with,
+            "lowerable": True,
+            "layout": spec,
+            "links": links,
+            **imports_of(fn_obj),
+        },
+    }
+
+
+def _signature(fn_obj):
+    """Its parameters as `inspect` reads them from a docstring. A default that no literal says is `...` there."""
+    code, given = fn_obj.__code__, fn_obj.__defaults__ or ()
+    names = code.co_varnames[:code.co_argcount]
+    out = []
+    for k, name in enumerate(names):
+        j = k - (len(names) - len(given))
+        if j >= 0:
+            v = given[j]
+            plain = v is None or type(v) in (bool, int, str) or type(v) is float and math.isfinite(v)
+            name += f"={v!r}" if plain else "=..."
+        out.append(name)
+        if k + 1 == code.co_posonlyargcount:
+            out.append("/")
+    return ", ".join(out)
 
 
 def _const_json(v):

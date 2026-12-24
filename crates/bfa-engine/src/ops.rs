@@ -4,6 +4,7 @@
 //! `summary`, structured `data` (with a human `text` rendering), and the
 //! `actions` that make sense next, each as an MCP tool call and as argv.
 
+use crate::choose::choose;
 use crate::config::{template, Config};
 use crate::lab::Lab;
 use crate::model::*;
@@ -445,6 +446,7 @@ fn capture(cx: &Ctx, cfg: &Config, s: &mut Session, targets: &mut [Target], rep:
         p["limit"] = json!(cfg.proof.replay_limit);
         p["general"] = json!(true);
         p["seed"] = json!(cfg.proof.seed);
+        p["types"] = targets.iter().map(|t| (t.function.clone(), json!(t.types))).collect::<serde_json::Map<_, _>>().into();
         let mut r = match rep.call("capture", p, 3600) {
             Ok(r) => r,
             Err(e) => {
@@ -476,13 +478,9 @@ fn capture(cx: &Ctx, cfg: &Config, s: &mut Session, targets: &mut [Target], rep:
             }
             t.captured = cases.visible.len();
             t.held_out = cases.held_out.len();
+            // With what the workloads before this one passed.
             for (param, ty) in r["types"][&t.function].as_object().into_iter().flatten() {
-                let ty = ty.as_str().map(str::to_string);
-                // The workloads have to agree.
-                let known = t.types.entry(param.clone()).or_insert_with(|| ty.clone());
-                if *known != ty {
-                    *known = None;
-                }
+                t.types.insert(param.clone(), ty.as_str().map(str::to_string));
             }
             t.distinct += r["distinct"][&t.function].as_u64().unwrap_or(0) as usize;
             t.unreplayable += r["skipped"][&t.function].as_u64().unwrap_or(0) as usize;
@@ -606,6 +604,8 @@ pub fn recipe_texts(found: &J) -> Vec<String> {
 }
 
 // ====================================================================== scan
+/// How many functions that do little themselves are looked at besides the hottest, where their kernels would do all below them.
+const OUTER: usize = 4;
 /// How many sessions keep their copies of the project, the new one included.
 const KEEP_COPIES: usize = 3;
 
@@ -760,6 +760,8 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
                 total_share: f["cum_frac"].as_f64().or_else(|| f["share"].as_f64()).unwrap_or(0.0),
                 outside,
                 portable: f["portable"].as_bool().unwrap_or(true),
+                why: f["why"].as_str().map(str::to_string),
+                callers: serde_json::from_value(f["from"].clone()).unwrap_or_default(),
                 workload: w.name.clone(),
             });
         }
@@ -778,6 +780,16 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
             targets.push(Target { recipe: edits.get(&p.function).map(|e| e.1.clone()), ..target_of(p) });
         }
     }
+    // Where kernels have what they call worked in, a function that does little itself may be the one to port.
+    let mut outer: Vec<&Profiled> = ranked.iter().filter(|p| p.portable && s.profile.iter().any(|q| q.callers.contains_key(&p.function))).collect();
+    outer.sort_by(|a, b| b.total_share.total_cmp(&a.total_share));
+    let first = targets.len();
+    for p in outer {
+        if targets.len() < first + OUTER && !targets.iter().any(|t| t.function == p.function) {
+            targets.push(target_of(p));
+        }
+    }
+    let outer: Vec<String> = targets[first..].iter().map(|t| t.function.clone()).collect();
     if rows.is_empty() && !edits.is_empty() {
         s.notes.push(format!("a built-in same-language edit applies to {} function(s); no profile says which of them take time", edits.len()));
         targets.extend(edits.values().take(limit).map(|(t, recipe)| Target { recipe: Some(recipe.clone()), unprofiled: true, ..t.clone() }));
@@ -793,11 +805,14 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
     drop(rep);
     // 5. native eligibility
     eligibility(cx, &cfg, &id, &mut targets)?;
-    for t in targets.iter_mut().filter(|t| ranked.iter().any(|p| p.function == t.function && !p.portable)) {
-        (t.native, t.lowerable) = (false, false);
-        t.native_reason =
-            Some("a port cannot replace it: it is a method, a generic or a local function, or in the program's entry file, a test or an ES module".into());
+    for t in targets.iter_mut() {
+        if let Some(p) = ranked.iter().find(|p| p.function == t.function && !p.portable) {
+            (t.native, t.lowerable) = (false, false);
+            t.native_reason = Some(no_port(p));
+        }
     }
+    targets.retain(|t| t.lowerable || !outer.contains(&t.function));
+    choose(&mut targets, &s.profile);
     s.targets = targets;
     cx.store.save_session(&s)?;
     let share = |t: &Target| if t.unprofiled { "not profiled".to_string() } else { format!("{} self", pct(t.share)) };
@@ -817,8 +832,14 @@ pub fn scan(cx: &Ctx, o: &ScanOpts) -> Result<Response> {
     Ok(r.with_text(text))
 }
 
+/// Why a function of the profile cannot be replaced by a port.
+fn no_port(p: &Profiled) -> String {
+    let why = p.why.as_deref().unwrap_or("it is a method, a generic or a local function, or in the program's entry file, a test or an ES module");
+    format!("a port cannot replace it: {why}")
+}
+
 // ====================================================================== context
-/// The functions that take the most time, for a scan without a target.
+/// The functions that take the most time.
 fn hottest(s: &Session) -> Vec<&Profiled> {
     let mut hot: Vec<&Profiled> = s.profile.iter().filter(|p| p.share >= 0.01).collect();
     hot.sort_by(|a, b| b.share.total_cmp(&a.share));
@@ -850,6 +871,9 @@ fn context_text(s: &Session, focus: Option<&str>, cfg: &Config, store: &Store) -
         }
         for p in hot {
             let _ = writeln!(t, "  {:<38} {:>7} {:>7}  {}:{}", p.function, pct(p.share), pct(p.total_share), p.file, p.line);
+            if !p.portable {
+                let _ = writeln!(t, "      {}", no_port(p));
+            }
         }
     } else if focus.is_none() {
         let _ = writeln!(t, "\n  {:<38} {:>7} {:>7} {:>8} {:>9}  options", "function", "self", "total", "est. max", "replay");
@@ -857,6 +881,7 @@ fn context_text(s: &Session, focus: Option<&str>, cfg: &Config, store: &Store) -
             let port = if x.lowerable { "port (exact lowering)" } else { "port (needs a kernel)" };
             let options = match (x.recipe.is_some() && !x.ported, x.native) {
                 _ if x.ported => "ported".to_string(),
+                (false, _) if !x.within.is_empty() => format!("goes with the port of {}", x.within.join(", ")),
                 (true, true) => format!("built-in edit, {port}"),
                 (true, false) => "built-in edit".to_string(),
                 (false, true) => port.to_string(),
@@ -865,6 +890,11 @@ fn context_text(s: &Session, focus: Option<&str>, cfg: &Config, store: &Store) -
             let [own, total, most] =
                 if x.unprofiled { ["?", "?", "?"].map(String::from) } else { [pct(x.share), pct(x.total_share), format!("{:.2}x", est_max(x))] };
             let _ = writeln!(t, "  {:<38} {own:>7} {total:>7} {most:>8} {:>4}+{:<4}  {options}", x.function, x.captured, x.held_out);
+        }
+        for p in hottest(s).into_iter().filter(|p| p.share >= 0.05 && !s.targets.iter().any(|t| t.function == p.function)) {
+            let of = s.targets.iter().find(|t| t.within.is_empty() && t.helpers.contains(&p.function));
+            let why = of.map_or_else(|| no_port(p), |t| format!("goes with the port of {}", t.function));
+            let _ = writeln!(t, "  {:<38} {:>7} {:>7}  {why}", p.function, pct(p.share), pct(p.total_share));
         }
     }
     if let Some(f) = focus {
@@ -982,7 +1012,7 @@ pub fn plan_items(cfg: &Config, s: &Session, focus: &[String], mode: &str) -> Ve
                 push("same:recipe", format!("built-in edit: {r}"), &["go", "--same"]);
             }
         }
-        if mode != "same" && port_possible(cfg, t) {
+        if mode != "same" && port_possible(cfg, t) && (t.within.is_empty() || !focus.is_empty()) {
             if t.lowerable {
                 push(
                     "port:lowering",

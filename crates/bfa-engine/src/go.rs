@@ -329,9 +329,9 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
         // The hottest that something can be done about here.
         let possible = |t: &&Target| {
             let edit = mode != "port" && (has_editor || t.recipe.is_some() && !opts.no_recipes);
-            edit || mode != "same" && port_possible(&cfg, t)
+            edit || mode != "same" && port_possible(&cfg, t) && t.within.is_empty()
         };
-        let open: Vec<&Target> = s.targets.iter().filter(|t| !t.ported).collect();
+        let open: Vec<&Target> = s.targets.iter().filter(|t| !t.ported && (has_editor || t.recipe.is_some() || t.within.is_empty())).collect();
         let (first, last): (Vec<&Target>, Vec<&Target>) = open.into_iter().partition(possible);
         first.into_iter().chain(last).take(limit).map(|t| t.function.clone()).collect()
     } else {
@@ -364,7 +364,8 @@ pub fn go(cx: &Ctx, session: Option<&str>, opts: &GoOpts) -> Result<Response> {
         }
     }
     if mode != "same" {
-        let native = |f: &&String| cfg.native.enabled && run.s.targets.iter().any(|t| &t.function == *f && t.native);
+        let wanted = |t: &Target| t.native && (t.within.is_empty() || !opts.focus.is_empty());
+        let native = |f: &&String| cfg.native.enabled && run.s.targets.iter().any(|t| &t.function == *f && wanted(t));
         let eligible: Vec<String> = focus.iter().filter(native).filter(|f| !done.contains(f) || !run.near_limit(f)).cloned().collect();
         for f in focus.iter().filter(|f| mode == "port" && !eligible.contains(f)) {
             run.notes.push(format!("{f}: {}", no_port(&run.s, f)));

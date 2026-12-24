@@ -37,6 +37,7 @@ _BUILD = os.path.join(_HERE, "_build")
 _status = {}
 _exts = {}
 _bound = {}
+originals = {}          # native function -> the function it stands for
 
 
 _ARCH = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
@@ -152,15 +153,24 @@ def _code(code, doc):
             [_code(c, None) if hasattr(c, "co_code") else (type(c), repr(c)) for c in consts])
 
 
-def _unedited(fn, text):
-    """Whether `fn` compiles to the same code as `text`, the function its kernel was verified for."""
-    if type(fn) is not type(_unedited):
+def unedited(fn, text, owner=None, imports=()):
+    """Whether `fn` compiles to the same code as `text`, the function its kernel was verified for. `text` may be indented as
+    it stands in its class, `owner`. `imports`: names in it that the module imports, whose functions are called with other
+    instructions."""
+    if type(fn) is not type(unedited):
         return False
-    here = fn.__code__
-    for c in compile(text, "<verified>", "exec", dont_inherit=True).co_consts:
-        if hasattr(c, "co_code") and c.co_name == here.co_name:
-            doc = fn.__doc__
-            return _code(here, doc) == _code(c, doc and c.co_consts and type(c.co_consts[0]) is str)
+    here, doc = fn.__code__, fn.__doc__
+    if text[:1] in " \t":
+        text = (f"class {owner}:\n" if owner else "if 1:\n") + text
+    if imports:
+        text = "import " + ", ".join(f"_ as {name}" for name in imports) + "\n" + text
+    codes = [compile(text, "<verified>", "exec", dont_inherit=True)]
+    for code in codes:
+        for c in code.co_consts:
+            if hasattr(c, "co_code"):
+                if c.co_name == here.co_name:
+                    return _code(here, doc) == _code(c, doc and c.co_consts and type(c.co_consts[0]) is str)
+                codes.append(c)
     return False
 
 
@@ -180,6 +190,19 @@ def _load(name, path):
     mod = loader.create_module(importlib.machinery.ModuleSpec(name, loader, origin=path))
     loader.exec_module(mod)
     return mod
+
+
+def bind(ext, original, g, links=None):
+    """The native function for `original`, a function of the module with the globals `g`. `links`: what else the kernel
+    takes for granted, if there is anything."""
+    if links:
+        from . import _links
+
+        native = ext.bind(original, g, _links.finder(links, g, ext, original))
+    else:
+        native = ext.bind(original, g)
+    originals[native] = original
+    return native
 
 
 def library_path(ext):
@@ -217,7 +240,7 @@ def install(module_file, g):
         if not current or not os.path.exists(path):
             _status[fn] = {"state": "not built (run python3 bfa_native/build.py)", "ext": k["ext"]}
             continue
-        if not _unedited(original, k["text"]):
+        if not unedited(original, k["text"], None, k.get("imports") or ()):
             _status[fn] = {"state": "edited since its kernel was verified: runs as Python"}
             continue
         if original.__dict__:
@@ -235,7 +258,7 @@ def install(module_file, g):
             _status[fn] = {"state": "unsupported-cpu", "missing": missing}
             continue
         try:
-            native = ext.bind(original, g)
+            native = bind(ext, original, g, k.get("links"))
         except RuntimeError as e:  # a module constant the kernel has built in
             _status[fn] = {"state": f"{e}: runs as Python"}
             continue
@@ -261,6 +284,8 @@ def status():
     return out
 
 
-# The hooks import this module by the project's folder, others as bfa_native: both get one runtime.
-for _name in ("bfa_native", "bfa:" + _ROOT.replace(".", ":") + ".bfa_native"):
-    sys.modules.setdefault(_name, sys.modules[__name__])
+# The hooks import this module by the project's folder, others as bfa_native: both get one runtime. BFA's own lab, which
+# binds kernels the way a port does, is neither.
+if __name__ != "bfa_lab":
+    for _name in ("bfa_native", "bfa:" + _ROOT.replace(".", ":") + ".bfa_native"):
+        sys.modules.setdefault(_name, sys.modules[__name__])

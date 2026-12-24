@@ -374,6 +374,108 @@ fn a_function_without_type_hints_is_ported_as_it_is_called() {
     assert_eq!(p.python(&["-c", &probe]), format!("{own}native 3 2\n"));
 }
 
+/// Everything in the file that is started: an object, a list of tuples, a method and a helper. The kernel gets their
+/// numbers in flat arrays, so many of them that they come in one block.
+#[test]
+fn a_program_of_one_file_with_objects_is_ported() {
+    if !prerequisites() {
+        return;
+    }
+    let _serial = timing();
+    let p = Project::empty("shapes");
+    let program = r#"import sys
+
+
+class Plate:
+    def __init__(self, width, height):
+        self.width, self.height, self.steps = width, height, 0
+        self.cells = [float((7 * i) % 5) for i in range(width * height)]
+
+    def at(self, x, y):
+        return y * self.width + x
+
+
+def flow(a, b, k):
+    return (a - b) * k
+
+
+def spread(plate, sources, k, rounds=4):
+    cells = plate.cells
+    for _ in range(rounds):
+        for y in range(1, plate.height - 1):
+            for x in range(1, plate.width - 1):
+                here = cells[plate.at(x, y)]
+                gone = flow(here, cells[plate.at(x - 1, y)], k) + flow(here, cells[plate.at(x + 1, y)], k)
+                gone += flow(here, cells[plate.at(x, y - 1)], k) + flow(here, cells[plate.at(x, y + 1)], k)
+                cells[plate.at(x, y)] = here - gone
+        for (x, y), heat in sources:
+            cells[plate.at(x, y)] += heat
+        plate.steps += 1
+    return cells[plate.at(1, 1)]
+
+
+def main():
+    plate, corner = Plate(40, 30), 0.0
+    for n in range(40):
+        corner += spread(plate, [((5, 5), 3.0), ((20, 10), 1.0 + n)], 0.2)
+    print(plate.steps, corner, sum(plate.cells))
+
+
+if __name__ == "__main__":
+    main()
+    if "status" in sys.argv:
+        import bfa_native
+        s = bfa_native.status()["plate.spread"]
+        print(s["state"], s["calls"], s["fallbacks"])
+"#;
+    p.write("plate.py", program);
+    p.write(
+        "bfa.toml",
+        "[project]\nname = \"shapes\"\nlanguage = \"python\"\n\n[[workload]]\nname = \"main\"\nrun = [\"python3\", \"plate.py\"]\n\n[native.search]\ngenerations = 0\n\n[ai]\nprovider = \"none\"\n",
+    );
+    let before = tree(&p.dir);
+    let expected = p.python(&["plate.py"]);
+
+    // Without the line that keeps `import` from starting the program there is no port, and the scan says why.
+    p.write("plate.py", &program.replace("if __name__ == \"__main__\":\n    main()\n    if", "main()\nif True:\n    if"));
+    let scan = p.expect(&["scan"], "measured");
+    assert!(text(&scan).contains("in the script that is started, which has no line `if __name__ == \"__main__\":`"), "{}", text(&scan));
+    p.write("plate.py", program);
+
+    let scan = p.expect(&["scan"], "measured");
+    let targets = scan["data"]["targets"].as_array().unwrap();
+    let t = targets.iter().find(|t| t["function"] == "plate.spread").unwrap_or_else(|| panic!("no target: {}", text(&scan)));
+    assert_eq!(t["lowerable"], true, "{t}");
+    assert!(t["signature"].as_str().unwrap().starts_with("plate.spread(plate: Plate("), "{t}");
+    // `flow` is hot, too, but goes with the function that calls it.
+    let inner = targets.iter().find(|t| t["function"] == "plate.flow").map(|t| t["within"].clone());
+    assert!(inner.is_none() || inner == Some(json!(["plate.spread"])), "{inner:?}: {}", text(&scan));
+
+    let (ok, go, err) = p.bfa(&["go", "--port"]);
+    assert!(ok && go["outcome"] == "verified", "go --port: {}\n{}\n{err}", go["outcome"], text(&go));
+    let attempt = go["attempt"].as_str().unwrap();
+    let context = text(&p.expect(&["context", "--attempt", attempt], "ready"));
+    for needle in ["Guard-page harness", "replay", "planted bugs"] {
+        assert!(context.contains(needle), "context lacks {needle:?}:\n{context}");
+    }
+    let contract = p.expect(&["contract", "plate.spread"], "ready");
+    assert_eq!(contract["data"]["contract"]["block"], true, "{contract}");
+    for needle in ["Plate.at, flow", "`plate_cells` has the numbers of plate.cells", "arguments come in a block"] {
+        assert!(text(&contract).contains(needle), "the contract lacks {needle:?}: {}", text(&contract));
+    }
+
+    p.expect(&["apply"], "applied");
+    let native = p.python(&["plate.py", "status"]);
+    assert_eq!(native, format!("{expected}native 40 0\n"));
+    // An edit of the helper is an edit of what the kernel does.
+    p.an_edited_function_runs_its_own_code(["plate.py", "def flow(", "* k", "* k * 0.5"], &expected, |own| p.run_as(own, "python3", &["plate.py"]));
+    // Imported, it is the same port under another name.
+    let imported = "import plate, bfa_native; plate.main(); s = bfa_native.status()['plate.spread']; print(s['state'], s['calls'], s['fallbacks'])";
+    assert_eq!(p.python(&["-c", imported]), native);
+    p.expect(&["undo", "--attempt", attempt], "undone");
+    assert_eq!(tree(&p.dir), before, "undo must restore the project exactly");
+}
+
 #[test]
 fn a_package_below_src_is_ported() {
     if !prerequisites() {

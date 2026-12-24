@@ -16,7 +16,7 @@ pub mod types;
 pub mod value;
 pub mod verdict;
 
-pub use contract::{AbiArg, AbiRegs, ArgClass, AssumptionCheck, Contract, Fact, Num, Param, ParamDomain, Provenance};
+pub use contract::{AbiArg, AbiRegs, ArgClass, AssumptionCheck, Contract, Fact, Fixed, Num, Param, ParamDomain, Provenance};
 pub use level::{level_of, Gate, GateResult, Level, Status};
 pub use types::{RetTy, Scalar, Ty};
 pub use value::{compare, ComparePolicy, Outcome, Value, Verdict};
